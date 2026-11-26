@@ -214,9 +214,6 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                  row.get("total_tokens", 0)),
             )
 
-        # Aggiorna timestamp ultima sync
-        set_setting(conn, "sync_last_at", now_iso())
-
 
 # ---------------------------------------------------------------------------
 # Push (carica le modifiche locali sul server)
@@ -292,6 +289,7 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
             with get_db() as conn:
                 last_sync_at = get_setting(conn, "sync_last_at", "2000-01-01T00:00:00Z")
 
+            started_at = now_iso()  # catturato prima: nulla di modificato durante la sync va perso
             if direction in ("pull", "both"):
                 remote = await asyncio.to_thread(_pull_blocking, url, token)
                 await asyncio.to_thread(_apply_remote_data, remote)
@@ -300,8 +298,11 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
                 await asyncio.to_thread(_push_blocking, url, token, last_sync_at)
 
             synced_at = now_iso()
-            with get_db() as conn:
-                set_setting(conn, "sync_last_at", synced_at)
+            # Il cursore avanza solo dopo un push riuscito: una pull da sola non deve
+            # far saltare le modifiche locali non ancora inviate.
+            if direction in ("push", "both"):
+                with get_db() as conn:
+                    set_setting(conn, "sync_last_at", started_at)
 
             logger.info(f"[sync] Completata ({direction}) @ {synced_at}")
             return {"ok": True, "error": None, "synced_at": synced_at}

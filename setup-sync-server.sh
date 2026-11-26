@@ -36,17 +36,21 @@ else
     echo "   TOKEN attuale: ${TOKEN}"
 fi
 
-# 3. Installa e abilita il servizio systemd
-SERVICE_FILE="/etc/systemd/user/teo-sync.service"
+# 3. Installa e abilita il servizio systemd (--user)
 if [[ -f "$SCRIPT_DIR/teo-sync@.service" ]]; then
-    # Versione user (senza @)
     mkdir -p "$HOME/.config/systemd/user"
-    sed "s|/home/%i|$HOME|g" "$SCRIPT_DIR/teo-sync@.service" \
-        | sed "s|%i|$USER_NAME|g" \
+    systemctl --user disable teo-sync.service >/dev/null 2>&1 || true
+    sed -e "/^User=/d" \
+        -e "s|/home/%i/UniAi/Teo|$SCRIPT_DIR|g" \
+        -e "s|/home/%i|$HOME|g" \
+        -e "s|%i|$USER_NAME|g" \
+        -e "s|WantedBy=multi-user.target|WantedBy=default.target|g" \
+        "$SCRIPT_DIR/teo-sync@.service" \
         > "$HOME/.config/systemd/user/teo-sync.service"
     
     systemctl --user daemon-reload
     systemctl --user enable --now teo-sync.service
+    sleep 2
     echo "→ Servizio teo-sync.service abilitato e avviato"
     systemctl --user status teo-sync.service --no-pager || true
 else
