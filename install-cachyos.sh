@@ -90,7 +90,7 @@ if pkill -f "uvicorn app.main:app.*--port 8765" 2>/dev/null; then
 fi
 
 # 6. Verifica Antigravity CLI (agy)
-if command -v agy >/dev/null 2>&1 || [[ -x "${HOME}/.local/bin/agy" ]]; then
+if command -v agy >/dev/null 2>&1 || [[ -x "${HOME}/.gemini/bin/agy" ]] || [[ -x "${HOME}/.local/bin/agy" ]]; then
   ok "Antigravity CLI (agy) trovata."
 else
   warn "La CLI 'agy' (Antigravity) non risulta nel PATH."

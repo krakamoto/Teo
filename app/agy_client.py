@@ -32,7 +32,18 @@ def _schedule_quota_refresh() -> None:
 
 
 def get_agy_bin() -> str:
-    return shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+    found = shutil.which("agy")
+    if found:
+        return found
+    candidates = [
+        Path.home() / ".gemini" / "bin" / "agy",
+        Path.home() / ".local" / "bin" / "agy",
+        Path.home() / ".gemini" / "antigravity" / "bin" / "agy",
+    ]
+    for path in candidates:
+        if path.is_file() and path.stat().st_mode & 0o111:
+            return str(path)
+    return str(candidates[0])
 
 
 def truncate_prompt_bytes(prompt: str, max_bytes: int = 112000) -> str:

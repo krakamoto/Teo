@@ -1931,6 +1931,9 @@ function openSettingsModal() {
       const r = await api("/api/sync/now?direction=both", { method: "POST" });
       $("set-sync-status").textContent = r.ok ? "✓ Sync completata" : "✗ " + (r.error || "Errore");
       $("set-sync-status").style.color = r.ok ? "var(--accent)" : "var(--err, red)";
+      if (r.ok) {
+        await loadBootstrap();
+      }
     } catch (e) {
       $("set-sync-status").textContent = "✗ " + (e.message || e);
       $("set-sync-status").style.color = "var(--err, red)";
