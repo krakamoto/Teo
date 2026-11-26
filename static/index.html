@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Teo — Studio Universitario &amp; Obsidian</title>
+  <link rel="icon" type="image/svg+xml" href="/static/teo-icon.svg" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">T</div>
+        <div>
+          <div class="brand-title">Teo</div>
+          <div id="vault-status-pill" class="vault-pill">Verifica vault...</div>
+        </div>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="btn-import-obsidian" class="btn btn-primary btn-sm">+ Importa Obsidian</button>
+        <button id="btn-new-course" class="btn btn-secondary btn-sm">+ Nuovo Corso</button>
+      </div>
+
+      <div class="sidebar-section-label">I MIEI CORSI</div>
+      <div id="courses-list" class="courses-list"></div>
+
+      <div class="sidebar-footer">
+        <button id="usage-widget" class="usage-widget" title="Quota del piano Google AI: clicca per dettagli e previsioni">
+          <div id="usage-rows"><div class="usage-hint">Lettura quota piano Google...</div></div>
+          <div id="usage-hint" class="usage-hint"></div>
+        </button>
+        <button id="btn-open-settings" class="btn btn-ghost btn-full">Impostazioni &amp; Modelli</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <!-- Empty / Welcome State -->
+      <section id="view-welcome" class="view active">
+        <div class="welcome-card">
+          <h1>Studio progressivo senza salti logici</h1>
+          <p>
+            Collega il tuo vault Obsidian o carica le dispense PDF capitolo per capitolo.
+            Ogni lezione legge <strong>solo le sue fonti</strong> e i titoli delle lezioni precedenti,
+            scrive teoria estesa senza riassunti e salva le modifiche <strong>direttamente sulle tue note esistenti</strong>.
+          </p>
+          <div class="welcome-actions">
+            <button id="welcome-import-btn" class="btn btn-primary">Importa un corso da Obsidian</button>
+            <button id="welcome-new-btn" class="btn btn-secondary">Crea un nuovo corso</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Course Home View -->
+      <section id="view-course" class="view">
+        <header class="course-header">
+          <div>
+            <div class="course-eyebrow">
+              <span id="course-vault-badge" class="badge badge-muted">Nessuna cartella Obsidian</span>
+              <span id="course-progress-text" class="badge badge-accent">0 / 0 completate</span>
+            </div>
+            <h1 id="course-title">Nome Corso</h1>
+            <p id="course-desc" class="muted"></p>
+          </div>
+          <div class="course-header-actions">
+            <button id="btn-sync-course" class="btn btn-secondary btn-sm">Sincronizza Obsidian</button>
+            <button id="btn-propose-syllabus" class="btn btn-secondary btn-sm">Proponi Scaletta</button>
+            <button id="btn-new-lesson" class="btn btn-primary btn-sm">+ Nuova Lezione</button>
+            <button id="btn-delete-course" class="btn btn-danger-ghost btn-sm">Elimina corso</button>
+          </div>
+        </header>
+
+        <div class="progress-bar-wrap">
+          <div id="course-progress-fill" class="progress-bar-fill" style="width: 0%"></div>
+        </div>
+
+        <div class="timeline-header">
+          <h2>Linea temporale delle lezioni</h2>
+          <span class="muted small">Ordine cronologico rigoroso: la lezione N conosce solo le lezioni 1…N-1</span>
+        </div>
+
+        <div id="lessons-timeline" class="lessons-timeline"></div>
+      </section>
+
+      <!-- Lesson Workspace View -->
+      <section id="view-lesson" class="view">
+        <header class="lesson-topbar">
+          <div class="lesson-topbar-left">
+            <button id="btn-back-course" class="btn btn-ghost btn-sm">← Corso</button>
+            <div>
+              <div class="lesson-meta-row">
+                <span id="lesson-prefix-badge" class="badge badge-accent">001</span>
+                <span id="lesson-obsidian-badge" class="badge badge-muted">Non collegata a Obsidian</span>
+              </div>
+              <h1 id="lesson-title-heading">Titolo Lezione</h1>
+            </div>
+          </div>
+          <div class="lesson-topbar-right">
+            <label class="inline-label">
+              Stato
+              <select id="lesson-status-select" class="input input-sm">
+                <option value="da_fare">Da fare</option>
+                <option value="in_corso">In corso</option>
+                <option value="completata">Completata</option>
+              </select>
+            </label>
+            <button id="btn-delete-lesson" class="btn btn-danger-ghost btn-sm">Elimina</button>
+          </div>
+        </header>
+
+        <nav class="tabs-bar">
+          <button class="tab-btn active" data-tab="theory">Teoria &amp; Nota</button>
+          <button class="tab-btn" data-tab="sources">Fonti (<span id="tab-sources-count">0</span>)</button>
+          <button class="tab-btn" data-tab="chat">Chat &amp; Dubbi (<span id="tab-doubts-count">0</span>)</button>
+          <button class="tab-btn" data-tab="quiz">Quiz Interattivo (<span id="tab-quizzes-count">0</span>)</button>
+        </nav>
+
+        <!-- TAB 1: THEORY -->
+        <div id="tab-theory" class="tab-panel active">
+          <div class="theory-toolbar">
+            <div class="toolbar-group">
+              <select id="theory-model-select" class="input input-sm" title="Modello per teoria"></select>
+              <select id="theory-mode-select" class="input input-sm">
+                <option value="generate">Genera / Rigenera completa</option>
+                <option value="improve">Migliora nota esistente</option>
+              </select>
+              <button id="btn-generate-theory" class="btn btn-primary btn-sm">Genera Teoria</button>
+            </div>
+            <div class="toolbar-group">
+              <button id="btn-save-obsidian" class="btn btn-success btn-sm">Salva / Aggiorna Obsidian</button>
+              <button id="btn-reload-obsidian" class="btn btn-secondary btn-sm">Ricarica da Obsidian</button>
+              <button id="btn-toggle-editor" class="btn btn-ghost btn-sm">Modifica Markdown</button>
+            </div>
+          </div>
+
+          <div class="instructions-bar">
+            <input
+              id="theory-instructions-input"
+              type="text"
+              class="input input-full"
+              placeholder="Istruzioni opzionali (es. 'Parti dalla definizione di applicazione lineare e non usare ancora i tensori')"
+            />
+          </div>
+
+          <div id="theory-status-banner" class="status-banner hidden"></div>
+
+          <div id="theory-render-wrap" class="theory-content markdown-body"></div>
+
+          <div id="theory-editor-wrap" class="editor-wrap hidden">
+            <textarea id="theory-raw-editor" class="raw-editor"></textarea>
+            <div class="editor-actions">
+              <button id="btn-save-raw-md" class="btn btn-primary btn-sm">Salva modifiche</button>
+              <button id="btn-cancel-raw-md" class="btn btn-ghost btn-sm">Chiudi editor</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: SOURCES -->
+        <div id="tab-sources" class="tab-panel">
+          <div class="info-callout">
+            <strong>Isolamento cronologico attivo:</strong> quando generi teoria, chat o quiz per questa lezione,
+            Antigravity riceve <strong>solo</strong> le fonti elencate qui sotto e i titoli delle
+            <span id="prior-lessons-count">0</span> lezioni precedenti. Le lezioni successive restano invisibili.
+          </div>
+
+          <div id="prior-lessons-box" class="prior-box"></div>
+
+          <div class="sources-grid">
+            <div class="card">
+              <h3>Fonti collegate a questa lezione</h3>
+              <div id="sources-list" class="sources-list"></div>
+            </div>
+
+            <div class="card">
+              <h3>Aggiungi fonte PDF o Obsidian</h3>
+
+              <div class="subform">
+                <div class="subform-title">1. PDF locale su disco (consigliato con intervallo pagine)</div>
+                <div class="row-gap">
+                  <input id="local-pdf-path" type="text" class="input input-full" placeholder="~/Documents/corso/dispensa.pdf" />
+                  <button id="btn-check-pdf" class="btn btn-secondary btn-sm">Verifica</button>
+                </div>
+                <div id="local-pdf-info" class="muted small"></div>
+                <div class="row-gap">
+                  <input id="local-pdf-start" type="number" min="1" class="input input-sm" placeholder="Da pag." />
+                  <input id="local-pdf-end" type="number" min="1" class="input input-sm" placeholder="A pag." />
+                  <button id="btn-add-local-pdf" class="btn btn-primary btn-sm">Collega PDF</button>
+                </div>
+              </div>
+
+              <div class="subform">
+                <div class="subform-title">2. Carica un file PDF</div>
+                <div class="row-gap">
+                  <input id="upload-pdf-file" type="file" accept=".pdf" class="input input-full" />
+                </div>
+                <div class="row-gap">
+                  <input id="upload-pdf-start" type="number" min="1" class="input input-sm" placeholder="Da pag." />
+                  <input id="upload-pdf-end" type="number" min="1" class="input input-sm" placeholder="A pag." />
+                  <button id="btn-upload-pdf" class="btn btn-primary btn-sm">Carica PDF</button>
+                </div>
+              </div>
+
+              <div class="subform">
+                <div class="subform-title">3. Nota dal vault Obsidian</div>
+                <button id="btn-pick-vault-source" class="btn btn-secondary btn-sm">Sfoglia note Obsidian...</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: CHAT & DOUBTS -->
+        <div id="tab-chat" class="tab-panel">
+          <div class="chat-layout">
+            <div class="chat-main card">
+              <div class="chat-header">
+                <div class="row-gap">
+                  <select id="chat-model-select" class="input input-sm"></select>
+                  <button id="btn-clear-chat" class="btn btn-ghost btn-sm">Pulisci chat</button>
+                </div>
+                <button id="btn-integrate-doubts" class="btn btn-primary btn-sm">
+                  Integra dubbi nella nota (Obsidian)
+                </button>
+              </div>
+
+              <div id="chat-messages" class="chat-messages"></div>
+
+              <form id="chat-form" class="chat-input-row">
+                <textarea
+                  id="chat-input"
+                  class="input chat-textarea"
+                  rows="2"
+                  placeholder="Chiedi un chiarimento su un passaggio che non ti è chiaro... (Invio per inviare, Shift+Invio a capo)"
+                ></textarea>
+                <button id="btn-send-chat" type="submit" class="btn btn-primary">Invia</button>
+              </form>
+            </div>
+
+            <aside class="doubts-panel card">
+              <h3>Punti critici &amp; Difficoltà</h3>
+              <p class="muted small">
+                Segna messaggi in chat o errori nei quiz, poi premi <strong>Integra dubbi nella nota</strong> per aggiungerli in modo chiaro alla nota Obsidian esistente.
+              </p>
+              <div id="doubts-list" class="doubts-list"></div>
+
+              <div class="subform">
+                <div class="subform-title">Aggiungi difficoltà manuale</div>
+                <input id="manual-doubt-topic" type="text" class="input input-full" placeholder="Argomento (es. Cambio di base)" />
+                <textarea id="manual-doubt-detail" class="input input-full" rows="2" placeholder="Cosa non è chiaro..."></textarea>
+                <button id="btn-add-manual-doubt" class="btn btn-secondary btn-sm">Aggiungi punto critico</button>
+              </div>
+            </aside>
+          </div>
+        </div>
+
+        <!-- TAB 4: INTERACTIVE QUIZ -->
+        <div id="tab-quiz" class="tab-panel">
+          <div class="quiz-toolbar card">
+            <div class="row-gap wrap">
+              <label class="inline-label">
+                Domande
+                <select id="quiz-count-select" class="input input-sm">
+                  <option value="3">3</option>
+                  <option value="5" selected>5</option>
+                  <option value="8">8</option>
+                  <option value="10">10</option>
+                </select>
+              </label>
+              <select id="quiz-model-select" class="input input-sm"></select>
+              <label class="checkbox-label">
+                <input id="quiz-include-prior" type="checkbox" />
+                Includi richiami alle lezioni precedenti
+              </label>
+              <button id="btn-generate-quiz" class="btn btn-primary btn-sm">Genera Nuovo Quiz</button>
+            </div>
+          </div>
+
+          <div class="quiz-layout">
+            <div class="card">
+              <h3>Quiz salvati</h3>
+              <div id="quiz-list" class="quiz-list"></div>
+            </div>
+
+            <div id="quiz-runner" class="card quiz-runner">
+              <div class="muted">Seleziona un quiz o generane uno nuovo per iniziare.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODALS -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-box" class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-title">Modale</h3>
+        <button id="modal-close" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

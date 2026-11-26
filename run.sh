@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+cd "${SCRIPT_DIR}"
+exec "${SCRIPT_DIR}/.venv/bin/uvicorn" app.main:app --host 127.0.0.1 --port 8765

@@ -1,0 +1,387 @@
+import re
+import shutil
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .config import BACKUPS_DIR
+
+SKIP_DIRS = {
+    ".obsidian",
+    ".trash",
+    ".cestino_allegati_orfani",
+    "Allegati",
+    ".git",
+    "gemini-scribe",
+}
+IGNORED_NOTE_NAMES = {"_indice.md"}
+
+
+def safe_vault_path(vault_root: Path, rel_path: str) -> Path:
+    """Resolve a relative path inside the vault and block any path traversal."""
+    root = vault_root.expanduser().resolve()
+    clean_rel = (rel_path or "").strip().lstrip("/")
+    target = (root / clean_rel).resolve() if clean_rel else root
+    if target != root and not target.is_relative_to(root):
+        raise ValueError(f"Percorso fuori dal vault non consentito: {rel_path}")
+    return target
+
+
+def split_prefix_and_title(stem: str) -> tuple[str, str]:
+    """Extract leading numeric prefix (e.g. '001', '01') and clean title from a note stem."""
+    m = re.match(r"^(\d{1,4})[\s._-]+(.+)$", stem.strip())
+    if m:
+        return m.group(1), m.group(2).strip()
+    return "", stem.strip()
+
+
+def normalize_title(text: str) -> str:
+    """Normalize a title for fuzzy/exact comparison across filenames and YAML titles."""
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    ascii_str = "".join(c for c in nfkd if not unicodedata.combining(c))
+    cleaned = re.sub(r"[^a-zA-Z0-9\s]", " ", ascii_str).lower()
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def sanitize_filename(name: str) -> str:
+    """Remove filesystem-unsafe characters from a note title."""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', " ", name or "").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or "Lezione"
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Split optional YAML frontmatter from Markdown body."""
+    if not text.startswith("---"):
+        return {}, text
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}, text
+    yaml_raw = "".join(lines[1:end_idx])
+    body = "".join(lines[end_idx + 1 :]).lstrip("\r\n")
+    try:
+        parsed = yaml.safe_load(yaml_raw)
+        if isinstance(parsed, dict):
+            return parsed, body
+    except Exception:
+        pass
+    return {}, text
+
+
+def serialize_frontmatter(meta: dict[str, Any], body: str) -> str:
+    """Serialize YAML frontmatter and Markdown body cleanly."""
+    clean_body = body.lstrip("\r\n")
+    yaml_str = yaml.safe_dump(
+        meta,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).strip()
+    return f"---\n{yaml_str}\n---\n\n{clean_body.rstrip()}\n"
+
+
+def list_vault_folders(vault_root: Path) -> list[dict[str, Any]]:
+    """List folders in the Obsidian vault with markdown note counts."""
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
+
+    folders: list[dict[str, Any]] = []
+    for current, dirnames, filenames in root_walk(root):
+        rel = "." if current == root else str(current.relative_to(root))
+        md_count = sum(
+            1
+            for f in filenames
+            if f.endswith(".md") and f.lower() not in IGNORED_NOTE_NAMES and ".bak" not in f.lower()
+        )
+        if md_count > 0 or rel != ".":
+            folders.append(
+                {
+                    "rel_path": "" if rel == "." else rel,
+                    "label": "Radice vault" if rel == "." else rel,
+                    "note_count": md_count,
+                }
+            )
+    folders.sort(key=lambda item: (item["rel_path"] == "", item["rel_path"].lower()))
+    return folders
+
+
+def root_walk(root: Path):
+    """Walk vault directories while skipping Obsidian metadata/trash/attachment dirs."""
+    import os
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        yield Path(dirpath), dirnames, filenames
+
+
+def _sort_key_note(item: dict[str, Any]) -> tuple[int, int, str]:
+    prefix = item.get("number_prefix") or ""
+    if prefix.isdigit():
+        return (0, int(prefix), item["name"].lower())
+    return (1, 0, item["name"].lower())
+
+
+def list_vault_notes(vault_root: Path, folder: str = "", recursive: bool = False) -> list[dict[str, Any]]:
+    """List markdown notes inside a vault folder (or entire vault)."""
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
+
+    target_dir = safe_vault_path(root, folder)
+    if not target_dir.is_dir():
+        return []
+
+    notes: list[dict[str, Any]] = []
+    if recursive:
+        walker = root_walk(target_dir)
+    else:
+        entries = sorted(target_dir.iterdir(), key=lambda p: p.name.lower())
+        walker = [(target_dir, [], [p.name for p in entries if p.is_file()])]
+
+    for current, _, filenames in walker:
+        for fname in filenames:
+            if not fname.endswith(".md"):
+                continue
+            if fname.lower() in IGNORED_NOTE_NAMES or ".bak" in fname.lower():
+                continue
+            fpath = current / fname
+            rel_path = str(fpath.relative_to(root))
+            prefix, title_from_name = split_prefix_and_title(fpath.stem)
+            title = title_from_name
+            status = ""
+            try:
+                head_text = fpath.read_text(encoding="utf-8", errors="replace")[:4096]
+                meta, _ = parse_frontmatter(head_text)
+                if isinstance(meta.get("title"), str) and meta["title"].strip():
+                    title = meta["title"].strip()
+                if isinstance(meta.get("status"), str):
+                    status = meta["status"].strip()
+            except Exception:
+                pass
+            stat = fpath.stat()
+            notes.append(
+                {
+                    "rel_path": rel_path,
+                    "name": fname,
+                    "number_prefix": prefix,
+                    "title": title,
+                    "status": status,
+                    "size": stat.st_size,
+                    "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                }
+            )
+
+    notes.sort(key=_sort_key_note)
+    return notes
+
+
+def read_vault_note(vault_root: Path, rel_path: str) -> dict[str, Any]:
+    """Read a vault markdown file and return parsed metadata, body, and raw text."""
+    fpath = safe_vault_path(vault_root, rel_path)
+    if not fpath.is_file():
+        raise FileNotFoundError(f"Nota non trovata nel vault: {rel_path}")
+    raw = fpath.read_text(encoding="utf-8", errors="replace")
+    meta, body = parse_frontmatter(raw)
+    prefix, stem_title = split_prefix_and_title(fpath.stem)
+    title = str(meta.get("title") or stem_title).strip()
+    return {
+        "rel_path": rel_path,
+        "title": title,
+        "number_prefix": prefix,
+        "meta": meta,
+        "body": body,
+        "raw": raw,
+    }
+
+
+def find_existing_lesson_note(
+    vault_root: Path,
+    course_folder: str,
+    obsidian_rel_path: str,
+    number_prefix: str,
+    title: str,
+) -> Path | None:
+    """Locate an existing Obsidian note for a lesson so updates edit in-place instead of duplicating."""
+    root = vault_root.expanduser().resolve()
+    if obsidian_rel_path:
+        try:
+            linked = safe_vault_path(root, obsidian_rel_path)
+            if linked.is_file():
+                return linked
+        except ValueError:
+            pass
+
+    if not course_folder:
+        return None
+    try:
+        target_dir = safe_vault_path(root, course_folder)
+    except ValueError:
+        return None
+    if not target_dir.is_dir():
+        return None
+
+    norm_target_title = normalize_title(title)
+    target_num = int(number_prefix) if number_prefix and number_prefix.isdigit() else None
+
+    candidates: list[tuple[int, Path]] = []
+    for fpath in sorted(target_dir.iterdir()):
+        if not fpath.is_file() or not fpath.name.endswith(".md"):
+            continue
+        if fpath.name.lower() in IGNORED_NOTE_NAMES or ".bak" in fpath.name.lower():
+            continue
+
+        file_prefix, stem_title = split_prefix_and_title(fpath.stem)
+        norm_stem = normalize_title(stem_title)
+        norm_yaml = ""
+        try:
+            head_text = fpath.read_text(encoding="utf-8", errors="replace")[:3000]
+            meta, _ = parse_frontmatter(head_text)
+            if isinstance(meta.get("title"), str):
+                norm_yaml = normalize_title(meta["title"])
+        except Exception:
+            pass
+
+        if norm_target_title and (norm_target_title == norm_stem or norm_target_title == norm_yaml):
+            return fpath
+
+        if target_num is not None and file_prefix.isdigit() and int(file_prefix) == target_num:
+            target_words = set(norm_target_title.split())
+            file_words = set((norm_yaml or norm_stem).split())
+            overlap = len(target_words & file_words)
+            candidates.append((overlap, fpath))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    return None
+
+
+def backup_vault_file(vault_root: Path, file_path: Path) -> Path:
+    """Save a timestamped backup copy outside the vault before modifying an existing note."""
+    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    rel = str(file_path.resolve().relative_to(vault_root.expanduser().resolve()))
+    safe_name = rel.replace("/", "__")
+    backup_path = BACKUPS_DIR / f"{ts}__{safe_name}"
+    shutil.copy2(file_path, backup_path)
+    return backup_path
+
+
+def save_lesson_to_vault(
+    vault_root: Path,
+    course_name: str,
+    course_folder: str,
+    obsidian_rel_path: str,
+    number_prefix: str,
+    title: str,
+    status: str,
+    content_md: str,
+) -> dict[str, Any]:
+    """Update an existing Obsidian note in-place, or create a new one only if none matches."""
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
+
+    _, body_clean = parse_frontmatter(content_md or "")
+    now_str = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    existing_path = find_existing_lesson_note(
+        vault_root=root,
+        course_folder=course_folder,
+        obsidian_rel_path=obsidian_rel_path,
+        number_prefix=number_prefix,
+        title=title,
+    )
+
+    backup_path_str: str | None = None
+    if existing_path is not None:
+        backup_path = backup_vault_file(root, existing_path)
+        backup_path_str = str(backup_path)
+        old_raw = existing_path.read_text(encoding="utf-8", errors="replace")
+        old_meta, _ = parse_frontmatter(old_raw)
+
+        meta: dict[str, Any] = dict(old_meta)
+        meta["title"] = title
+        if "course" not in meta or not meta["course"]:
+            meta["course"] = course_name
+        if "subject" not in meta or not meta["subject"]:
+            meta["subject"] = course_name
+        meta["status"] = status or meta.get("status") or "in_corso"
+        meta["updated"] = now_str
+        if "created" not in meta:
+            meta["created"] = now_str
+
+        final_text = serialize_frontmatter(meta, body_clean)
+        existing_path.write_text(final_text, encoding="utf-8")
+        rel_out = str(existing_path.relative_to(root))
+        return {
+            "rel_path": rel_out,
+            "abs_path": str(existing_path),
+            "updated_existing": True,
+            "backup_path": backup_path_str,
+        }
+
+    # No matching note found: create one in the course folder
+    folder_rel = course_folder.strip() or f"Uni/{sanitize_filename(course_name)}"
+    target_dir = safe_vault_path(root, folder_rel)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_title = sanitize_filename(title)
+    filename = f"{number_prefix} {safe_title}.md" if number_prefix else f"{safe_title}.md"
+    new_path = safe_vault_path(root, f"{folder_rel}/{filename}")
+
+    slug_course = re.sub(r"[^a-z0-9]+", "-", course_name.lower()).strip("-") or "corso"
+    meta = {
+        "title": title,
+        "course": course_name,
+        "subject": course_name,
+        "tags": ["lezione", "appunti", slug_course, "teo"],
+        "aliases": [title],
+        "source": "Teo",
+        "created": now_str,
+        "updated": now_str,
+        "status": status or "in_corso",
+    }
+    final_text = serialize_frontmatter(meta, body_clean)
+    new_path.write_text(final_text, encoding="utf-8")
+    rel_out = str(new_path.relative_to(root))
+    return {
+        "rel_path": rel_out,
+        "abs_path": str(new_path),
+        "updated_existing": False,
+        "backup_path": None,
+    }
+
+
+def resolve_attachment(vault_root: Path, course_folder: str, filename: str) -> Path | None:
+    """Resolve an Obsidian wikilink attachment like 'Pasted image ...png' safely."""
+    root = vault_root.expanduser().resolve()
+    clean_name = Path(filename).name
+    if not clean_name:
+        return None
+
+    search_dirs: list[Path] = []
+    if course_folder:
+        try:
+            cdir = safe_vault_path(root, course_folder)
+            search_dirs.extend([cdir / "Allegati", cdir])
+        except ValueError:
+            pass
+    search_dirs.extend([root / "Allegati", root])
+
+    for d in search_dirs:
+        candidate = (d / clean_name).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            return candidate
+    return None

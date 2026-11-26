@@ -1,0 +1,1450 @@
+import json
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import asyncio
+
+from . import agy_client, obsidian, pdf_utils, prompts, quota, usage
+from .config import STATIC_DIR, UPLOADS_DIR, ensure_dirs
+from .db import get_all_settings, get_db, get_setting, init_db, now_iso, set_setting
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    ensure_dirs()
+    init_db()
+    quota_task = asyncio.create_task(quota.background_loop())
+    yield
+    quota_task.cancel()
+
+
+app = FastAPI(title="Teo", lifespan=lifespan)
+ensure_dirs()
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ---------------------------------------------------------------------------
+# Pydantic request schemas
+# ---------------------------------------------------------------------------
+
+
+class SettingsUpdate(BaseModel):
+    vault_path: str | None = None
+    theory_model: str | None = None
+    fast_model: str | None = None
+    auto_save_obsidian: str | None = None
+
+
+class UsageSettingsUpdate(BaseModel):
+    token_budget_daily: int | None = Field(default=None, ge=0)
+    token_budget_weekly: int | None = Field(default=None, ge=0)
+    token_reset_hour: int | None = Field(default=None, ge=0, le=23)
+    token_week_reset_day: int | None = Field(default=None, ge=0, le=6)
+
+
+class CourseCreate(BaseModel):
+    name: str
+    obsidian_folder: str = ""
+    description: str = ""
+
+
+class ObsidianImportRequest(BaseModel):
+    folder: str
+    name: str = ""
+    sync_content: bool = False
+
+
+class LessonCreate(BaseModel):
+    title: str
+    number_prefix: str = ""
+    position: int | None = None
+    status: str = "da_fare"
+    obsidian_rel_path: str = ""
+    content_md: str = ""
+
+
+class LessonUpdate(BaseModel):
+    title: str | None = None
+    number_prefix: str | None = None
+    status: str | None = None
+    content_md: str | None = None
+    obsidian_rel_path: str | None = None
+
+
+class ReorderRequest(BaseModel):
+    lesson_ids: list[int]
+
+
+class SourceLinkRequest(BaseModel):
+    source_type: str  # 'pdf_local' | 'obsidian_note'
+    path: str
+    label: str = ""
+    page_start: int | None = None
+    page_end: int | None = None
+
+
+class PdfInfoRequest(BaseModel):
+    path: str
+
+
+class GenerateTheoryRequest(BaseModel):
+    model: str = ""
+    instructions: str = ""
+    mode: str = "generate"  # 'generate' | 'improve'
+    save_to_obsidian: bool | None = None
+
+
+class ChatSendRequest(BaseModel):
+    message: str
+    model: str = ""
+
+
+class ChatFlagRequest(BaseModel):
+    is_doubt: bool
+    topic: str = ""
+
+
+class DoubtCreateRequest(BaseModel):
+    topic: str
+    detail: str
+    source: str = "manual"
+
+
+class IntegrateDoubtsRequest(BaseModel):
+    model: str = ""
+    save_to_obsidian: bool = True
+
+
+class QuizGenerateRequest(BaseModel):
+    model: str = ""
+    num_questions: int = Field(default=5, ge=2, le=15)
+    include_prior: bool = False
+
+
+class QuizAttemptRequest(BaseModel):
+    answers: list[int]
+
+
+class QuizAskRequest(BaseModel):
+    question: str
+    attempt_id: int | None = None
+    question_index: int | None = None
+    model: str = ""
+
+
+class ProposeSyllabusRequest(BaseModel):
+    source_type: str  # 'raw_text' | 'text_local' | 'pdf_local' | 'obsidian_note'
+    path: str = ""
+    raw_text: str = ""
+    page_start: int | None = None
+    page_end: int | None = None
+    model: str = ""
+    create_lessons: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _sse(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _sse_response(gen) -> StreamingResponse:
+    return StreamingResponse(
+        gen,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _vault_root(conn) -> Path:
+    return Path(get_setting(conn, "vault_path")).expanduser()
+
+
+def _get_course_or_404(conn, course_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Corso non trovato")
+    return dict(row)
+
+
+def _get_lesson_or_404(conn, lesson_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM lessons WHERE id = ?", (lesson_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Lezione non trovata")
+    return dict(row)
+
+
+def _get_prior_lessons(conn, course_id: int, position: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, position, number_prefix, title, status FROM lessons "
+        "WHERE course_id = ? AND position < ? ORDER BY position ASC, id ASC",
+        (course_id, position),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _collect_sources_text(conn, lesson_id: int, vault_root: Path, max_total_chars: int = 58000) -> str:
+    rows = conn.execute(
+        "SELECT * FROM lesson_sources WHERE lesson_id = ? ORDER BY id ASC",
+        (lesson_id,),
+    ).fetchall()
+    if not rows:
+        return ""
+
+    parts: list[str] = []
+    remaining = max_total_chars
+    per_source_cap = max(12000, max_total_chars // max(1, len(rows)))
+
+    for src in rows:
+        if remaining <= 500:
+            break
+        cap = min(remaining, per_source_cap)
+        stype = src["source_type"]
+        label = src["label"]
+        try:
+            if stype in ("pdf_upload", "pdf_local"):
+                txt = pdf_utils.extract_pdf_text(
+                    src["path"],
+                    page_start=src["page_start"],
+                    page_end=src["page_end"],
+                    max_chars=cap,
+                )
+                page_info = ""
+                if src["page_start"] or src["page_end"]:
+                    page_info = f" (pag. {src['page_start'] or 1}-{src['page_end'] or 'fine'})"
+                block = f"--- FONTE PDF: {label}{page_info} ---\n{txt}"
+            elif stype == "obsidian_note":
+                note = obsidian.read_vault_note(vault_root, src["path"])
+                body = note["body"][:cap]
+                block = f"--- FONTE OBSIDIAN: {label} ({src['path']}) ---\n{body}"
+            else:
+                continue
+            parts.append(block)
+            remaining -= len(block)
+        except Exception as exc:
+            parts.append(f"--- FONTE NON LEGGIBILE: {label} ({exc}) ---")
+
+    return "\n\n".join(parts)
+
+
+def _format_lesson_summary(conn, lesson_row: dict[str, Any]) -> dict[str, Any]:
+    lid = lesson_row["id"]
+    src_cnt = conn.execute(
+        "SELECT COUNT(*) AS c FROM lesson_sources WHERE lesson_id = ?", (lid,)
+    ).fetchone()["c"]
+    doubt_cnt = conn.execute(
+        "SELECT COUNT(*) AS c FROM lesson_doubts WHERE lesson_id = ? AND integrated = 0", (lid,)
+    ).fetchone()["c"]
+    total_doubts = conn.execute(
+        "SELECT COUNT(*) AS c FROM lesson_doubts WHERE lesson_id = ?", (lid,)
+    ).fetchone()["c"]
+    best_attempt = conn.execute(
+        "SELECT score, total, created_at FROM quiz_attempts WHERE lesson_id = ? "
+        "ORDER BY CAST(score AS REAL) / CASE WHEN total > 0 THEN total ELSE 1 END DESC, id DESC LIMIT 1",
+        (lid,),
+    ).fetchone()
+    quiz_cnt = conn.execute(
+        "SELECT COUNT(*) AS c FROM quizzes WHERE lesson_id = ?", (lid,)
+    ).fetchone()["c"]
+
+    out = dict(lesson_row)
+    out["sources_count"] = src_cnt
+    out["pending_doubts_count"] = doubt_cnt
+    out["total_doubts_count"] = total_doubts
+    out["quizzes_count"] = quiz_cnt
+    out["best_quiz"] = dict(best_attempt) if best_attempt else None
+    out["has_content"] = bool((lesson_row.get("content_md") or "").strip())
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Basic & settings routes
+# ---------------------------------------------------------------------------
+
+
+@app.get("/")
+def serve_index():
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="Frontend non trovato")
+    return FileResponse(index_path)
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/settings")
+def api_get_settings():
+    with get_db() as conn:
+        settings = get_all_settings(conn)
+    vault_ok = Path(settings.get("vault_path", "")).expanduser().is_dir()
+    return {"settings": settings, "vault_exists": vault_ok}
+
+
+@app.put("/api/settings")
+def api_update_settings(payload: SettingsUpdate):
+    with get_db() as conn:
+        if payload.vault_path is not None:
+            set_setting(conn, "vault_path", payload.vault_path.strip())
+        if payload.theory_model is not None:
+            set_setting(conn, "theory_model", payload.theory_model.strip())
+        if payload.fast_model is not None:
+            set_setting(conn, "fast_model", payload.fast_model.strip())
+        if payload.auto_save_obsidian is not None:
+            set_setting(conn, "auto_save_obsidian", payload.auto_save_obsidian.strip().lower())
+        settings = get_all_settings(conn)
+    vault_ok = Path(settings.get("vault_path", "")).expanduser().is_dir()
+    return {"settings": settings, "vault_exists": vault_ok}
+
+
+@app.get("/api/usage")
+def api_usage_stats():
+    return usage.get_usage_stats()
+
+
+@app.get("/api/quota")
+def api_quota():
+    with get_db() as conn:
+        theory_model = get_setting(conn, "theory_model")
+        fast_model = get_setting(conn, "fast_model")
+    report = quota.build_quota_report()
+    report["teo_pools"] = {
+        "theory": quota.model_pool(theory_model),
+        "fast": quota.model_pool(fast_model),
+    }
+    return report
+
+
+@app.post("/api/quota/refresh")
+async def api_quota_refresh():
+    await quota.refresh_quota(force=True)
+    return api_quota()
+
+
+@app.put("/api/usage/settings")
+def api_update_usage_settings(payload: UsageSettingsUpdate):
+    with get_db() as conn:
+        for key, val in payload.model_dump(exclude_none=True).items():
+            set_setting(conn, key, str(int(val)))
+    return usage.get_usage_stats()
+
+
+@app.get("/api/models")
+async def api_list_models(refresh: bool = False):
+    models = await agy_client.list_models(force=refresh)
+    return {"models": models}
+
+
+# ---------------------------------------------------------------------------
+# Obsidian Vault browser & asset serving
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/vault/folders")
+def api_vault_folders():
+    with get_db() as conn:
+        root = _vault_root(conn)
+    try:
+        folders = obsidian.list_vault_folders(root)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"vault_path": str(root), "folders": folders}
+
+
+@app.get("/api/vault/notes")
+def api_vault_notes(folder: str = "", recursive: bool = False):
+    with get_db() as conn:
+        root = _vault_root(conn)
+    try:
+        notes = obsidian.list_vault_notes(root, folder=folder, recursive=recursive)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"notes": notes}
+
+
+@app.get("/api/vault/note")
+def api_vault_read_note(rel_path: str = Query(...)):
+    with get_db() as conn:
+        root = _vault_root(conn)
+    try:
+        note = obsidian.read_vault_note(root, rel_path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return note
+
+
+@app.get("/api/vault/asset")
+def api_vault_asset(filename: str = Query(...), course_folder: str = ""):
+    with get_db() as conn:
+        root = _vault_root(conn)
+    resolved = obsidian.resolve_attachment(root, course_folder, filename)
+    if not resolved:
+        raise HTTPException(status_code=404, detail="Allegato non trovato")
+    return FileResponse(resolved)
+
+
+# ---------------------------------------------------------------------------
+# Courses & Obsidian Import
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/courses")
+def api_list_courses():
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM courses ORDER BY id DESC").fetchall()
+        result = []
+        for row in rows:
+            c = dict(row)
+            cid = c["id"]
+            c["total_lessons"] = conn.execute(
+                "SELECT COUNT(*) AS c FROM lessons WHERE course_id = ?", (cid,)
+            ).fetchone()["c"]
+            c["completed_lessons"] = conn.execute(
+                "SELECT COUNT(*) AS c FROM lessons WHERE course_id = ? AND status = 'completata'",
+                (cid,),
+            ).fetchone()["c"]
+            c["pending_doubts"] = conn.execute(
+                "SELECT COUNT(*) AS c FROM lesson_doubts d JOIN lessons l ON l.id = d.lesson_id "
+                "WHERE l.course_id = ? AND d.integrated = 0",
+                (cid,),
+            ).fetchone()["c"]
+            result.append(c)
+    return {"courses": result}
+
+
+@app.post("/api/courses")
+def api_create_course(payload: CourseCreate):
+    if not payload.name.strip():
+        raise HTTPException(status_code=400, detail="Il nome del corso è obbligatorio")
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO courses (name, obsidian_folder, description, created_at) VALUES (?, ?, ?, ?)",
+            (payload.name.strip(), payload.obsidian_folder.strip(), payload.description.strip(), now_iso()),
+        )
+        course = _get_course_or_404(conn, cur.lastrowid)
+    return {"course": course}
+
+
+@app.delete("/api/courses/{course_id}")
+def api_delete_course(course_id: int):
+    with get_db() as conn:
+        _get_course_or_404(conn, course_id)
+        conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/courses/import-obsidian")
+def api_import_obsidian_course(payload: ObsidianImportRequest):
+    folder = payload.folder.strip().strip("/")
+    with get_db() as conn:
+        root = _vault_root(conn)
+        try:
+            notes = obsidian.list_vault_notes(root, folder=folder, recursive=False)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        course_name = payload.name.strip() or (Path(folder).name if folder else "Corso Obsidian")
+        existing_course = conn.execute(
+            "SELECT * FROM courses WHERE obsidian_folder = ?", (folder,)
+        ).fetchone()
+        if existing_course:
+            course_id = existing_course["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO courses (name, obsidian_folder, description, created_at) VALUES (?, ?, ?, ?)",
+                (course_name, folder, f"Sincronizzato da Obsidian: {folder}", now_iso()),
+            )
+            course_id = cur.lastrowid
+
+        max_pos_row = conn.execute(
+            "SELECT COALESCE(MAX(position), 0) AS m FROM lessons WHERE course_id = ?", (course_id,)
+        ).fetchone()
+        next_pos = int(max_pos_row["m"]) + 1
+
+        imported_count = 0
+        updated_count = 0
+
+        for n in notes:
+            note_data = obsidian.read_vault_note(root, n["rel_path"])
+            raw_status = str(note_data["meta"].get("status") or "").lower()
+            mapped_status = "completata" if raw_status in ("completata", "done", "fatto") else (
+                "in_corso" if raw_status in ("bozza", "in_corso", "draft") and note_data["body"].strip() else "da_fare"
+            )
+            if mapped_status == "da_fare" and note_data["body"].strip():
+                mapped_status = "in_corso"
+
+            existing_lesson = conn.execute(
+                "SELECT * FROM lessons WHERE course_id = ? AND obsidian_rel_path = ?",
+                (course_id, n["rel_path"]),
+            ).fetchone()
+
+            if existing_lesson:
+                if payload.sync_content or not (existing_lesson["content_md"] or "").strip():
+                    conn.execute(
+                        "UPDATE lessons SET title = ?, number_prefix = ?, content_md = ?, updated_at = ? WHERE id = ?",
+                        (note_data["title"], n["number_prefix"], note_data["body"], now_iso(), existing_lesson["id"]),
+                    )
+                updated_count += 1
+            else:
+                conn.execute(
+                    "INSERT INTO lessons (course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        course_id,
+                        next_pos,
+                        n["number_prefix"],
+                        note_data["title"],
+                        mapped_status,
+                        n["rel_path"],
+                        note_data["body"],
+                        now_iso(),
+                        now_iso(),
+                    ),
+                )
+                next_pos += 1
+                imported_count += 1
+
+        course = _get_course_or_404(conn, course_id)
+    return {
+        "course": course,
+        "imported_count": imported_count,
+        "updated_count": updated_count,
+        "total_notes": len(notes),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Lessons CRUD
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/courses/{course_id}/lessons")
+def api_list_lessons(course_id: int):
+    with get_db() as conn:
+        course = _get_course_or_404(conn, course_id)
+        rows = conn.execute(
+            "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC, id ASC",
+            (course_id,),
+        ).fetchall()
+        lessons = [_format_lesson_summary(conn, dict(r)) for r in rows]
+    return {"course": course, "lessons": lessons}
+
+
+@app.post("/api/courses/{course_id}/lessons")
+def api_create_lesson(course_id: int, payload: LessonCreate):
+    if not payload.title.strip():
+        raise HTTPException(status_code=400, detail="Il titolo della lezione è obbligatorio")
+    with get_db() as conn:
+        course = _get_course_or_404(conn, course_id)
+        if payload.position is None:
+            m = conn.execute(
+                "SELECT COALESCE(MAX(position), 0) AS m FROM lessons WHERE course_id = ?",
+                (course_id,),
+            ).fetchone()["m"]
+            pos = int(m) + 1
+        else:
+            pos = payload.position
+
+        prefix = payload.number_prefix.strip()
+        if not prefix:
+            prefix = f"{pos:03d}"
+
+        # Check if a matching Obsidian note already exists in the course folder so we link instead of duplicating
+        rel_path = payload.obsidian_rel_path.strip()
+        content_md = payload.content_md
+        if not rel_path and course.get("obsidian_folder"):
+            try:
+                root = _vault_root(conn)
+                match = obsidian.find_existing_lesson_note(
+                    root, course["obsidian_folder"], "", prefix, payload.title.strip()
+                )
+                if match:
+                    rel_path = str(match.relative_to(root.expanduser().resolve()))
+                    if not content_md.strip():
+                        content_md = obsidian.read_vault_note(root, rel_path)["body"]
+            except Exception:
+                pass
+
+        ts = now_iso()
+        cur = conn.execute(
+            "INSERT INTO lessons (course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (course_id, pos, prefix, payload.title.strip(), payload.status, rel_path, content_md, ts, ts),
+        )
+        lesson = _format_lesson_summary(conn, _get_lesson_or_404(conn, cur.lastrowid))
+    return {"lesson": lesson}
+
+
+@app.get("/api/lessons/{lesson_id}")
+def api_get_lesson_detail(lesson_id: int):
+    with get_db() as conn:
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        course = _get_course_or_404(conn, lesson["course_id"])
+        sources = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM lesson_sources WHERE lesson_id = ? ORDER BY id ASC", (lesson_id,)
+            ).fetchall()
+        ]
+        doubts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM lesson_doubts WHERE lesson_id = ? ORDER BY integrated ASC, id DESC",
+                (lesson_id,),
+            ).fetchall()
+        ]
+        prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+        summary = _format_lesson_summary(conn, lesson)
+    return {
+        "lesson": summary,
+        "course": course,
+        "sources": sources,
+        "doubts": doubts,
+        "prior_lessons": prior,
+    }
+
+
+@app.patch("/api/lessons/{lesson_id}")
+def api_update_lesson(lesson_id: int, payload: LessonUpdate):
+    with get_db() as conn:
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        title = payload.title.strip() if payload.title is not None else lesson["title"]
+        prefix = payload.number_prefix.strip() if payload.number_prefix is not None else lesson["number_prefix"]
+        status = payload.status if payload.status is not None else lesson["status"]
+        content_md = payload.content_md if payload.content_md is not None else lesson["content_md"]
+        rel_path = payload.obsidian_rel_path.strip() if payload.obsidian_rel_path is not None else lesson["obsidian_rel_path"]
+
+        conn.execute(
+            "UPDATE lessons SET title = ?, number_prefix = ?, status = ?, content_md = ?, obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
+            (title, prefix, status, content_md, rel_path, now_iso(), lesson_id),
+        )
+        updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
+    return {"lesson": updated}
+
+
+@app.delete("/api/lessons/{lesson_id}")
+def api_delete_lesson(lesson_id: int):
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+        conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/courses/{course_id}/reorder")
+def api_reorder_lessons(course_id: int, payload: ReorderRequest):
+    with get_db() as conn:
+        _get_course_or_404(conn, course_id)
+        for idx, lid in enumerate(payload.lesson_ids, start=1):
+            conn.execute(
+                "UPDATE lessons SET position = ? WHERE id = ? AND course_id = ?",
+                (idx, lid, course_id),
+            )
+    return {"reordered": True}
+
+
+# ---------------------------------------------------------------------------
+# Lesson sources (PDF upload / local PDF / Obsidian note)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/pdf/info")
+def api_pdf_info(payload: PdfInfoRequest):
+    p = Path(payload.path).expanduser()
+    if not p.is_file():
+        return {"exists": False, "pages": None, "name": p.name}
+    pages = pdf_utils.get_pdf_page_count(str(p))
+    return {"exists": True, "pages": pages, "name": p.name, "resolved_path": str(p.resolve())}
+
+
+@app.post("/api/lessons/{lesson_id}/sources/upload")
+async def api_upload_source_pdf(
+    lesson_id: int,
+    file: UploadFile = File(...),
+    page_start: int | None = Form(default=None),
+    page_end: int | None = Form(default=None),
+):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Carica un file PDF valido")
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+
+    ensure_dirs()
+    safe_name = obsidian.sanitize_filename(Path(file.filename).stem) + ".pdf"
+    dest = UPLOADS_DIR / f"lesson_{lesson_id}_{uuid.uuid4().hex[:8]}_{safe_name}"
+    content = await file.read()
+    dest.write_bytes(content)
+
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO lesson_sources (lesson_id, source_type, label, path, page_start, page_end, created_at) "
+            "VALUES (?, 'pdf_upload', ?, ?, ?, ?, ?)",
+            (lesson_id, file.filename, str(dest), page_start, page_end, now_iso()),
+        )
+        src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (cur.lastrowid,)).fetchone())
+    pages = pdf_utils.get_pdf_page_count(str(dest))
+    return {"source": src, "pages": pages}
+
+
+@app.post("/api/lessons/{lesson_id}/sources/link")
+def api_link_source(lesson_id: int, payload: SourceLinkRequest):
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+        root = _vault_root(conn)
+        stype = payload.source_type
+        if stype == "pdf_local":
+            p = Path(payload.path).expanduser()
+            if not p.is_file():
+                raise HTTPException(status_code=404, detail=f"PDF non trovato: {p}")
+            label = payload.label.strip() or p.name
+            stored_path = str(p.resolve())
+        elif stype == "obsidian_note":
+            try:
+                note = obsidian.read_vault_note(root, payload.path)
+            except (FileNotFoundError, ValueError) as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+            label = payload.label.strip() or note["title"]
+            stored_path = payload.path
+        else:
+            raise HTTPException(status_code=400, detail="Tipo di fonte non valido")
+
+        cur = conn.execute(
+            "INSERT INTO lesson_sources (lesson_id, source_type, label, path, page_start, page_end, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (lesson_id, stype, label, stored_path, payload.page_start, payload.page_end, now_iso()),
+        )
+        src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (cur.lastrowid,)).fetchone())
+    return {"source": src}
+
+
+@app.delete("/api/sources/{source_id}")
+def api_delete_source(source_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (source_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Fonte non trovata")
+        if row["source_type"] == "pdf_upload":
+            p = Path(row["path"])
+            if p.is_file() and p.is_relative_to(UPLOADS_DIR):
+                p.unlink(missing_ok=True)
+        conn.execute("DELETE FROM lesson_sources WHERE id = ?", (source_id,))
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# Obsidian save / reload
+# ---------------------------------------------------------------------------
+
+
+def _save_lesson_obsidian_sync(conn, lesson_id: int) -> dict[str, Any]:
+    lesson = _get_lesson_or_404(conn, lesson_id)
+    course = _get_course_or_404(conn, lesson["course_id"])
+    root = _vault_root(conn)
+    res = obsidian.save_lesson_to_vault(
+        vault_root=root,
+        course_name=course["name"],
+        course_folder=course.get("obsidian_folder") or "",
+        obsidian_rel_path=lesson.get("obsidian_rel_path") or "",
+        number_prefix=lesson.get("number_prefix") or "",
+        title=lesson["title"],
+        status=lesson["status"],
+        content_md=lesson.get("content_md") or f"# {lesson['title']}\n",
+    )
+    conn.execute(
+        "UPDATE lessons SET obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
+        (res["rel_path"], now_iso(), lesson_id),
+    )
+    return res
+
+
+@app.post("/api/lessons/{lesson_id}/save-obsidian")
+def api_save_lesson_obsidian(lesson_id: int):
+    with get_db() as conn:
+        try:
+            res = _save_lesson_obsidian_sync(conn, lesson_id)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    return res
+
+
+@app.post("/api/lessons/{lesson_id}/reload-obsidian")
+def api_reload_lesson_obsidian(lesson_id: int):
+    with get_db() as conn:
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        course = _get_course_or_404(conn, lesson["course_id"])
+        root = _vault_root(conn)
+        match = obsidian.find_existing_lesson_note(
+            root,
+            course.get("obsidian_folder") or "",
+            lesson.get("obsidian_rel_path") or "",
+            lesson.get("number_prefix") or "",
+            lesson["title"],
+        )
+        if not match:
+            raise HTTPException(status_code=404, detail="Nessuna nota Obsidian collegata o corrispondente trovata")
+        rel_path = str(match.relative_to(root.expanduser().resolve()))
+        note = obsidian.read_vault_note(root, rel_path)
+        conn.execute(
+            "UPDATE lessons SET content_md = ?, obsidian_rel_path = ?, title = ?, updated_at = ? WHERE id = ?",
+            (note["body"], rel_path, note["title"], now_iso(), lesson_id),
+        )
+        updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
+    return {"lesson": updated}
+
+
+# ---------------------------------------------------------------------------
+# Theory generation (SSE streaming)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/lessons/{lesson_id}/generate")
+async def api_generate_lesson_theory(lesson_id: int, payload: GenerateTheoryRequest):
+    def _prepare():
+        with get_db() as conn:
+            lesson = _get_lesson_or_404(conn, lesson_id)
+            course = _get_course_or_404(conn, lesson["course_id"])
+            root = _vault_root(conn)
+            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            sources_text = _collect_sources_text(conn, lesson_id, root)
+            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+            auto_save = (
+                payload.save_to_obsidian
+                if payload.save_to_obsidian is not None
+                else get_setting(conn, "auto_save_obsidian", "true") == "true"
+            )
+        return lesson, course, prior, sources_text, model, auto_save
+
+    lesson, course, prior, sources_text, model, auto_save = await asyncio.to_thread(_prepare)
+
+    prompt = prompts.build_theory_prompt(
+        course_name=course["name"],
+        lesson_title=lesson["title"],
+        lesson_number=lesson.get("number_prefix") or "",
+        prior_lessons=prior,
+        sources_text=sources_text,
+        existing_md=lesson.get("content_md") or "",
+        user_instructions=payload.instructions,
+        mode=payload.mode,
+    )
+
+    def _save_result(new_md: str):
+        _, body_clean = obsidian.parse_frontmatter(new_md)
+        obs_res = None
+        with get_db() as conn:
+            cur_lesson = _get_lesson_or_404(conn, lesson_id)
+            new_status = "in_corso" if cur_lesson["status"] == "da_fare" else cur_lesson["status"]
+            conn.execute(
+                "UPDATE lessons SET content_md = ?, status = ?, updated_at = ? WHERE id = ?",
+                (body_clean, new_status, now_iso(), lesson_id),
+            )
+            if auto_save:
+                try:
+                    obs_res = _save_lesson_obsidian_sync(conn, lesson_id)
+                except Exception as exc:
+                    obs_res = {"error": str(exc)}
+            updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
+        return body_clean, obs_res, updated
+
+    async def event_stream():
+        yield _sse({"type": "status", "message": f"Generazione con {model}..."})
+        try:
+            async for ev in agy_client.stream_prompt(prompt, model=model, purpose="teoria"):
+                if ev["type"] == "delta":
+                    yield _sse({"type": "delta", "text": ev["text"]})
+                elif ev["type"] == "error":
+                    yield _sse({"type": "error", "message": ev["message"]})
+                    return
+                elif ev["type"] == "done":
+                    body_clean, obs_res, updated = await asyncio.to_thread(_save_result, ev["response"].strip())
+                    yield _sse(
+                        {
+                            "type": "done",
+                            "content_md": body_clean,
+                            "lesson": updated,
+                            "obsidian": obs_res,
+                            "usage": ev.get("usage") or {},
+                            "duration_seconds": ev.get("duration_seconds") or 0,
+                        }
+                    )
+        except Exception as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+
+    return _sse_response(event_stream())
+
+
+# ---------------------------------------------------------------------------
+# Chat, doubts tracking & integration into note
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/lessons/{lesson_id}/chat")
+def api_get_chat(lesson_id: int):
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+        rows = conn.execute(
+            "SELECT * FROM chat_messages WHERE lesson_id = ? ORDER BY id ASC", (lesson_id,)
+        ).fetchall()
+    return {"messages": [dict(r) for r in rows]}
+
+
+@app.delete("/api/lessons/{lesson_id}/chat")
+def api_clear_chat(lesson_id: int):
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+        conn.execute("DELETE FROM chat_messages WHERE lesson_id = ?", (lesson_id,))
+    return {"cleared": True}
+
+
+@app.post("/api/lessons/{lesson_id}/chat")
+async def api_send_chat(lesson_id: int, payload: ChatSendRequest):
+    user_msg = payload.message.strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Messaggio vuoto")
+
+    def _prepare():
+        with get_db() as conn:
+            lesson = _get_lesson_or_404(conn, lesson_id)
+            course = _get_course_or_404(conn, lesson["course_id"])
+            root = _vault_root(conn)
+            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            sources_text = _collect_sources_text(conn, lesson_id, root, max_total_chars=28000)
+            history = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT role, content FROM chat_messages WHERE lesson_id = ? ORDER BY id ASC",
+                    (lesson_id,),
+                ).fetchall()
+            ]
+            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+            cur = conn.execute(
+                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, created_at) "
+                "VALUES (?, 'user', ?, 0, ?, ?)",
+                (lesson_id, user_msg, model, now_iso()),
+            )
+            user_msg_id = cur.lastrowid
+        return lesson, course, prior, sources_text, history, model, user_msg_id
+
+    lesson, course, prior, sources_text, history, model, user_msg_id = await asyncio.to_thread(_prepare)
+
+    prompt = prompts.build_chat_prompt(
+        course_name=course["name"],
+        lesson_title=lesson["title"],
+        prior_lessons=prior,
+        lesson_md=lesson.get("content_md") or "",
+        sources_text=sources_text,
+        chat_history=history,
+        user_message=user_msg,
+    )
+
+    def _save_reply(reply: str, total_tokens: int) -> int:
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, 'assistant', ?, 0, ?, ?, ?)",
+                (lesson_id, reply, model, total_tokens, now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    async def event_stream():
+        yield _sse({"type": "user_saved", "user_message_id": user_msg_id})
+        try:
+            async for ev in agy_client.stream_prompt(prompt, model=model, purpose="chat"):
+                if ev["type"] == "delta":
+                    yield _sse({"type": "delta", "text": ev["text"]})
+                elif ev["type"] == "error":
+                    yield _sse({"type": "error", "message": ev["message"]})
+                    return
+                elif ev["type"] == "done":
+                    reply = ev["response"].strip()
+                    usage = ev.get("usage") or {}
+                    total_tokens = int(usage.get("total_tokens") or 0)
+                    assistant_id = await asyncio.to_thread(_save_reply, reply, total_tokens)
+                    yield _sse(
+                        {
+                            "type": "done",
+                            "assistant_message_id": assistant_id,
+                            "content": reply,
+                            "usage": usage,
+                        }
+                    )
+        except Exception as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+
+    return _sse_response(event_stream())
+
+
+@app.patch("/api/chat/{msg_id}/flag")
+def api_flag_chat_message(msg_id: int, payload: ChatFlagRequest):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (msg_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Messaggio non trovato")
+        conn.execute(
+            "UPDATE chat_messages SET is_doubt = ? WHERE id = ?",
+            (1 if payload.is_doubt else 0, msg_id),
+        )
+        created_doubt = None
+        if payload.is_doubt:
+            topic = payload.topic.strip() or (row["content"][:80].replace("\n", " ") + "...")
+            cur = conn.execute(
+                "INSERT INTO lesson_doubts (lesson_id, topic, detail, source, integrated, created_at) "
+                "VALUES (?, ?, ?, 'chat', 0, ?)",
+                (row["lesson_id"], topic, row["content"][:2000], now_iso()),
+            )
+            created_doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (cur.lastrowid,)).fetchone())
+    return {"is_doubt": payload.is_doubt, "doubt": created_doubt}
+
+
+@app.get("/api/lessons/{lesson_id}/doubts")
+def api_list_doubts(lesson_id: int):
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+        rows = conn.execute(
+            "SELECT * FROM lesson_doubts WHERE lesson_id = ? ORDER BY integrated ASC, id DESC",
+            (lesson_id,),
+        ).fetchall()
+    return {"doubts": [dict(r) for r in rows]}
+
+
+@app.post("/api/lessons/{lesson_id}/doubts")
+def api_create_doubt(lesson_id: int, payload: DoubtCreateRequest):
+    if not payload.topic.strip() or not payload.detail.strip():
+        raise HTTPException(status_code=400, detail="Argomento e dettaglio obbligatori")
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+        cur = conn.execute(
+            "INSERT INTO lesson_doubts (lesson_id, topic, detail, source, integrated, created_at) "
+            "VALUES (?, ?, ?, ?, 0, ?)",
+            (lesson_id, payload.topic.strip(), payload.detail.strip(), payload.source, now_iso()),
+        )
+        doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (cur.lastrowid,)).fetchone())
+    return {"doubt": doubt}
+
+
+@app.delete("/api/doubts/{doubt_id}")
+def api_delete_doubt(doubt_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (doubt_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Dubbio non trovato")
+        conn.execute("DELETE FROM lesson_doubts WHERE id = ?", (doubt_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/lessons/{lesson_id}/integrate-doubts")
+async def api_integrate_doubts(lesson_id: int, payload: IntegrateDoubtsRequest):
+    def _prepare():
+        with get_db() as conn:
+            lesson = _get_lesson_or_404(conn, lesson_id)
+            course = _get_course_or_404(conn, lesson["course_id"])
+            doubts = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM lesson_doubts WHERE lesson_id = ? AND integrated = 0 ORDER BY id ASC",
+                    (lesson_id,),
+                ).fetchall()
+            ]
+            chat_history = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT role, content, is_doubt FROM chat_messages WHERE lesson_id = ? ORDER BY id ASC",
+                    (lesson_id,),
+                ).fetchall()
+            ]
+            if not doubts and not chat_history:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Non ci sono messaggi chat o dubbi registrati da integrare nella nota.",
+                )
+            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+        return lesson, course, doubts, chat_history, model
+
+    lesson, course, doubts, chat_history, model = await asyncio.to_thread(_prepare)
+
+    prompt = prompts.build_integrate_doubts_prompt(
+        course_name=course["name"],
+        lesson_title=lesson["title"],
+        lesson_md=lesson.get("content_md") or "",
+        doubts=doubts,
+        chat_history=chat_history,
+    )
+
+    def _save_integrated(new_md: str):
+        _, body_clean = obsidian.parse_frontmatter(new_md)
+        obs_res = None
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE lessons SET content_md = ?, updated_at = ? WHERE id = ?",
+                (body_clean, now_iso(), lesson_id),
+            )
+            conn.execute(
+                "UPDATE lesson_doubts SET integrated = 1 WHERE lesson_id = ?",
+                (lesson_id,),
+            )
+            if payload.save_to_obsidian:
+                try:
+                    obs_res = _save_lesson_obsidian_sync(conn, lesson_id)
+                except Exception as exc:
+                    obs_res = {"error": str(exc)}
+            updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
+        return body_clean, obs_res, updated
+
+    async def event_stream():
+        yield _sse({"type": "status", "message": f"Integrazione punti critici con {model}..."})
+        try:
+            async for ev in agy_client.stream_prompt(prompt, model=model, purpose="chiarimenti"):
+                if ev["type"] == "delta":
+                    yield _sse({"type": "delta", "text": ev["text"]})
+                elif ev["type"] == "error":
+                    yield _sse({"type": "error", "message": ev["message"]})
+                    return
+                elif ev["type"] == "done":
+                    body_clean, obs_res, updated = await asyncio.to_thread(_save_integrated, ev["response"].strip())
+                    yield _sse(
+                        {
+                            "type": "done",
+                            "content_md": body_clean,
+                            "lesson": updated,
+                            "obsidian": obs_res,
+                            "usage": ev.get("usage") or {},
+                        }
+                    )
+        except Exception as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+
+    return _sse_response(event_stream())
+
+
+# ---------------------------------------------------------------------------
+# Quizzes & Syllabus proposal
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/lessons/{lesson_id}/quizzes")
+def api_list_quizzes(lesson_id: int):
+    with get_db() as conn:
+        _get_lesson_or_404(conn, lesson_id)
+        qrows = conn.execute(
+            "SELECT * FROM quizzes WHERE lesson_id = ? ORDER BY id DESC", (lesson_id,)
+        ).fetchall()
+        quizzes = []
+        for q in qrows:
+            item = dict(q)
+            item["questions"] = json.loads(item.pop("questions_json"))
+            attempts = []
+            for a in conn.execute(
+                "SELECT id, score, total, answers_json, created_at FROM quiz_attempts WHERE quiz_id = ? ORDER BY id DESC",
+                (q["id"],),
+            ).fetchall():
+                att = dict(a)
+                att["answers"] = json.loads(att.pop("answers_json"))
+                attempts.append(att)
+            item["attempts"] = attempts
+            quizzes.append(item)
+    return {"quizzes": quizzes}
+
+
+@app.post("/api/lessons/{lesson_id}/quizzes/generate")
+async def api_generate_quiz(lesson_id: int, payload: QuizGenerateRequest):
+    def _prepare():
+        with get_db() as conn:
+            lesson = _get_lesson_or_404(conn, lesson_id)
+            course = _get_course_or_404(conn, lesson["course_id"])
+            root = _vault_root(conn)
+            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            sources_text = _collect_sources_text(conn, lesson_id, root, max_total_chars=26000)
+            model = payload.model.strip() or get_setting(conn, "fast_model", "gemini-3.8-flash-medium")
+        return lesson, course, prior, sources_text, model
+
+    lesson, course, prior, sources_text, model = await asyncio.to_thread(_prepare)
+
+    if not (lesson.get("content_md") or "").strip() and not sources_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Genera prima la teoria o allega almeno una fonte per creare un quiz.",
+        )
+
+    prompt = prompts.build_quiz_prompt(
+        course_name=course["name"],
+        lesson_title=lesson["title"],
+        prior_lessons=prior,
+        lesson_md=lesson.get("content_md") or "",
+        sources_text=sources_text,
+        num_questions=payload.num_questions,
+        include_prior=payload.include_prior,
+    )
+
+    try:
+        quiz_data, usage = await agy_client.run_prompt_json(
+            prompt=prompt,
+            schema=prompts.QUIZ_JSON_SCHEMA,
+            model=model,
+            purpose="quiz",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Errore generazione quiz: {exc}")
+
+    questions = quiz_data.get("questions") if isinstance(quiz_data, dict) else None
+    if not isinstance(questions, list) or not questions:
+        raise HTTPException(status_code=500, detail="Il modello non ha restituito domande valide.")
+
+    title = str(quiz_data.get("title") or f"Quiz: {lesson['title']}").strip()
+
+    def _save_quiz():
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO quizzes (lesson_id, title, questions_json, model, created_at) VALUES (?, ?, ?, ?, ?)",
+                (lesson_id, title, json.dumps(questions, ensure_ascii=False), model, now_iso()),
+            )
+            row = dict(conn.execute("SELECT * FROM quizzes WHERE id = ?", (cur.lastrowid,)).fetchone())
+            row["questions"] = json.loads(row.pop("questions_json"))
+            row["attempts"] = []
+        return row
+
+    row = await asyncio.to_thread(_save_quiz)
+    return {"quiz": row, "usage": usage}
+
+
+@app.post("/api/quizzes/{quiz_id}/attempt")
+def api_submit_quiz_attempt(quiz_id: int, payload: QuizAttemptRequest):
+    with get_db() as conn:
+        qrow = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
+        if not qrow:
+            raise HTTPException(status_code=404, detail="Quiz non trovato")
+        questions = json.loads(qrow["questions_json"])
+        if len(payload.answers) != len(questions):
+            raise HTTPException(status_code=400, detail="Numero di risposte non corrispondente alle domande")
+
+        score = 0
+        details = []
+        for idx, q in enumerate(questions):
+            chosen = payload.answers[idx]
+            correct = int(q["correct_index"])
+            is_ok = chosen == correct
+            if is_ok:
+                score += 1
+            details.append(
+                {
+                    "index": idx,
+                    "chosen": chosen,
+                    "correct_index": correct,
+                    "is_correct": is_ok,
+                    "explanation": q.get("explanation", ""),
+                    "topic": q.get("topic", ""),
+                    "question": q.get("question", ""),
+                }
+            )
+
+        cur = conn.execute(
+            "INSERT INTO quiz_attempts (quiz_id, lesson_id, score, total, answers_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (quiz_id, qrow["lesson_id"], score, len(questions), json.dumps(payload.answers), now_iso()),
+        )
+        attempt_id = cur.lastrowid
+
+    return {
+        "attempt_id": attempt_id,
+        "score": score,
+        "total": len(questions),
+        "details": details,
+    }
+
+
+@app.post("/api/quizzes/{quiz_id}/ask")
+async def api_ask_quiz_followup(quiz_id: int, payload: QuizAskRequest):
+    user_q = payload.question.strip()
+    if not user_q:
+        raise HTTPException(status_code=400, detail="Scrivi una domanda sul quiz")
+
+    def _prepare():
+        with get_db() as conn:
+            qrow = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
+            if not qrow:
+                raise HTTPException(status_code=404, detail="Quiz non trovato")
+            qrow = dict(qrow)
+            lesson = _get_lesson_or_404(conn, qrow["lesson_id"])
+            course = _get_course_or_404(conn, lesson["course_id"])
+            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+
+            if payload.attempt_id is not None:
+                att_row = conn.execute(
+                    "SELECT * FROM quiz_attempts WHERE id = ? AND quiz_id = ?",
+                    (payload.attempt_id, quiz_id),
+                ).fetchone()
+            else:
+                att_row = conn.execute(
+                    "SELECT * FROM quiz_attempts WHERE quiz_id = ? ORDER BY id DESC LIMIT 1",
+                    (quiz_id,),
+                ).fetchone()
+
+            if not att_row:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Completa prima il quiz per chiedere chiarimenti sulle risposte.",
+                )
+
+            questions = json.loads(qrow["questions_json"])
+            user_answers = json.loads(att_row["answers_json"])
+            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+
+            cur = conn.execute(
+                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, created_at) "
+                "VALUES (?, 'user', ?, 0, ?, ?)",
+                (lesson["id"], f"[Quiz: {qrow['title']}] {user_q}", model, now_iso()),
+            )
+            user_msg_id = cur.lastrowid
+        return qrow, lesson, course, prior, questions, user_answers, model, user_msg_id
+
+    qrow, lesson, course, prior, questions, user_answers, model, user_msg_id = await asyncio.to_thread(_prepare)
+
+    prompt = prompts.build_quiz_followup_prompt(
+        course_name=course["name"],
+        lesson_title=lesson["title"],
+        prior_lessons=prior,
+        lesson_md=lesson.get("content_md") or "",
+        quiz_title=qrow["title"],
+        questions=questions,
+        user_answers=user_answers,
+        user_question=user_q,
+        focus_index=payload.question_index,
+    )
+
+    def _save_reply(reply: str, total_tokens: int) -> int:
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, 'assistant', ?, 0, ?, ?, ?)",
+                (lesson["id"], reply, model, total_tokens, now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    async def event_stream():
+        yield _sse({"type": "user_saved", "user_message_id": user_msg_id})
+        try:
+            async for ev in agy_client.stream_prompt(prompt, model=model, purpose="quiz_domande"):
+                if ev["type"] == "delta":
+                    yield _sse({"type": "delta", "text": ev["text"]})
+                elif ev["type"] == "error":
+                    yield _sse({"type": "error", "message": ev["message"]})
+                    return
+                elif ev["type"] == "done":
+                    reply = ev["response"].strip()
+                    usage = ev.get("usage") or {}
+                    total_tokens = int(usage.get("total_tokens") or 0)
+                    assistant_id = await asyncio.to_thread(_save_reply, reply, total_tokens)
+                    yield _sse(
+                        {
+                            "type": "done",
+                            "assistant_message_id": assistant_id,
+                            "content": reply,
+                            "usage": usage,
+                        }
+                    )
+        except Exception as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+
+    return _sse_response(event_stream())
+
+
+@app.post("/api/courses/{course_id}/propose-syllabus")
+async def api_propose_syllabus(course_id: int, payload: ProposeSyllabusRequest):
+    def _prepare():
+        with get_db() as conn:
+            course = _get_course_or_404(conn, course_id)
+            root = _vault_root(conn)
+            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+        if payload.source_type == "raw_text":
+            src_text = (payload.raw_text or "").strip()[:65000]
+            if not src_text:
+                raise HTTPException(status_code=400, detail="Inserisci il testo del registro lezioni o carica un file .txt")
+        elif payload.source_type == "text_local":
+            txt_path = Path(payload.path).expanduser()
+            if not txt_path.is_file():
+                raise HTTPException(status_code=404, detail=f"File di testo non trovato: {payload.path}")
+            src_text = txt_path.read_text(encoding="utf-8", errors="replace").strip()[:65000]
+            if not src_text:
+                raise HTTPException(status_code=400, detail="Il file di testo è vuoto")
+        elif payload.source_type == "pdf_local":
+            src_text = pdf_utils.extract_pdf_text(
+                payload.path,
+                page_start=payload.page_start,
+                page_end=payload.page_end,
+                max_chars=65000,
+            )
+        elif payload.source_type == "obsidian_note":
+            src_text = obsidian.read_vault_note(root, payload.path)["body"][:65000]
+        else:
+            raise HTTPException(status_code=400, detail="Tipo di fonte non supportato")
+        return course, root, model, src_text
+
+    course, root, model, src_text = await asyncio.to_thread(_prepare)
+
+    prompt = prompts.build_syllabus_prompt(course["name"], src_text)
+    try:
+        data, usage = await agy_client.run_prompt_json(
+            prompt=prompt,
+            schema=prompts.SYLLABUS_JSON_SCHEMA,
+            model=model,
+            purpose="scaletta",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Errore generazione scaletta: {exc}")
+
+    proposed = data.get("lessons") if isinstance(data, dict) else []
+
+    def _create_lessons():
+        created = []
+        if payload.create_lessons and isinstance(proposed, list):
+            with get_db() as conn:
+                max_pos = conn.execute(
+                    "SELECT COALESCE(MAX(position), 0) AS m FROM lessons WHERE course_id = ?", (course_id,)
+                ).fetchone()["m"]
+                pos = int(max_pos) + 1
+                for item in proposed:
+                    title = str(item.get("title") or "").strip()
+                    prefix = str(item.get("number_prefix") or f"{pos:03d}").strip()
+                    if not title:
+                        continue
+                    existing = None
+                    if course.get("obsidian_folder"):
+                        existing = obsidian.find_existing_lesson_note(
+                            root, course["obsidian_folder"], "", prefix, title
+                        )
+                    rel_path = str(existing.relative_to(root.expanduser().resolve())) if existing else ""
+                    body = obsidian.read_vault_note(root, rel_path)["body"] if rel_path else ""
+                    ts = now_iso()
+                    cur = conn.execute(
+                        "INSERT INTO lessons (course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            course_id,
+                            pos,
+                            prefix,
+                            title,
+                            "in_corso" if body.strip() else "da_fare",
+                            rel_path,
+                            body,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    created.append(cur.lastrowid)
+                    pos += 1
+        return created
+
+    created_lessons = await asyncio.to_thread(_create_lessons)
+    return {"lessons": proposed, "created_count": len(created_lessons), "usage": usage}

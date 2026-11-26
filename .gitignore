@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local runtime data (SQLite DB, backups, PDF uploads, logs, quota cache)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.bak
+
+# Environment / OS / Secrets
+.env
+key
+key.txt
+*.key
+.DS_Store
+Thumbs.db
