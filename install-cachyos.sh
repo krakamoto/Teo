@@ -84,7 +84,12 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 ok "Teo aggiunto al menu applicazioni (${DESKTOP_FILE})."
 
-# 5. Verifica Antigravity CLI (agy)
+# 5. Arresta eventuale istanza precedente così al prossimo avvio carica subito la nuova versione
+if pkill -f "uvicorn app.main:app.*--port 8765" 2>/dev/null; then
+  ok "Istanza precedente di Teo arrestata: al prossimo avvio verrà caricata la nuova versione."
+fi
+
+# 6. Verifica Antigravity CLI (agy)
 if command -v agy >/dev/null 2>&1 || [[ -x "${HOME}/.local/bin/agy" ]]; then
   ok "Antigravity CLI (agy) trovata."
 else

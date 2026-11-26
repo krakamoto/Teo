@@ -1,11 +1,13 @@
+import hashlib
 import json
+import os
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -55,9 +57,44 @@ async def _startup_sync() -> None:
         logging.getLogger("teo").info(f"[avvio] Sync completata: {result['synced_at']}")
 
 
+NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
+class NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        for k, v in NO_CACHE_HEADERS.items():
+            response.headers[k] = v
+        return response
+
+
+def _compute_code_version() -> str:
+    """Calcola un'impronta veloce di app/*.py e static/* per rilevare aggiornamenti e fare cache-busting."""
+    h = hashlib.sha256()
+    app_dir = Path(__file__).resolve().parent
+    for base in (app_dir, STATIC_DIR):
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if not p.is_file() or "__pycache__" in p.parts:
+                continue
+            try:
+                st = p.stat()
+                h.update(f"{p.relative_to(base.parent)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+            except OSError:
+                continue
+    return h.hexdigest()[:12]
+
+
+STARTUP_CODE_VERSION = _compute_code_version()
+
 app = FastAPI(title="Teo", lifespan=lifespan)
 ensure_dirs()
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 # ---------------------------------------------------------------------------
@@ -314,12 +351,23 @@ def serve_index():
     index_path = STATIC_DIR / "index.html"
     if not index_path.is_file():
         raise HTTPException(status_code=404, detail="Frontend non trovato")
-    return FileResponse(index_path)
+    ver = _compute_code_version()
+    html = index_path.read_text(encoding="utf-8")
+    html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={ver}"')
+    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={ver}"')
+    return HTMLResponse(content=html, headers=NO_CACHE_HEADERS)
 
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    disk_ver = _compute_code_version()
+    return {
+        "status": "ok",
+        "pid": os.getpid(),
+        "version": STARTUP_CODE_VERSION,
+        "disk_version": disk_ver,
+        "stale": STARTUP_CODE_VERSION != disk_ver,
+    }
 
 
 @app.get("/api/settings")
