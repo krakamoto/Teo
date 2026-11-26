@@ -1,0 +1,15 @@
+[Unit]
+Description=Teo Sync Server
+After=network.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/home/%i/UniAi/Teo
+EnvironmentFile=/home/%i/.config/teo/sync.env
+ExecStart=/home/%i/UniAi/Teo/.venv/bin/uvicorn sync_server.main:app --host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

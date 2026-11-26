@@ -20,3 +20,13 @@ key.txt
 *.key
 .DS_Store
 Thumbs.db
+
+# Token GitHub (locale, non committare mai)
+.github_token
+
+# Sync env locale
+sync.env
+*.env
+
+# Archivi di distribuzione generati
+dist/

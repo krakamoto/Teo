@@ -1,0 +1,4 @@
+# Teo Sync Server — requirements aggiuntivi (già inclusi nel requirements.txt principale)
+# Questo file è solo per documentazione; usa requirements.txt dalla root.
+fastapi
+uvicorn[standard]

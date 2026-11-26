@@ -1,0 +1,324 @@
+"""
+Teo Sync Client — si occupa di sincronizzare il DB locale con il server remoto.
+
+Configurazione (impostazioni Teo):
+    sync_server_url   = http://192.168.1.100:8765   (URL del fisso)
+    sync_token        = <token segreto>
+    sync_enabled      = true | false
+    sync_last_at      = <ISO timestamp dell'ultima sync riuscita>
+
+La sync avviene:
+  - all'avvio dell'app (pull dal server)
+  - ogni volta che si chiama sync_now() (pull + push)
+  - automaticamente ogni SYNC_INTERVAL secondi in background
+
+Modalità ibrida: se il server non è raggiungibile, si usa il DB locale senza errori.
+"""
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+import urllib.request
+import urllib.error
+
+from .db import get_db, now_iso, get_setting, set_setting
+
+logger = logging.getLogger("teo.sync")
+
+SYNC_INTERVAL = 300  # 5 minuti
+_sync_lock = asyncio.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Helpers HTTP (urllib puro, nessuna dipendenza extra)
+# ---------------------------------------------------------------------------
+
+
+def _http_get(url: str, token: str, timeout: float = 10.0) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"X-Teo-Token": token})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def _http_post(url: str, token: str, body: dict, timeout: float = 15.0) -> dict[str, Any]:
+    data = json.dumps(body, ensure_ascii=False).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"X-Teo-Token": token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+# ---------------------------------------------------------------------------
+# Lettura config
+# ---------------------------------------------------------------------------
+
+
+def _get_sync_config() -> tuple[str, str, bool]:
+    """Ritorna (url, token, enabled). url è senza slash finale."""
+    with get_db() as conn:
+        url = get_setting(conn, "sync_server_url", "").rstrip("/")
+        token = get_setting(conn, "sync_token", "")
+        enabled = get_setting(conn, "sync_enabled", "false").lower() == "true"
+    return url, token, enabled
+
+
+# ---------------------------------------------------------------------------
+# Verifica connessione
+# ---------------------------------------------------------------------------
+
+
+def check_server_reachable(url: str, token: str, timeout: float = 5.0) -> bool:
+    """Ritorna True se il server risponde correttamente."""
+    try:
+        resp = _http_get(f"{url}/sync/health", token, timeout=timeout)
+        return resp.get("status") == "ok"
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Pull (scarica tutto dal server)
+# ---------------------------------------------------------------------------
+
+
+def _pull_blocking(url: str, token: str) -> dict[str, Any]:
+    return _http_get(f"{url}/sync/dump", token, timeout=30.0)
+
+
+def _apply_remote_data(remote: dict[str, Any]) -> None:
+    """Applica i dati scaricati dal server nel DB locale (last-write-wins)."""
+    with get_db() as conn:
+        # Settings (escludi vault_path del server)
+        for key, value in (remote.get("settings") or {}).items():
+            if key == "vault_path":
+                continue
+            # Non sovrascrivere le impostazioni di sync locale
+            if key.startswith("sync_"):
+                continue
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+        # Courses
+        for row in remote.get("courses") or []:
+            conn.execute(
+                "INSERT OR IGNORE INTO courses (id, name, obsidian_folder, description, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (row["id"], row["name"], row.get("obsidian_folder", ""),
+                 row.get("description", ""), row.get("created_at", now_iso())),
+            )
+
+        # Lessons (last-write-wins su updated_at)
+        for row in remote.get("lessons") or []:
+            existing = conn.execute(
+                "SELECT updated_at FROM lessons WHERE id = ?", (row["id"],)
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO lessons "
+                    "(id, course_id, position, number_prefix, title, status, "
+                    "obsidian_rel_path, content_md, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (row["id"], row["course_id"], row["position"],
+                     row.get("number_prefix", ""), row["title"], row.get("status", "da_fare"),
+                     row.get("obsidian_rel_path", ""), row.get("content_md", ""),
+                     row.get("created_at", now_iso()), row["updated_at"]),
+                )
+            elif row["updated_at"] > existing["updated_at"]:
+                conn.execute(
+                    "UPDATE lessons SET position=?, number_prefix=?, title=?, status=?, "
+                    "obsidian_rel_path=?, content_md=?, updated_at=? WHERE id=?",
+                    (row["position"], row.get("number_prefix", ""), row["title"],
+                     row.get("status", "da_fare"), row.get("obsidian_rel_path", ""),
+                     row.get("content_md", ""), row["updated_at"], row["id"]),
+                )
+
+        # Lesson sources (insert-only)
+        for row in remote.get("lesson_sources") or []:
+            conn.execute(
+                "INSERT OR IGNORE INTO lesson_sources "
+                "(id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (row["id"], row["lesson_id"], row["source_type"], row["label"],
+                 row["path"], row.get("page_start"), row.get("page_end"),
+                 row.get("created_at", now_iso())),
+            )
+
+        # Chat messages (insert-only)
+        for row in remote.get("chat_messages") or []:
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_messages "
+                "(id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (row["id"], row["lesson_id"], row["role"], row["content"],
+                 row.get("is_doubt", 0), row.get("model", ""),
+                 row.get("tokens", 0), row.get("created_at", now_iso())),
+            )
+
+        # Lesson doubts (insert-only, aggiorna integrated)
+        for row in remote.get("lesson_doubts") or []:
+            conn.execute(
+                "INSERT OR IGNORE INTO lesson_doubts "
+                "(id, lesson_id, topic, detail, source, integrated, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (row["id"], row["lesson_id"], row["topic"], row["detail"],
+                 row.get("source", "manual"), row.get("integrated", 0),
+                 row.get("created_at", now_iso())),
+            )
+            if row.get("integrated"):
+                conn.execute(
+                    "UPDATE lesson_doubts SET integrated=1 WHERE id=? AND integrated=0",
+                    (row["id"],),
+                )
+
+        # Quizzes (insert-only)
+        for row in remote.get("quizzes") or []:
+            conn.execute(
+                "INSERT OR IGNORE INTO quizzes "
+                "(id, lesson_id, title, questions_json, model, created_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (row["id"], row["lesson_id"], row["title"], row["questions_json"],
+                 row.get("model", ""), row.get("created_at", now_iso())),
+            )
+
+        # Quiz attempts (insert-only)
+        for row in remote.get("quiz_attempts") or []:
+            conn.execute(
+                "INSERT OR IGNORE INTO quiz_attempts "
+                "(id, quiz_id, lesson_id, score, total, answers_json, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (row["id"], row["quiz_id"], row["lesson_id"], row["score"],
+                 row["total"], row["answers_json"], row.get("created_at", now_iso())),
+            )
+
+        # Token usage (insert-only)
+        for row in remote.get("token_usage") or []:
+            conn.execute(
+                "INSERT OR IGNORE INTO token_usage "
+                "(id, created_at, local_ts, model, purpose, input_tokens, output_tokens, "
+                "thinking_tokens, cache_read_tokens, total_tokens) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (row["id"], row["created_at"], row.get("local_ts", row["created_at"]),
+                 row.get("model", ""), row.get("purpose", ""),
+                 row.get("input_tokens", 0), row.get("output_tokens", 0),
+                 row.get("thinking_tokens", 0), row.get("cache_read_tokens", 0),
+                 row.get("total_tokens", 0)),
+            )
+
+        # Aggiorna timestamp ultima sync
+        set_setting(conn, "sync_last_at", now_iso())
+
+
+# ---------------------------------------------------------------------------
+# Push (carica le modifiche locali sul server)
+# ---------------------------------------------------------------------------
+
+
+def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
+    """Raccoglie tutte le righe modificate dopo last_sync_at."""
+    with get_db() as conn:
+        lessons = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM lessons WHERE updated_at > ? ORDER BY id ASC", (last_sync_at,)
+            ).fetchall()
+        ]
+        doubts = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM lesson_doubts WHERE created_at > ? ORDER BY id ASC", (last_sync_at,)
+            ).fetchall()
+        ]
+        attempts = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM quiz_attempts WHERE created_at > ? ORDER BY id ASC", (last_sync_at,)
+            ).fetchall()
+        ]
+        courses = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM courses WHERE created_at > ? ORDER BY id ASC", (last_sync_at,)
+            ).fetchall()
+        ]
+    return {
+        "lessons": lessons,
+        "lesson_doubts": doubts,
+        "quiz_attempts": attempts,
+        "courses": courses,
+    }
+
+
+def _push_blocking(url: str, token: str, last_sync_at: str) -> None:
+    changes = _collect_local_changes(last_sync_at)
+
+    # Sync courses prima (FK dependency)
+    if changes["courses"]:
+        _http_post(f"{url}/sync/courses", token, {"courses": changes["courses"]})
+
+    # Push il resto
+    payload = {
+        "lessons": changes["lessons"],
+        "lesson_doubts": changes["lesson_doubts"],
+        "quiz_attempts": changes["quiz_attempts"],
+    }
+    _http_post(f"{url}/sync/push", token, payload)
+
+
+# ---------------------------------------------------------------------------
+# Entry point pubblico
+# ---------------------------------------------------------------------------
+
+
+async def sync_now(direction: str = "both") -> dict[str, Any]:
+    """
+    Esegue una sync completa (pull + push).
+    direction: 'pull' | 'push' | 'both'
+    Ritorna {"ok": bool, "error": str|None, "synced_at": str}
+    """
+    async with _sync_lock:
+        url, token, enabled = _get_sync_config()
+
+        if not enabled or not url:
+            return {"ok": False, "error": "Sync non configurata", "synced_at": None}
+
+        try:
+            # Leggi last_sync_at prima di pull (per il push successivo)
+            with get_db() as conn:
+                last_sync_at = get_setting(conn, "sync_last_at", "2000-01-01T00:00:00Z")
+
+            if direction in ("pull", "both"):
+                remote = await asyncio.to_thread(_pull_blocking, url, token)
+                await asyncio.to_thread(_apply_remote_data, remote)
+
+            if direction in ("push", "both"):
+                await asyncio.to_thread(_push_blocking, url, token, last_sync_at)
+
+            synced_at = now_iso()
+            with get_db() as conn:
+                set_setting(conn, "sync_last_at", synced_at)
+
+            logger.info(f"[sync] Completata ({direction}) @ {synced_at}")
+            return {"ok": True, "error": None, "synced_at": synced_at}
+
+        except Exception as exc:
+            logger.warning(f"[sync] Errore: {exc}")
+            return {"ok": False, "error": str(exc), "synced_at": None}
+
+
+async def background_sync_loop() -> None:
+    """Loop in background che sincronizza ogni SYNC_INTERVAL secondi."""
+    await asyncio.sleep(10)  # attendi avvio completo
+    while True:
+        try:
+            _, _, enabled = _get_sync_config()
+            if enabled:
+                await sync_now(direction="both")
+        except Exception as exc:
+            logger.warning(f"[sync-loop] {exc}")
+        await asyncio.sleep(SYNC_INTERVAL)

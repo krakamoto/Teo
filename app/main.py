@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 import asyncio
 
-from . import agy_client, obsidian, pdf_utils, prompts, quota, usage
+from . import agy_client, obsidian, pdf_utils, prompts, quota, usage, sync_client
 from .config import STATIC_DIR, UPLOADS_DIR, ensure_dirs
 from .db import get_all_settings, get_db, get_setting, init_db, now_iso, set_setting
 
@@ -20,9 +20,39 @@ from .db import get_all_settings, get_db, get_setting, init_db, now_iso, set_set
 async def lifespan(_: FastAPI):
     ensure_dirs()
     init_db()
+    _init_sync_settings()
     quota_task = asyncio.create_task(quota.background_loop())
+    sync_task = asyncio.create_task(_startup_sync())
+    sync_loop_task = asyncio.create_task(sync_client.background_sync_loop())
     yield
     quota_task.cancel()
+    sync_task.cancel()
+    sync_loop_task.cancel()
+
+
+def _init_sync_settings() -> None:
+    """Aggiunge le impostazioni di sync al DB se non esistono."""
+    sync_defaults = {
+        "sync_enabled": "false",
+        "sync_server_url": "",
+        "sync_token": "",
+        "sync_last_at": "2000-01-01T00:00:00Z",
+    }
+    with get_db() as conn:
+        for key, value in sync_defaults.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+
+
+async def _startup_sync() -> None:
+    """Esegue una pull dal server all'avvio (non bloccante)."""
+    await asyncio.sleep(2)  # aspetta che la DB sia pronta
+    result = await sync_client.sync_now(direction="pull")
+    if result["ok"]:
+        import logging
+        logging.getLogger("teo").info(f"[avvio] Sync completata: {result['synced_at']}")
 
 
 app = FastAPI(title="Teo", lifespan=lifespan)
@@ -40,6 +70,10 @@ class SettingsUpdate(BaseModel):
     theory_model: str | None = None
     fast_model: str | None = None
     auto_save_obsidian: str | None = None
+    # Sync settings
+    sync_enabled: str | None = None
+    sync_server_url: str | None = None
+    sync_token: str | None = None
 
 
 class UsageSettingsUpdate(BaseModel):
@@ -307,6 +341,12 @@ def api_update_settings(payload: SettingsUpdate):
             set_setting(conn, "fast_model", payload.fast_model.strip())
         if payload.auto_save_obsidian is not None:
             set_setting(conn, "auto_save_obsidian", payload.auto_save_obsidian.strip().lower())
+        if payload.sync_enabled is not None:
+            set_setting(conn, "sync_enabled", payload.sync_enabled.strip().lower())
+        if payload.sync_server_url is not None:
+            set_setting(conn, "sync_server_url", payload.sync_server_url.strip().rstrip("/"))
+        if payload.sync_token is not None:
+            set_setting(conn, "sync_token", payload.sync_token.strip())
         settings = get_all_settings(conn)
     vault_ok = Path(settings.get("vault_path", "")).expanduser().is_dir()
     return {"settings": settings, "vault_exists": vault_ok}
@@ -1448,3 +1488,63 @@ async def api_propose_syllabus(course_id: int, payload: ProposeSyllabusRequest):
 
     created_lessons = await asyncio.to_thread(_create_lessons)
     return {"lessons": proposed, "created_count": len(created_lessons), "usage": usage}
+
+
+# ---------------------------------------------------------------------------
+# Sync API
+# ---------------------------------------------------------------------------
+
+
+class SyncSettingsUpdate(BaseModel):
+    sync_enabled: str
+    sync_server_url: str = ""
+    sync_token: str = ""
+
+
+@app.get("/api/sync/status")
+def api_sync_status():
+    """Ritorna lo stato attuale della sync e la config."""
+    with get_db() as conn:
+        enabled = get_setting(conn, "sync_enabled", "false").lower() == "true"
+        url = get_setting(conn, "sync_server_url", "")
+        last_at = get_setting(conn, "sync_last_at", "")
+        # Non esporre mai il token per intero
+        raw_token = get_setting(conn, "sync_token", "")
+        token_set = bool(raw_token)
+        token_hint = (raw_token[:4] + "***") if raw_token else ""
+
+    reachable = False
+    if enabled and url and raw_token:
+        reachable = sync_client.check_server_reachable(url, raw_token, timeout=3.0)
+
+    return {
+        "sync_enabled": enabled,
+        "sync_server_url": url,
+        "sync_token_set": token_set,
+        "sync_token_hint": token_hint,
+        "sync_last_at": last_at,
+        "server_reachable": reachable,
+    }
+
+
+@app.post("/api/sync/now")
+async def api_sync_now(direction: str = "both"):
+    """Avvia una sync manuale. direction: pull | push | both"""
+    if direction not in ("pull", "push", "both"):
+        raise HTTPException(status_code=400, detail="direction deve essere pull, push o both")
+    result = await sync_client.sync_now(direction=direction)
+    if not result["ok"] and result["error"]:
+        raise HTTPException(status_code=503, detail=result["error"])
+    return result
+
+
+@app.post("/api/sync/check")
+def api_sync_check():
+    """Verifica se il server di sync è raggiungibile."""
+    with get_db() as conn:
+        url = get_setting(conn, "sync_server_url", "").rstrip("/")
+        token = get_setting(conn, "sync_token", "")
+    if not url:
+        raise HTTPException(status_code=400, detail="sync_server_url non configurato")
+    reachable = sync_client.check_server_reachable(url, token, timeout=5.0)
+    return {"reachable": reachable, "url": url}

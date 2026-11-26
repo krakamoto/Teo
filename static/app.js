@@ -1883,19 +1883,75 @@ function openSettingsModal() {
       <input id="set-autosave" type="checkbox" ${s.auto_save_obsidian === "true" ? "checked" : ""} />
       Salva/aggiorna automaticamente su Obsidian al termine della generazione
     </label>
-    <button id="set-save" class="btn btn-primary">Salva impostazioni</button>
+
+    <hr style="margin:1rem 0;opacity:.2" />
+    <div class="small" style="font-weight:600;margin-bottom:.5rem">🔄 Sincronizzazione multi-PC</div>
+    <label class="checkbox-label" style="margin-bottom:.5rem">
+      <input id="set-sync-enabled" type="checkbox" ${s.sync_enabled === "true" ? "checked" : ""} />
+      Abilita sync con il server del fisso
+    </label>
+    <label class="small">URL server (es. http://192.168.1.100:8765)</label>
+    <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="http://192.168.1.100:8765" />
+    <label class="small">Token segreto</label>
+    <input id="set-sync-token" type="password" class="input input-full" value="${escapeHtml(s.sync_token || "")}" placeholder="Lascia vuoto per non cambiare" />
+    <div style="display:flex;gap:.5rem;margin-top:.4rem">
+      <button id="set-sync-test" class="btn btn-secondary btn-sm">Testa connessione</button>
+      <button id="set-sync-now" class="btn btn-secondary btn-sm">Sincronizza ora</button>
+      <span id="set-sync-status" class="small muted" style="align-self:center"></span>
+    </div>
+    ${s.sync_last_at && s.sync_last_at > "2001" ? `<div class="small muted" style="margin-top:.3rem">Ultima sync: ${escapeHtml(s.sync_last_at.replace("T"," ").slice(0,16))} UTC</div>` : ""}
+
+    <button id="set-save" class="btn btn-primary" style="margin-top:1rem">Salva impostazioni</button>
   `
   );
-  $("set-save").onclick = async () => {
+
+  $("set-sync-test").onclick = async () => {
+    $("set-sync-status").textContent = "Verifica...";
+    const url = $("set-sync-url").value.trim();
+    const token = $("set-sync-token").value.trim() || s.sync_token || "";
+    // Salva prima, poi testa
     await api("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        vault_path: $("set-vault").value.trim(),
-        theory_model: $("set-theory-model").value,
-        fast_model: $("set-fast-model").value,
-        auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
-      }),
+      body: JSON.stringify({ sync_server_url: url, sync_token: token || undefined }),
+    });
+    try {
+      const r = await api("/api/sync/check", { method: "POST" });
+      $("set-sync-status").textContent = r.reachable ? "✓ Server raggiungibile" : "✗ Non raggiungibile";
+      $("set-sync-status").style.color = r.reachable ? "var(--accent)" : "var(--err, red)";
+    } catch (e) {
+      $("set-sync-status").textContent = "✗ Errore: " + (e.message || e);
+      $("set-sync-status").style.color = "var(--err, red)";
+    }
+  };
+
+  $("set-sync-now").onclick = async () => {
+    $("set-sync-status").textContent = "Sincronizzazione...";
+    try {
+      const r = await api("/api/sync/now?direction=both", { method: "POST" });
+      $("set-sync-status").textContent = r.ok ? "✓ Sync completata" : "✗ " + (r.error || "Errore");
+      $("set-sync-status").style.color = r.ok ? "var(--accent)" : "var(--err, red)";
+    } catch (e) {
+      $("set-sync-status").textContent = "✗ " + (e.message || e);
+      $("set-sync-status").style.color = "var(--err, red)";
+    }
+  };
+
+  $("set-save").onclick = async () => {
+    const tokenVal = $("set-sync-token").value.trim();
+    const body = {
+      vault_path: $("set-vault").value.trim(),
+      theory_model: $("set-theory-model").value,
+      fast_model: $("set-fast-model").value,
+      auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
+      sync_enabled: $("set-sync-enabled").checked ? "true" : "false",
+      sync_server_url: $("set-sync-url").value.trim(),
+    };
+    if (tokenVal) body.sync_token = tokenVal;
+    await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     });
     closeModal();
     await loadBootstrap();
