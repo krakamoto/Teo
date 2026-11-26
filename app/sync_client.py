@@ -18,7 +18,6 @@ Modalità ibrida: se il server non è raggiungibile, si usa il DB locale senza e
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
 from typing import Any
 
 import urllib.request
@@ -95,12 +94,9 @@ def _pull_blocking(url: str, token: str) -> dict[str, Any]:
 def _apply_remote_data(remote: dict[str, Any]) -> None:
     """Applica i dati scaricati dal server nel DB locale (last-write-wins)."""
     with get_db() as conn:
-        # Settings (escludi vault_path del server)
+        # Settings (escludi vault_path del server e impostazioni di sync locali)
         for key, value in (remote.get("settings") or {}).items():
-            if key == "vault_path":
-                continue
-            # Non sovrascrivere le impostazioni di sync locale
-            if key.startswith("sync_"):
+            if key == "vault_path" or key.startswith("sync_"):
                 continue
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?, ?) "
@@ -113,14 +109,20 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
             conn.execute(
                 "INSERT OR IGNORE INTO courses (id, name, obsidian_folder, description, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (row["id"], row["name"], row.get("obsidian_folder", ""),
-                 row.get("description", ""), row.get("created_at", now_iso())),
+                (
+                    str(row["id"]),
+                    row["name"],
+                    row.get("obsidian_folder", ""),
+                    row.get("description", ""),
+                    row.get("created_at", now_iso()),
+                ),
             )
 
         # Lessons (last-write-wins su updated_at)
         for row in remote.get("lessons") or []:
+            rid = str(row["id"])
             existing = conn.execute(
-                "SELECT updated_at FROM lessons WHERE id = ?", (row["id"],)
+                "SELECT updated_at FROM lessons WHERE id = ?", (rid,)
             ).fetchone()
             if existing is None:
                 conn.execute(
@@ -128,18 +130,33 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                     "(id, course_id, position, number_prefix, title, status, "
                     "obsidian_rel_path, content_md, created_at, updated_at) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (row["id"], row["course_id"], row["position"],
-                     row.get("number_prefix", ""), row["title"], row.get("status", "da_fare"),
-                     row.get("obsidian_rel_path", ""), row.get("content_md", ""),
-                     row.get("created_at", now_iso()), row["updated_at"]),
+                    (
+                        rid,
+                        str(row["course_id"]),
+                        row["position"],
+                        row.get("number_prefix", ""),
+                        row["title"],
+                        row.get("status", "da_fare"),
+                        row.get("obsidian_rel_path", ""),
+                        row.get("content_md", ""),
+                        row.get("created_at", now_iso()),
+                        row["updated_at"],
+                    ),
                 )
             elif row["updated_at"] > existing["updated_at"]:
                 conn.execute(
                     "UPDATE lessons SET position=?, number_prefix=?, title=?, status=?, "
                     "obsidian_rel_path=?, content_md=?, updated_at=? WHERE id=?",
-                    (row["position"], row.get("number_prefix", ""), row["title"],
-                     row.get("status", "da_fare"), row.get("obsidian_rel_path", ""),
-                     row.get("content_md", ""), row["updated_at"], row["id"]),
+                    (
+                        row["position"],
+                        row.get("number_prefix", ""),
+                        row["title"],
+                        row.get("status", "da_fare"),
+                        row.get("obsidian_rel_path", ""),
+                        row.get("content_md", ""),
+                        row["updated_at"],
+                        rid,
+                    ),
                 )
 
         # Lesson sources (insert-only)
@@ -148,36 +165,63 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                 "INSERT OR IGNORE INTO lesson_sources "
                 "(id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
-                (row["id"], row["lesson_id"], row["source_type"], row["label"],
-                 row["path"], row.get("page_start"), row.get("page_end"),
-                 row.get("created_at", now_iso())),
+                (
+                    str(row["id"]),
+                    str(row["lesson_id"]),
+                    row["source_type"],
+                    row["label"],
+                    row["path"],
+                    row.get("page_start"),
+                    row.get("page_end"),
+                    row.get("created_at", now_iso()),
+                ),
             )
 
-        # Chat messages (insert-only)
+        # Chat messages (insert-only, aggiorna is_doubt)
         for row in remote.get("chat_messages") or []:
+            rid = str(row["id"])
             conn.execute(
                 "INSERT OR IGNORE INTO chat_messages "
                 "(id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
-                (row["id"], row["lesson_id"], row["role"], row["content"],
-                 row.get("is_doubt", 0), row.get("model", ""),
-                 row.get("tokens", 0), row.get("created_at", now_iso())),
+                (
+                    rid,
+                    str(row["lesson_id"]),
+                    row["role"],
+                    row["content"],
+                    row.get("is_doubt", 0),
+                    row.get("model", ""),
+                    row.get("tokens", 0),
+                    row.get("created_at", now_iso()),
+                ),
             )
+            if row.get("is_doubt"):
+                conn.execute(
+                    "UPDATE chat_messages SET is_doubt=1 WHERE id=? AND is_doubt=0",
+                    (rid,),
+                )
 
         # Lesson doubts (insert-only, aggiorna integrated)
         for row in remote.get("lesson_doubts") or []:
+            rid = str(row["id"])
             conn.execute(
                 "INSERT OR IGNORE INTO lesson_doubts "
                 "(id, lesson_id, topic, detail, source, integrated, created_at) "
                 "VALUES (?,?,?,?,?,?,?)",
-                (row["id"], row["lesson_id"], row["topic"], row["detail"],
-                 row.get("source", "manual"), row.get("integrated", 0),
-                 row.get("created_at", now_iso())),
+                (
+                    rid,
+                    str(row["lesson_id"]),
+                    row["topic"],
+                    row["detail"],
+                    row.get("source", "manual"),
+                    row.get("integrated", 0),
+                    row.get("created_at", now_iso()),
+                ),
             )
             if row.get("integrated"):
                 conn.execute(
                     "UPDATE lesson_doubts SET integrated=1 WHERE id=? AND integrated=0",
-                    (row["id"],),
+                    (rid,),
                 )
 
         # Quizzes (insert-only)
@@ -186,8 +230,14 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                 "INSERT OR IGNORE INTO quizzes "
                 "(id, lesson_id, title, questions_json, model, created_at) "
                 "VALUES (?,?,?,?,?,?)",
-                (row["id"], row["lesson_id"], row["title"], row["questions_json"],
-                 row.get("model", ""), row.get("created_at", now_iso())),
+                (
+                    str(row["id"]),
+                    str(row["lesson_id"]),
+                    row["title"],
+                    row["questions_json"],
+                    row.get("model", ""),
+                    row.get("created_at", now_iso()),
+                ),
             )
 
         # Quiz attempts (insert-only)
@@ -196,8 +246,15 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                 "INSERT OR IGNORE INTO quiz_attempts "
                 "(id, quiz_id, lesson_id, score, total, answers_json, created_at) "
                 "VALUES (?,?,?,?,?,?,?)",
-                (row["id"], row["quiz_id"], row["lesson_id"], row["score"],
-                 row["total"], row["answers_json"], row.get("created_at", now_iso())),
+                (
+                    str(row["id"]),
+                    str(row["quiz_id"]),
+                    str(row["lesson_id"]),
+                    row["score"],
+                    row["total"],
+                    row["answers_json"],
+                    row.get("created_at", now_iso()),
+                ),
             )
 
         # Token usage (insert-only)
@@ -207,11 +264,18 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                 "(id, created_at, local_ts, model, purpose, input_tokens, output_tokens, "
                 "thinking_tokens, cache_read_tokens, total_tokens) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (row["id"], row["created_at"], row.get("local_ts", row["created_at"]),
-                 row.get("model", ""), row.get("purpose", ""),
-                 row.get("input_tokens", 0), row.get("output_tokens", 0),
-                 row.get("thinking_tokens", 0), row.get("cache_read_tokens", 0),
-                 row.get("total_tokens", 0)),
+                (
+                    str(row["id"]),
+                    row["created_at"],
+                    row.get("local_ts", row["created_at"]),
+                    row.get("model", ""),
+                    row.get("purpose", ""),
+                    row.get("input_tokens", 0),
+                    row.get("output_tokens", 0),
+                    row.get("thinking_tokens", 0),
+                    row.get("cache_read_tokens", 0),
+                    row.get("total_tokens", 0),
+                ),
             )
 
 
@@ -221,50 +285,72 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
 
 
 def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
-    """Raccoglie tutte le righe modificate dopo last_sync_at."""
+    """Raccoglie tutte le righe nuove/modificate dopo last_sync_at."""
     with get_db() as conn:
+        courses = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM courses WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
         lessons = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lessons WHERE updated_at > ? ORDER BY id ASC", (last_sync_at,)
+                "SELECT * FROM lessons WHERE updated_at > ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        lesson_sources = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM lesson_sources WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        chat_messages = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM chat_messages WHERE created_at > ? OR is_doubt = 1 ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
             ).fetchall()
         ]
         doubts = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lesson_doubts WHERE created_at > ? ORDER BY id ASC", (last_sync_at,)
+                "SELECT * FROM lesson_doubts WHERE created_at > ? OR integrated = 1 ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        quizzes = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM quizzes WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
             ).fetchall()
         ]
         attempts = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM quiz_attempts WHERE created_at > ? ORDER BY id ASC", (last_sync_at,)
+                "SELECT * FROM quiz_attempts WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
             ).fetchall()
         ]
-        courses = [
+        token_usage = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM courses WHERE created_at > ? ORDER BY id ASC", (last_sync_at,)
+                "SELECT * FROM token_usage WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
             ).fetchall()
         ]
     return {
-        "lessons": lessons,
-        "lesson_doubts": doubts,
-        "quiz_attempts": attempts,
         "courses": courses,
+        "lessons": lessons,
+        "lesson_sources": lesson_sources,
+        "chat_messages": chat_messages,
+        "lesson_doubts": doubts,
+        "quizzes": quizzes,
+        "quiz_attempts": attempts,
+        "token_usage": token_usage,
     }
 
 
 def _push_blocking(url: str, token: str, last_sync_at: str) -> None:
     changes = _collect_local_changes(last_sync_at)
-
-    # Sync courses prima (FK dependency)
-    if changes["courses"]:
-        _http_post(f"{url}/sync/courses", token, {"courses": changes["courses"]})
-
-    # Push il resto
-    payload = {
-        "lessons": changes["lessons"],
-        "lesson_doubts": changes["lesson_doubts"],
-        "quiz_attempts": changes["quiz_attempts"],
-    }
-    _http_post(f"{url}/sync/push", token, payload)
+    # Invia tutto in un'unica chiamata transazionale ordinata per dipendenze FK
+    _http_post(f"{url}/sync/push", token, changes, timeout=30.0)
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +371,6 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
             return {"ok": False, "error": "Sync non configurata", "synced_at": None}
 
         try:
-            # Leggi last_sync_at prima di pull (per il push successivo)
             with get_db() as conn:
                 last_sync_at = get_setting(conn, "sync_last_at", "2000-01-01T00:00:00Z")
 

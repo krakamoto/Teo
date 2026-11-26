@@ -18,11 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from fastapi import FastAPI, HTTPException, Request, Depends, Body
-from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db import get_db, init_db, now_iso, get_all_settings, set_setting
+from app.db import get_db, init_db, now_iso, set_setting
 from app.config import ensure_dirs
+
+SYNC_VERSION = "2.0.0"
 
 # ---------------------------------------------------------------------------
 # Auth
@@ -50,7 +51,7 @@ def require_token(request: Request):
 # App
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Teo Sync Server", version="1.0.0")
+app = FastAPI(title="Teo Sync Server", version=SYNC_VERSION)
 
 app.add_middleware(
     CORSMiddleware,
@@ -73,7 +74,7 @@ def startup():
 
 @app.get("/sync/health")
 def health(_: None = Depends(require_token)):
-    return {"status": "ok", "version": "1.0.0"}
+    return {"status": "ok", "version": SYNC_VERSION, "id_format": "uuid"}
 
 
 # ---------------------------------------------------------------------------
@@ -87,16 +88,34 @@ def dump_db(_: None = Depends(require_token)):
     with get_db() as conn:
         settings = dict(conn.execute("SELECT key, value FROM settings").fetchall() or [])
 
-        courses = [dict(r) for r in conn.execute("SELECT * FROM courses ORDER BY id ASC").fetchall()]
-        lessons = [dict(r) for r in conn.execute("SELECT * FROM lessons ORDER BY id ASC").fetchall()]
-        lesson_sources = [dict(r) for r in conn.execute("SELECT * FROM lesson_sources ORDER BY id ASC").fetchall()]
-        chat_messages = [dict(r) for r in conn.execute("SELECT * FROM chat_messages ORDER BY id ASC").fetchall()]
-        lesson_doubts = [dict(r) for r in conn.execute("SELECT * FROM lesson_doubts ORDER BY id ASC").fetchall()]
-        quizzes = [dict(r) for r in conn.execute("SELECT * FROM quizzes ORDER BY id ASC").fetchall()]
-        quiz_attempts = [dict(r) for r in conn.execute("SELECT * FROM quiz_attempts ORDER BY id ASC").fetchall()]
-        token_usage = [dict(r) for r in conn.execute("SELECT * FROM token_usage ORDER BY id ASC").fetchall()]
+        courses = [
+            dict(r) for r in conn.execute("SELECT * FROM courses ORDER BY created_at ASC, id ASC").fetchall()
+        ]
+        lessons = [
+            dict(r) for r in conn.execute("SELECT * FROM lessons ORDER BY created_at ASC, id ASC").fetchall()
+        ]
+        lesson_sources = [
+            dict(r) for r in conn.execute("SELECT * FROM lesson_sources ORDER BY created_at ASC, id ASC").fetchall()
+        ]
+        chat_messages = [
+            dict(r) for r in conn.execute("SELECT * FROM chat_messages ORDER BY created_at ASC, id ASC").fetchall()
+        ]
+        lesson_doubts = [
+            dict(r) for r in conn.execute("SELECT * FROM lesson_doubts ORDER BY created_at ASC, id ASC").fetchall()
+        ]
+        quizzes = [
+            dict(r) for r in conn.execute("SELECT * FROM quizzes ORDER BY created_at ASC, id ASC").fetchall()
+        ]
+        quiz_attempts = [
+            dict(r) for r in conn.execute("SELECT * FROM quiz_attempts ORDER BY created_at ASC, id ASC").fetchall()
+        ]
+        token_usage = [
+            dict(r) for r in conn.execute("SELECT * FROM token_usage ORDER BY created_at ASC, id ASC").fetchall()
+        ]
 
     return {
+        "version": SYNC_VERSION,
+        "id_format": "uuid",
         "settings": settings,
         "courses": courses,
         "lessons": lessons,
@@ -110,91 +129,195 @@ def dump_db(_: None = Depends(require_token)):
 
 
 # ---------------------------------------------------------------------------
-# Push — il client carica le righe modificate/nuove
+# Push — il client carica le righe modificate/nuove in ordine di dipendenza FK
 # ---------------------------------------------------------------------------
 
 
 @app.post("/sync/push")
 def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
     """
-    Il client invia le righe che ha modificato localmente (con updated_at > last_sync).
-    Strategia: "last-write-wins" basata sul campo updated_at (ISO-8601 UTC).
-
-    Payload atteso:
-    {
-      "lessons": [ {...lesson row...}, ... ],
-      "lesson_doubts": [ {...}, ... ],
-      "quiz_attempts": [ {...}, ... ],
-      "settings": { "key": "value", ... }   # opzionale
-    }
+    Il client invia le righe nuove/modificate localmente.
+    Strategia: UUID univoci globali + "last-write-wins" su updated_at per lessons.
     """
     with get_db() as conn:
-        # --- lessons ---
+        # 1. courses
+        for row in payload.get("courses", []):
+            conn.execute(
+                """INSERT OR IGNORE INTO courses
+                   (id, name, obsidian_folder, description, created_at)
+                   VALUES (?,?,?,?,?)""",
+                (
+                    str(row["id"]),
+                    row["name"],
+                    row.get("obsidian_folder", ""),
+                    row.get("description", ""),
+                    row.get("created_at", now_iso()),
+                ),
+            )
+
+        # 2. lessons (last-write-wins su updated_at)
         for row in payload.get("lessons", []):
-            existing = conn.execute("SELECT updated_at FROM lessons WHERE id = ?", (row["id"],)).fetchone()
+            rid = str(row["id"])
+            existing = conn.execute("SELECT updated_at FROM lessons WHERE id = ?", (rid,)).fetchone()
             if existing is None:
-                # nuova riga: insert
                 conn.execute(
                     """INSERT OR IGNORE INTO lessons
                        (id, course_id, position, number_prefix, title, status,
                         obsidian_rel_path, content_md, created_at, updated_at)
                        VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        row["id"], row["course_id"], row["position"],
-                        row.get("number_prefix", ""), row["title"], row.get("status", "da_fare"),
-                        row.get("obsidian_rel_path", ""), row.get("content_md", ""),
-                        row.get("created_at", now_iso()), row["updated_at"],
+                        rid,
+                        str(row["course_id"]),
+                        row["position"],
+                        row.get("number_prefix", ""),
+                        row["title"],
+                        row.get("status", "da_fare"),
+                        row.get("obsidian_rel_path", ""),
+                        row.get("content_md", ""),
+                        row.get("created_at", now_iso()),
+                        row["updated_at"],
                     ),
                 )
             elif row["updated_at"] > existing["updated_at"]:
-                # il client è più aggiornato: aggiorna
                 conn.execute(
                     """UPDATE lessons SET
                        position=?, number_prefix=?, title=?, status=?,
                        obsidian_rel_path=?, content_md=?, updated_at=?
                        WHERE id=?""",
                     (
-                        row["position"], row.get("number_prefix", ""), row["title"],
-                        row.get("status", "da_fare"), row.get("obsidian_rel_path", ""),
-                        row.get("content_md", ""), row["updated_at"], row["id"],
+                        row["position"],
+                        row.get("number_prefix", ""),
+                        row["title"],
+                        row.get("status", "da_fare"),
+                        row.get("obsidian_rel_path", ""),
+                        row.get("content_md", ""),
+                        row["updated_at"],
+                        rid,
                     ),
                 )
 
-        # --- lesson_doubts ---
+        # 3. lesson_sources (insert-only)
+        for row in payload.get("lesson_sources", []):
+            conn.execute(
+                """INSERT OR IGNORE INTO lesson_sources
+                   (id, lesson_id, source_type, label, path, page_start, page_end, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    str(row["id"]),
+                    str(row["lesson_id"]),
+                    row["source_type"],
+                    row["label"],
+                    row["path"],
+                    row.get("page_start"),
+                    row.get("page_end"),
+                    row.get("created_at", now_iso()),
+                ),
+            )
+
+        # 4. chat_messages (insert-only, aggiorna is_doubt)
+        for row in payload.get("chat_messages", []):
+            rid = str(row["id"])
+            conn.execute(
+                """INSERT OR IGNORE INTO chat_messages
+                   (id, lesson_id, role, content, is_doubt, model, tokens, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    str(row["lesson_id"]),
+                    row["role"],
+                    row["content"],
+                    row.get("is_doubt", 0),
+                    row.get("model", ""),
+                    row.get("tokens", 0),
+                    row.get("created_at", now_iso()),
+                ),
+            )
+            if row.get("is_doubt"):
+                conn.execute(
+                    "UPDATE chat_messages SET is_doubt=1 WHERE id=? AND is_doubt=0",
+                    (rid,),
+                )
+
+        # 5. lesson_doubts (insert-only, aggiorna integrated)
         for row in payload.get("lesson_doubts", []):
+            rid = str(row["id"])
             conn.execute(
                 """INSERT OR IGNORE INTO lesson_doubts
                    (id, lesson_id, topic, detail, source, integrated, created_at)
                    VALUES (?,?,?,?,?,?,?)""",
                 (
-                    row["id"], row["lesson_id"], row["topic"], row["detail"],
-                    row.get("source", "manual"), row.get("integrated", 0),
+                    rid,
+                    str(row["lesson_id"]),
+                    row["topic"],
+                    row["detail"],
+                    row.get("source", "manual"),
+                    row.get("integrated", 0),
                     row.get("created_at", now_iso()),
                 ),
             )
-            # Se il client lo ha integrato e il server non ancora, aggiorna
             if row.get("integrated"):
                 conn.execute(
                     "UPDATE lesson_doubts SET integrated=1 WHERE id=? AND integrated=0",
-                    (row["id"],),
+                    (rid,),
                 )
 
-        # --- quiz_attempts ---
+        # 6. quizzes (insert-only, prima di quiz_attempts per FK)
+        for row in payload.get("quizzes", []):
+            conn.execute(
+                """INSERT OR IGNORE INTO quizzes
+                   (id, lesson_id, title, questions_json, model, created_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    str(row["id"]),
+                    str(row["lesson_id"]),
+                    row["title"],
+                    row["questions_json"],
+                    row.get("model", ""),
+                    row.get("created_at", now_iso()),
+                ),
+            )
+
+        # 7. quiz_attempts (insert-only)
         for row in payload.get("quiz_attempts", []):
             conn.execute(
                 """INSERT OR IGNORE INTO quiz_attempts
                    (id, quiz_id, lesson_id, score, total, answers_json, created_at)
                    VALUES (?,?,?,?,?,?,?)""",
                 (
-                    row["id"], row["quiz_id"], row["lesson_id"], row["score"],
-                    row["total"], row["answers_json"], row.get("created_at", now_iso()),
+                    str(row["id"]),
+                    str(row["quiz_id"]),
+                    str(row["lesson_id"]),
+                    row["score"],
+                    row["total"],
+                    row["answers_json"],
+                    row.get("created_at", now_iso()),
                 ),
             )
 
-        # --- settings (selettivi: solo quelli esplicitamente mandati) ---
+        # 8. token_usage (insert-only)
+        for row in payload.get("token_usage", []):
+            conn.execute(
+                """INSERT OR IGNORE INTO token_usage
+                   (id, created_at, local_ts, model, purpose, input_tokens, output_tokens,
+                    thinking_tokens, cache_read_tokens, total_tokens)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    str(row["id"]),
+                    row["created_at"],
+                    row.get("local_ts", row["created_at"]),
+                    row.get("model", ""),
+                    row.get("purpose", ""),
+                    row.get("input_tokens", 0),
+                    row.get("output_tokens", 0),
+                    row.get("thinking_tokens", 0),
+                    row.get("cache_read_tokens", 0),
+                    row.get("total_tokens", 0),
+                ),
+            )
+
+        # 9. settings (selettivi: mai sovrascrivere vault_path o sync_*)
         for key, value in payload.get("settings", {}).items():
-            # Non sovrascrivere vault_path del server con quello del client
-            if key == "vault_path":
+            if key == "vault_path" or key.startswith("sync_"):
                 continue
             set_setting(conn, key, str(value))
 
@@ -202,7 +325,7 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
 
 
 # ---------------------------------------------------------------------------
-# Courses sync (insert-only: non cancelliamo mai dal server)
+# Courses sync (compatibilità endpoint dedicato)
 # ---------------------------------------------------------------------------
 
 
@@ -216,8 +339,11 @@ def sync_courses(payload: dict = Body(...), _: None = Depends(require_token)):
                    (id, name, obsidian_folder, description, created_at)
                    VALUES (?,?,?,?,?)""",
                 (
-                    row["id"], row["name"], row.get("obsidian_folder", ""),
-                    row.get("description", ""), row.get("created_at", now_iso()),
+                    str(row["id"]),
+                    row["name"],
+                    row.get("obsidian_folder", ""),
+                    row.get("description", ""),
+                    row.get("created_at", now_iso()),
                 ),
             )
     return {"ok": True}

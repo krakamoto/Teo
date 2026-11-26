@@ -1,9 +1,14 @@
+import os
+import shutil
 import sqlite3
+import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterator
 
 from .config import (
+    BACKUPS_DIR,
     DB_PATH,
     DEFAULT_FAST_MODEL,
     DEFAULT_THEORY_MODEL,
@@ -15,6 +20,121 @@ from .config import (
 def now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def new_id() -> str:
+    """Generate a time-ordered UUIDv7 string (RFC 9562) for collision-free multi-PC sync."""
+    ts_ms = time.time_ns() // 1_000_000
+    rand_bytes = os.urandom(10)
+    b = bytearray(16)
+    b[0:6] = ts_ms.to_bytes(6, "big")
+    b[6:16] = rand_bytes
+    b[6] = (b[6] & 0x0F) | 0x70  # version 7
+    b[8] = (b[8] & 0x3F) | 0x80  # RFC 4122 variant
+    return str(uuid.UUID(bytes=bytes(b)))
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS courses (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    obsidian_folder TEXT DEFAULT '',
+    description TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lessons (
+    id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    number_prefix TEXT DEFAULT '',
+    title TEXT NOT NULL,
+    status TEXT DEFAULT 'da_fare',
+    obsidian_rel_path TEXT DEFAULT '',
+    content_md TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lesson_sources (
+    id TEXT PRIMARY KEY,
+    lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    source_type TEXT NOT NULL,
+    label TEXT NOT NULL,
+    path TEXT NOT NULL,
+    page_start INTEGER,
+    page_end INTEGER,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY,
+    lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    is_doubt INTEGER DEFAULT 0,
+    model TEXT DEFAULT '',
+    tokens INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lesson_doubts (
+    id TEXT PRIMARY KEY,
+    lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    topic TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    source TEXT DEFAULT 'chat',
+    integrated INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quizzes (
+    id TEXT PRIMARY KEY,
+    lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    questions_json TEXT NOT NULL,
+    model TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quiz_attempts (
+    id TEXT PRIMARY KEY,
+    quiz_id TEXT NOT NULL REFERENCES quizzes(id) ON DELETE CASCADE,
+    lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    score INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    answers_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS token_usage (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    local_ts TEXT NOT NULL,
+    model TEXT DEFAULT '',
+    purpose TEXT DEFAULT '',
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    thinking_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    total_tokens INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_ts ON token_usage(local_ts);
+
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    quota_key TEXT NOT NULL,
+    remaining_fraction REAL NOT NULL,
+    reset_time TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_quota_snap ON quota_snapshots(quota_key, ts);
+"""
 
 
 @contextmanager
@@ -35,114 +155,220 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _needs_uuid_migration(conn: sqlite3.Connection) -> bool:
+    """Return True if an existing courses table still uses INTEGER primary keys."""
+    cols = conn.execute("PRAGMA table_info(courses)").fetchall()
+    if not cols:
+        return False
+    for col in cols:
+        if col["name"] == "id":
+            return (col["type"] or "").upper().startswith("INT")
+    return False
+
+
+def _migrate_integer_ids_to_uuid(conn: sqlite3.Connection) -> None:
+    """Migrate an existing INTEGER-ID database to UUID TEXT primary keys in-place."""
+    if DB_PATH.is_file():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        backup_path = BACKUPS_DIR / f"study_pre_uuid_{stamp}.db"
+        shutil.copy2(DB_PATH, backup_path)
+
+    def _fetch_all(table: str) -> list[dict]:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if not exists:
+            return []
+        return [dict(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY id ASC").fetchall()]
+
+    courses = _fetch_all("courses")
+    lessons = _fetch_all("lessons")
+    lesson_sources = _fetch_all("lesson_sources")
+    chat_messages = _fetch_all("chat_messages")
+    lesson_doubts = _fetch_all("lesson_doubts")
+    quizzes = _fetch_all("quizzes")
+    quiz_attempts = _fetch_all("quiz_attempts")
+    token_usage = _fetch_all("token_usage")
+
+    course_map = {r["id"]: new_id() for r in courses}
+    lesson_map = {r["id"]: new_id() for r in lessons}
+    quiz_map = {r["id"]: new_id() for r in quizzes}
+
+    conn.execute("PRAGMA foreign_keys = OFF")
+    for table in (
+        "quiz_attempts",
+        "quizzes",
+        "lesson_doubts",
+        "chat_messages",
+        "lesson_sources",
+        "lessons",
+        "courses",
+        "token_usage",
+    ):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+    conn.executescript(SCHEMA_SQL)
+
+    for r in courses:
+        conn.execute(
+            "INSERT INTO courses (id, name, obsidian_folder, description, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                course_map[r["id"]],
+                r["name"],
+                r.get("obsidian_folder", ""),
+                r.get("description", ""),
+                r["created_at"],
+            ),
+        )
+
+    for r in lessons:
+        cid = course_map.get(r["course_id"])
+        if not cid:
+            continue
+        conn.execute(
+            "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, "
+            "obsidian_rel_path, content_md, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                lesson_map[r["id"]],
+                cid,
+                r["position"],
+                r.get("number_prefix", ""),
+                r["title"],
+                r.get("status", "da_fare"),
+                r.get("obsidian_rel_path", ""),
+                r.get("content_md", ""),
+                r["created_at"],
+                r["updated_at"],
+            ),
+        )
+
+    for r in lesson_sources:
+        lid = lesson_map.get(r["lesson_id"])
+        if not lid:
+            continue
+        conn.execute(
+            "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, "
+            "page_start, page_end, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id(),
+                lid,
+                r["source_type"],
+                r["label"],
+                r["path"],
+                r.get("page_start"),
+                r.get("page_end"),
+                r["created_at"],
+            ),
+        )
+
+    for r in chat_messages:
+        lid = lesson_map.get(r["lesson_id"])
+        if not lid:
+            continue
+        conn.execute(
+            "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id(),
+                lid,
+                r["role"],
+                r["content"],
+                r.get("is_doubt", 0),
+                r.get("model", ""),
+                r.get("tokens", 0),
+                r["created_at"],
+            ),
+        )
+
+    for r in lesson_doubts:
+        lid = lesson_map.get(r["lesson_id"])
+        if not lid:
+            continue
+        conn.execute(
+            "INSERT INTO lesson_doubts (id, lesson_id, topic, detail, source, integrated, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id(),
+                lid,
+                r["topic"],
+                r["detail"],
+                r.get("source", "chat"),
+                r.get("integrated", 0),
+                r["created_at"],
+            ),
+        )
+
+    for r in quizzes:
+        lid = lesson_map.get(r["lesson_id"])
+        if not lid:
+            continue
+        conn.execute(
+            "INSERT INTO quizzes (id, lesson_id, title, questions_json, model, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                quiz_map[r["id"]],
+                lid,
+                r["title"],
+                r["questions_json"],
+                r.get("model", ""),
+                r["created_at"],
+            ),
+        )
+
+    for r in quiz_attempts:
+        qid = quiz_map.get(r["quiz_id"])
+        lid = lesson_map.get(r["lesson_id"])
+        if not qid or not lid:
+            continue
+        conn.execute(
+            "INSERT INTO quiz_attempts (id, quiz_id, lesson_id, score, total, answers_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id(),
+                qid,
+                lid,
+                r["score"],
+                r["total"],
+                r["answers_json"],
+                r["created_at"],
+            ),
+        )
+
+    for r in token_usage:
+        conn.execute(
+            "INSERT INTO token_usage (id, created_at, local_ts, model, purpose, input_tokens, "
+            "output_tokens, thinking_tokens, cache_read_tokens, total_tokens) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id(),
+                r["created_at"],
+                r["local_ts"],
+                r.get("model", ""),
+                r.get("purpose", ""),
+                r.get("input_tokens", 0),
+                r.get("output_tokens", 0),
+                r.get("thinking_tokens", 0),
+                r.get("cache_read_tokens", 0),
+                r.get("total_tokens", 0),
+            ),
+        )
+
+    # Reset sync cursor so migrated UUID rows are pushed to the server on next sync
+    set_setting(conn, "sync_last_at", "2000-01-01T00:00:00Z")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
 def init_db() -> None:
-    """Create database schema and seed default settings."""
+    """Create database schema, migrate INTEGER IDs to UUID if needed, and seed default settings."""
     with get_db() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS courses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                obsidian_folder TEXT DEFAULT '',
-                description TEXT DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS lessons (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-                position INTEGER NOT NULL,
-                number_prefix TEXT DEFAULT '',
-                title TEXT NOT NULL,
-                status TEXT DEFAULT 'da_fare',
-                obsidian_rel_path TEXT DEFAULT '',
-                content_md TEXT DEFAULT '',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS lesson_sources (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-                source_type TEXT NOT NULL,
-                label TEXT NOT NULL,
-                path TEXT NOT NULL,
-                page_start INTEGER,
-                page_end INTEGER,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS chat_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                is_doubt INTEGER DEFAULT 0,
-                model TEXT DEFAULT '',
-                tokens INTEGER DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS lesson_doubts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-                topic TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                source TEXT DEFAULT 'chat',
-                integrated INTEGER DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS quizzes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-                title TEXT NOT NULL,
-                questions_json TEXT NOT NULL,
-                model TEXT DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS quiz_attempts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                quiz_id INTEGER NOT NULL REFERENCES quizzes(id) ON DELETE CASCADE,
-                lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-                score INTEGER NOT NULL,
-                total INTEGER NOT NULL,
-                answers_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS token_usage (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                local_ts TEXT NOT NULL,
-                model TEXT DEFAULT '',
-                purpose TEXT DEFAULT '',
-                input_tokens INTEGER DEFAULT 0,
-                output_tokens INTEGER DEFAULT 0,
-                thinking_tokens INTEGER DEFAULT 0,
-                cache_read_tokens INTEGER DEFAULT 0,
-                total_tokens INTEGER DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_token_usage_ts ON token_usage(local_ts);
-
-            CREATE TABLE IF NOT EXISTS quota_snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                quota_key TEXT NOT NULL,
-                remaining_fraction REAL NOT NULL,
-                reset_time TEXT DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_quota_snap ON quota_snapshots(quota_key, ts);
-            """
-        )
+        if _needs_uuid_migration(conn):
+            _migrate_integer_ids_to_uuid(conn)
+        else:
+            conn.executescript(SCHEMA_SQL)
 
         defaults = {
             "vault_path": DEFAULT_VAULT_PATH,

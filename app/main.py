@@ -15,7 +15,7 @@ import asyncio
 
 from . import agy_client, obsidian, pdf_utils, prompts, quota, usage, sync_client
 from .config import STATIC_DIR, UPLOADS_DIR, ensure_dirs
-from .db import get_all_settings, get_db, get_setting, init_db, now_iso, set_setting
+from .db import get_all_settings, get_db, get_setting, init_db, new_id, now_iso, set_setting
 
 
 @asynccontextmanager
@@ -150,7 +150,7 @@ class LessonUpdate(BaseModel):
 
 
 class ReorderRequest(BaseModel):
-    lesson_ids: list[int]
+    lesson_ids: list[str]
 
 
 class SourceLinkRequest(BaseModel):
@@ -205,7 +205,7 @@ class QuizAttemptRequest(BaseModel):
 
 class QuizAskRequest(BaseModel):
     question: str
-    attempt_id: int | None = None
+    attempt_id: str | None = None
     question_index: int | None = None
     model: str = ""
 
@@ -244,32 +244,32 @@ def _vault_root(conn) -> Path:
     return Path(get_setting(conn, "vault_path")).expanduser()
 
 
-def _get_course_or_404(conn, course_id: int) -> dict[str, Any]:
+def _get_course_or_404(conn, course_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Corso non trovato")
     return dict(row)
 
 
-def _get_lesson_or_404(conn, lesson_id: int) -> dict[str, Any]:
+def _get_lesson_or_404(conn, lesson_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM lessons WHERE id = ?", (lesson_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Lezione non trovata")
     return dict(row)
 
 
-def _get_prior_lessons(conn, course_id: int, position: int) -> list[dict[str, Any]]:
+def _get_prior_lessons(conn, course_id: str, position: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT id, position, number_prefix, title, status FROM lessons "
-        "WHERE course_id = ? AND position < ? ORDER BY position ASC, id ASC",
+        "WHERE course_id = ? AND position < ? ORDER BY position ASC, created_at ASC, id ASC",
         (course_id, position),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def _collect_sources_text(conn, lesson_id: int, vault_root: Path, max_total_chars: int = 58000) -> str:
+def _collect_sources_text(conn, lesson_id: str, vault_root: Path, max_total_chars: int = 58000) -> str:
     rows = conn.execute(
-        "SELECT * FROM lesson_sources WHERE lesson_id = ? ORDER BY id ASC",
+        "SELECT * FROM lesson_sources WHERE lesson_id = ? ORDER BY created_at ASC, id ASC",
         (lesson_id,),
     ).fetchall()
     if not rows:
@@ -324,7 +324,7 @@ def _format_lesson_summary(conn, lesson_row: dict[str, Any]) -> dict[str, Any]:
     ).fetchone()["c"]
     best_attempt = conn.execute(
         "SELECT score, total, created_at FROM quiz_attempts WHERE lesson_id = ? "
-        "ORDER BY CAST(score AS REAL) / CASE WHEN total > 0 THEN total ELSE 1 END DESC, id DESC LIMIT 1",
+        "ORDER BY CAST(score AS REAL) / CASE WHEN total > 0 THEN total ELSE 1 END DESC, created_at DESC, id DESC LIMIT 1",
         (lid,),
     ).fetchone()
     quiz_cnt = conn.execute(
@@ -494,7 +494,7 @@ def api_vault_asset(filename: str = Query(...), course_folder: str = ""):
 @app.get("/api/courses")
 def api_list_courses():
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM courses ORDER BY id DESC").fetchall()
+        rows = conn.execute("SELECT * FROM courses ORDER BY created_at DESC, id DESC").fetchall()
         result = []
         for row in rows:
             c = dict(row)
@@ -520,16 +520,17 @@ def api_create_course(payload: CourseCreate):
     if not payload.name.strip():
         raise HTTPException(status_code=400, detail="Il nome del corso è obbligatorio")
     with get_db() as conn:
-        cur = conn.execute(
-            "INSERT INTO courses (name, obsidian_folder, description, created_at) VALUES (?, ?, ?, ?)",
-            (payload.name.strip(), payload.obsidian_folder.strip(), payload.description.strip(), now_iso()),
+        cid = new_id()
+        conn.execute(
+            "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, ?, ?)",
+            (cid, payload.name.strip(), payload.obsidian_folder.strip(), payload.description.strip(), now_iso()),
         )
-        course = _get_course_or_404(conn, cur.lastrowid)
+        course = _get_course_or_404(conn, cid)
     return {"course": course}
 
 
 @app.delete("/api/courses/{course_id}")
-def api_delete_course(course_id: int):
+def api_delete_course(course_id: str):
     with get_db() as conn:
         _get_course_or_404(conn, course_id)
         conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
@@ -553,11 +554,11 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
         if existing_course:
             course_id = existing_course["id"]
         else:
-            cur = conn.execute(
-                "INSERT INTO courses (name, obsidian_folder, description, created_at) VALUES (?, ?, ?, ?)",
-                (course_name, folder, f"Sincronizzato da Obsidian: {folder}", now_iso()),
+            course_id = new_id()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, ?, ?)",
+                (course_id, course_name, folder, f"Sincronizzato da Obsidian: {folder}", now_iso()),
             )
-            course_id = cur.lastrowid
 
         max_pos_row = conn.execute(
             "SELECT COALESCE(MAX(position), 0) AS m FROM lessons WHERE course_id = ?", (course_id,)
@@ -589,10 +590,12 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
                     )
                 updated_count += 1
             else:
+                ts = now_iso()
                 conn.execute(
-                    "INSERT INTO lessons (course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
+                        new_id(),
                         course_id,
                         next_pos,
                         n["number_prefix"],
@@ -600,8 +603,8 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
                         mapped_status,
                         n["rel_path"],
                         note_data["body"],
-                        now_iso(),
-                        now_iso(),
+                        ts,
+                        ts,
                     ),
                 )
                 next_pos += 1
@@ -622,11 +625,11 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
 
 
 @app.get("/api/courses/{course_id}/lessons")
-def api_list_lessons(course_id: int):
+def api_list_lessons(course_id: str):
     with get_db() as conn:
         course = _get_course_or_404(conn, course_id)
         rows = conn.execute(
-            "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC, id ASC",
+            "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
             (course_id,),
         ).fetchall()
         lessons = [_format_lesson_summary(conn, dict(r)) for r in rows]
@@ -634,7 +637,7 @@ def api_list_lessons(course_id: int):
 
 
 @app.post("/api/courses/{course_id}/lessons")
-def api_create_lesson(course_id: int, payload: LessonCreate):
+def api_create_lesson(course_id: str, payload: LessonCreate):
     if not payload.title.strip():
         raise HTTPException(status_code=400, detail="Il titolo della lezione è obbligatorio")
     with get_db() as conn:
@@ -669,30 +672,31 @@ def api_create_lesson(course_id: int, payload: LessonCreate):
                 pass
 
         ts = now_iso()
-        cur = conn.execute(
-            "INSERT INTO lessons (course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (course_id, pos, prefix, payload.title.strip(), payload.status, rel_path, content_md, ts, ts),
+        lid = new_id()
+        conn.execute(
+            "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (lid, course_id, pos, prefix, payload.title.strip(), payload.status, rel_path, content_md, ts, ts),
         )
-        lesson = _format_lesson_summary(conn, _get_lesson_or_404(conn, cur.lastrowid))
+        lesson = _format_lesson_summary(conn, _get_lesson_or_404(conn, lid))
     return {"lesson": lesson}
 
 
 @app.get("/api/lessons/{lesson_id}")
-def api_get_lesson_detail(lesson_id: int):
+def api_get_lesson_detail(lesson_id: str):
     with get_db() as conn:
         lesson = _get_lesson_or_404(conn, lesson_id)
         course = _get_course_or_404(conn, lesson["course_id"])
         sources = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM lesson_sources WHERE lesson_id = ? ORDER BY id ASC", (lesson_id,)
+                "SELECT * FROM lesson_sources WHERE lesson_id = ? ORDER BY created_at ASC, id ASC", (lesson_id,)
             ).fetchall()
         ]
         doubts = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM lesson_doubts WHERE lesson_id = ? ORDER BY integrated ASC, id DESC",
+                "SELECT * FROM lesson_doubts WHERE lesson_id = ? ORDER BY integrated ASC, created_at DESC, id DESC",
                 (lesson_id,),
             ).fetchall()
         ]
@@ -708,7 +712,7 @@ def api_get_lesson_detail(lesson_id: int):
 
 
 @app.patch("/api/lessons/{lesson_id}")
-def api_update_lesson(lesson_id: int, payload: LessonUpdate):
+def api_update_lesson(lesson_id: str, payload: LessonUpdate):
     with get_db() as conn:
         lesson = _get_lesson_or_404(conn, lesson_id)
         title = payload.title.strip() if payload.title is not None else lesson["title"]
@@ -726,7 +730,7 @@ def api_update_lesson(lesson_id: int, payload: LessonUpdate):
 
 
 @app.delete("/api/lessons/{lesson_id}")
-def api_delete_lesson(lesson_id: int):
+def api_delete_lesson(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
         conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
@@ -734,13 +738,14 @@ def api_delete_lesson(lesson_id: int):
 
 
 @app.post("/api/courses/{course_id}/reorder")
-def api_reorder_lessons(course_id: int, payload: ReorderRequest):
+def api_reorder_lessons(course_id: str, payload: ReorderRequest):
     with get_db() as conn:
         _get_course_or_404(conn, course_id)
+        ts = now_iso()
         for idx, lid in enumerate(payload.lesson_ids, start=1):
             conn.execute(
-                "UPDATE lessons SET position = ? WHERE id = ? AND course_id = ?",
-                (idx, lid, course_id),
+                "UPDATE lessons SET position = ?, updated_at = ? WHERE id = ? AND course_id = ?",
+                (idx, ts, lid, course_id),
             )
     return {"reordered": True}
 
@@ -761,7 +766,7 @@ def api_pdf_info(payload: PdfInfoRequest):
 
 @app.post("/api/lessons/{lesson_id}/sources/upload")
 async def api_upload_source_pdf(
-    lesson_id: int,
+    lesson_id: str,
     file: UploadFile = File(...),
     page_start: int | None = Form(default=None),
     page_end: int | None = Form(default=None),
@@ -773,23 +778,24 @@ async def api_upload_source_pdf(
 
     ensure_dirs()
     safe_name = obsidian.sanitize_filename(Path(file.filename).stem) + ".pdf"
-    dest = UPLOADS_DIR / f"lesson_{lesson_id}_{uuid.uuid4().hex[:8]}_{safe_name}"
+    dest = UPLOADS_DIR / f"lesson_{lesson_id[:8]}_{uuid.uuid4().hex[:8]}_{safe_name}"
     content = await file.read()
     dest.write_bytes(content)
 
     with get_db() as conn:
-        cur = conn.execute(
-            "INSERT INTO lesson_sources (lesson_id, source_type, label, path, page_start, page_end, created_at) "
-            "VALUES (?, 'pdf_upload', ?, ?, ?, ?, ?)",
-            (lesson_id, file.filename, str(dest), page_start, page_end, now_iso()),
+        sid = new_id()
+        conn.execute(
+            "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
+            "VALUES (?, ?, 'pdf_upload', ?, ?, ?, ?, ?)",
+            (sid, lesson_id, file.filename, str(dest), page_start, page_end, now_iso()),
         )
-        src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (cur.lastrowid,)).fetchone())
+        src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
     pages = pdf_utils.get_pdf_page_count(str(dest))
     return {"source": src, "pages": pages}
 
 
 @app.post("/api/lessons/{lesson_id}/sources/link")
-def api_link_source(lesson_id: int, payload: SourceLinkRequest):
+def api_link_source(lesson_id: str, payload: SourceLinkRequest):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
         root = _vault_root(conn)
@@ -810,17 +816,18 @@ def api_link_source(lesson_id: int, payload: SourceLinkRequest):
         else:
             raise HTTPException(status_code=400, detail="Tipo di fonte non valido")
 
-        cur = conn.execute(
-            "INSERT INTO lesson_sources (lesson_id, source_type, label, path, page_start, page_end, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (lesson_id, stype, label, stored_path, payload.page_start, payload.page_end, now_iso()),
+        sid = new_id()
+        conn.execute(
+            "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (sid, lesson_id, stype, label, stored_path, payload.page_start, payload.page_end, now_iso()),
         )
-        src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (cur.lastrowid,)).fetchone())
+        src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
     return {"source": src}
 
 
 @app.delete("/api/sources/{source_id}")
-def api_delete_source(source_id: int):
+def api_delete_source(source_id: str):
     with get_db() as conn:
         row = conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (source_id,)).fetchone()
         if not row:
@@ -838,7 +845,7 @@ def api_delete_source(source_id: int):
 # ---------------------------------------------------------------------------
 
 
-def _save_lesson_obsidian_sync(conn, lesson_id: int) -> dict[str, Any]:
+def _save_lesson_obsidian_sync(conn, lesson_id: str) -> dict[str, Any]:
     lesson = _get_lesson_or_404(conn, lesson_id)
     course = _get_course_or_404(conn, lesson["course_id"])
     root = _vault_root(conn)
@@ -860,7 +867,7 @@ def _save_lesson_obsidian_sync(conn, lesson_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/lessons/{lesson_id}/save-obsidian")
-def api_save_lesson_obsidian(lesson_id: int):
+def api_save_lesson_obsidian(lesson_id: str):
     with get_db() as conn:
         try:
             res = _save_lesson_obsidian_sync(conn, lesson_id)
@@ -870,7 +877,7 @@ def api_save_lesson_obsidian(lesson_id: int):
 
 
 @app.post("/api/lessons/{lesson_id}/reload-obsidian")
-def api_reload_lesson_obsidian(lesson_id: int):
+def api_reload_lesson_obsidian(lesson_id: str):
     with get_db() as conn:
         lesson = _get_lesson_or_404(conn, lesson_id)
         course = _get_course_or_404(conn, lesson["course_id"])
@@ -900,7 +907,7 @@ def api_reload_lesson_obsidian(lesson_id: int):
 
 
 @app.post("/api/lessons/{lesson_id}/generate")
-async def api_generate_lesson_theory(lesson_id: int, payload: GenerateTheoryRequest):
+async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequest):
     def _prepare():
         with get_db() as conn:
             lesson = _get_lesson_or_404(conn, lesson_id)
@@ -980,17 +987,17 @@ async def api_generate_lesson_theory(lesson_id: int, payload: GenerateTheoryRequ
 
 
 @app.get("/api/lessons/{lesson_id}/chat")
-def api_get_chat(lesson_id: int):
+def api_get_chat(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
         rows = conn.execute(
-            "SELECT * FROM chat_messages WHERE lesson_id = ? ORDER BY id ASC", (lesson_id,)
+            "SELECT * FROM chat_messages WHERE lesson_id = ? ORDER BY created_at ASC, id ASC", (lesson_id,)
         ).fetchall()
     return {"messages": [dict(r) for r in rows]}
 
 
 @app.delete("/api/lessons/{lesson_id}/chat")
-def api_clear_chat(lesson_id: int):
+def api_clear_chat(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
         conn.execute("DELETE FROM chat_messages WHERE lesson_id = ?", (lesson_id,))
@@ -998,7 +1005,7 @@ def api_clear_chat(lesson_id: int):
 
 
 @app.post("/api/lessons/{lesson_id}/chat")
-async def api_send_chat(lesson_id: int, payload: ChatSendRequest):
+async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
     user_msg = payload.message.strip()
     if not user_msg:
         raise HTTPException(status_code=400, detail="Messaggio vuoto")
@@ -1013,17 +1020,17 @@ async def api_send_chat(lesson_id: int, payload: ChatSendRequest):
             history = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT role, content FROM chat_messages WHERE lesson_id = ? ORDER BY id ASC",
+                    "SELECT role, content FROM chat_messages WHERE lesson_id = ? ORDER BY created_at ASC, id ASC",
                     (lesson_id,),
                 ).fetchall()
             ]
             model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
-            cur = conn.execute(
-                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, created_at) "
-                "VALUES (?, 'user', ?, 0, ?, ?)",
-                (lesson_id, user_msg, model, now_iso()),
+            user_msg_id = new_id()
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, created_at) "
+                "VALUES (?, ?, 'user', ?, 0, ?, ?)",
+                (user_msg_id, lesson_id, user_msg, model, now_iso()),
             )
-            user_msg_id = cur.lastrowid
         return lesson, course, prior, sources_text, history, model, user_msg_id
 
     lesson, course, prior, sources_text, history, model, user_msg_id = await asyncio.to_thread(_prepare)
@@ -1038,14 +1045,15 @@ async def api_send_chat(lesson_id: int, payload: ChatSendRequest):
         user_message=user_msg,
     )
 
-    def _save_reply(reply: str, total_tokens: int) -> int:
+    def _save_reply(reply: str, total_tokens: int) -> str:
         with get_db() as conn:
-            cur = conn.execute(
-                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, tokens, created_at) "
-                "VALUES (?, 'assistant', ?, 0, ?, ?, ?)",
-                (lesson_id, reply, model, total_tokens, now_iso()),
+            assistant_id = new_id()
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, ?, 'assistant', ?, 0, ?, ?, ?)",
+                (assistant_id, lesson_id, reply, model, total_tokens, now_iso()),
             )
-            return int(cur.lastrowid)
+            return assistant_id
 
     async def event_stream():
         yield _sse({"type": "user_saved", "user_message_id": user_msg_id})
@@ -1076,7 +1084,7 @@ async def api_send_chat(lesson_id: int, payload: ChatSendRequest):
 
 
 @app.patch("/api/chat/{msg_id}/flag")
-def api_flag_chat_message(msg_id: int, payload: ChatFlagRequest):
+def api_flag_chat_message(msg_id: str, payload: ChatFlagRequest):
     with get_db() as conn:
         row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (msg_id,)).fetchone()
         if not row:
@@ -1088,43 +1096,45 @@ def api_flag_chat_message(msg_id: int, payload: ChatFlagRequest):
         created_doubt = None
         if payload.is_doubt:
             topic = payload.topic.strip() or (row["content"][:80].replace("\n", " ") + "...")
-            cur = conn.execute(
-                "INSERT INTO lesson_doubts (lesson_id, topic, detail, source, integrated, created_at) "
-                "VALUES (?, ?, ?, 'chat', 0, ?)",
-                (row["lesson_id"], topic, row["content"][:2000], now_iso()),
+            did = new_id()
+            conn.execute(
+                "INSERT INTO lesson_doubts (id, lesson_id, topic, detail, source, integrated, created_at) "
+                "VALUES (?, ?, ?, ?, 'chat', 0, ?)",
+                (did, row["lesson_id"], topic, row["content"][:2000], now_iso()),
             )
-            created_doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (cur.lastrowid,)).fetchone())
+            created_doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (did,)).fetchone())
     return {"is_doubt": payload.is_doubt, "doubt": created_doubt}
 
 
 @app.get("/api/lessons/{lesson_id}/doubts")
-def api_list_doubts(lesson_id: int):
+def api_list_doubts(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
         rows = conn.execute(
-            "SELECT * FROM lesson_doubts WHERE lesson_id = ? ORDER BY integrated ASC, id DESC",
+            "SELECT * FROM lesson_doubts WHERE lesson_id = ? ORDER BY integrated ASC, created_at DESC, id DESC",
             (lesson_id,),
         ).fetchall()
     return {"doubts": [dict(r) for r in rows]}
 
 
 @app.post("/api/lessons/{lesson_id}/doubts")
-def api_create_doubt(lesson_id: int, payload: DoubtCreateRequest):
+def api_create_doubt(lesson_id: str, payload: DoubtCreateRequest):
     if not payload.topic.strip() or not payload.detail.strip():
         raise HTTPException(status_code=400, detail="Argomento e dettaglio obbligatori")
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
-        cur = conn.execute(
-            "INSERT INTO lesson_doubts (lesson_id, topic, detail, source, integrated, created_at) "
-            "VALUES (?, ?, ?, ?, 0, ?)",
-            (lesson_id, payload.topic.strip(), payload.detail.strip(), payload.source, now_iso()),
+        did = new_id()
+        conn.execute(
+            "INSERT INTO lesson_doubts (id, lesson_id, topic, detail, source, integrated, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?)",
+            (did, lesson_id, payload.topic.strip(), payload.detail.strip(), payload.source, now_iso()),
         )
-        doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (cur.lastrowid,)).fetchone())
+        doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (did,)).fetchone())
     return {"doubt": doubt}
 
 
 @app.delete("/api/doubts/{doubt_id}")
-def api_delete_doubt(doubt_id: int):
+def api_delete_doubt(doubt_id: str):
     with get_db() as conn:
         row = conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (doubt_id,)).fetchone()
         if not row:
@@ -1134,7 +1144,7 @@ def api_delete_doubt(doubt_id: int):
 
 
 @app.post("/api/lessons/{lesson_id}/integrate-doubts")
-async def api_integrate_doubts(lesson_id: int, payload: IntegrateDoubtsRequest):
+async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
     def _prepare():
         with get_db() as conn:
             lesson = _get_lesson_or_404(conn, lesson_id)
@@ -1142,14 +1152,14 @@ async def api_integrate_doubts(lesson_id: int, payload: IntegrateDoubtsRequest):
             doubts = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM lesson_doubts WHERE lesson_id = ? AND integrated = 0 ORDER BY id ASC",
+                    "SELECT * FROM lesson_doubts WHERE lesson_id = ? AND integrated = 0 ORDER BY created_at ASC, id ASC",
                     (lesson_id,),
                 ).fetchall()
             ]
             chat_history = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT role, content, is_doubt FROM chat_messages WHERE lesson_id = ? ORDER BY id ASC",
+                    "SELECT role, content, is_doubt FROM chat_messages WHERE lesson_id = ? ORDER BY created_at ASC, id ASC",
                     (lesson_id,),
                 ).fetchall()
             ]
@@ -1223,11 +1233,11 @@ async def api_integrate_doubts(lesson_id: int, payload: IntegrateDoubtsRequest):
 
 
 @app.get("/api/lessons/{lesson_id}/quizzes")
-def api_list_quizzes(lesson_id: int):
+def api_list_quizzes(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
         qrows = conn.execute(
-            "SELECT * FROM quizzes WHERE lesson_id = ? ORDER BY id DESC", (lesson_id,)
+            "SELECT * FROM quizzes WHERE lesson_id = ? ORDER BY created_at DESC, id DESC", (lesson_id,)
         ).fetchall()
         quizzes = []
         for q in qrows:
@@ -1235,7 +1245,7 @@ def api_list_quizzes(lesson_id: int):
             item["questions"] = json.loads(item.pop("questions_json"))
             attempts = []
             for a in conn.execute(
-                "SELECT id, score, total, answers_json, created_at FROM quiz_attempts WHERE quiz_id = ? ORDER BY id DESC",
+                "SELECT id, score, total, answers_json, created_at FROM quiz_attempts WHERE quiz_id = ? ORDER BY created_at DESC, id DESC",
                 (q["id"],),
             ).fetchall():
                 att = dict(a)
@@ -1247,7 +1257,7 @@ def api_list_quizzes(lesson_id: int):
 
 
 @app.post("/api/lessons/{lesson_id}/quizzes/generate")
-async def api_generate_quiz(lesson_id: int, payload: QuizGenerateRequest):
+async def api_generate_quiz(lesson_id: str, payload: QuizGenerateRequest):
     def _prepare():
         with get_db() as conn:
             lesson = _get_lesson_or_404(conn, lesson_id)
@@ -1294,11 +1304,12 @@ async def api_generate_quiz(lesson_id: int, payload: QuizGenerateRequest):
 
     def _save_quiz():
         with get_db() as conn:
-            cur = conn.execute(
-                "INSERT INTO quizzes (lesson_id, title, questions_json, model, created_at) VALUES (?, ?, ?, ?, ?)",
-                (lesson_id, title, json.dumps(questions, ensure_ascii=False), model, now_iso()),
+            qid = new_id()
+            conn.execute(
+                "INSERT INTO quizzes (id, lesson_id, title, questions_json, model, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (qid, lesson_id, title, json.dumps(questions, ensure_ascii=False), model, now_iso()),
             )
-            row = dict(conn.execute("SELECT * FROM quizzes WHERE id = ?", (cur.lastrowid,)).fetchone())
+            row = dict(conn.execute("SELECT * FROM quizzes WHERE id = ?", (qid,)).fetchone())
             row["questions"] = json.loads(row.pop("questions_json"))
             row["attempts"] = []
         return row
@@ -1308,7 +1319,7 @@ async def api_generate_quiz(lesson_id: int, payload: QuizGenerateRequest):
 
 
 @app.post("/api/quizzes/{quiz_id}/attempt")
-def api_submit_quiz_attempt(quiz_id: int, payload: QuizAttemptRequest):
+def api_submit_quiz_attempt(quiz_id: str, payload: QuizAttemptRequest):
     with get_db() as conn:
         qrow = conn.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
         if not qrow:
@@ -1337,12 +1348,12 @@ def api_submit_quiz_attempt(quiz_id: int, payload: QuizAttemptRequest):
                 }
             )
 
-        cur = conn.execute(
-            "INSERT INTO quiz_attempts (quiz_id, lesson_id, score, total, answers_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (quiz_id, qrow["lesson_id"], score, len(questions), json.dumps(payload.answers), now_iso()),
+        attempt_id = new_id()
+        conn.execute(
+            "INSERT INTO quiz_attempts (id, quiz_id, lesson_id, score, total, answers_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (attempt_id, quiz_id, qrow["lesson_id"], score, len(questions), json.dumps(payload.answers), now_iso()),
         )
-        attempt_id = cur.lastrowid
 
     return {
         "attempt_id": attempt_id,
@@ -1353,7 +1364,7 @@ def api_submit_quiz_attempt(quiz_id: int, payload: QuizAttemptRequest):
 
 
 @app.post("/api/quizzes/{quiz_id}/ask")
-async def api_ask_quiz_followup(quiz_id: int, payload: QuizAskRequest):
+async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
     user_q = payload.question.strip()
     if not user_q:
         raise HTTPException(status_code=400, detail="Scrivi una domanda sul quiz")
@@ -1375,7 +1386,7 @@ async def api_ask_quiz_followup(quiz_id: int, payload: QuizAskRequest):
                 ).fetchone()
             else:
                 att_row = conn.execute(
-                    "SELECT * FROM quiz_attempts WHERE quiz_id = ? ORDER BY id DESC LIMIT 1",
+                    "SELECT * FROM quiz_attempts WHERE quiz_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
                     (quiz_id,),
                 ).fetchone()
 
@@ -1389,12 +1400,12 @@ async def api_ask_quiz_followup(quiz_id: int, payload: QuizAskRequest):
             user_answers = json.loads(att_row["answers_json"])
             model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
 
-            cur = conn.execute(
-                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, created_at) "
-                "VALUES (?, 'user', ?, 0, ?, ?)",
-                (lesson["id"], f"[Quiz: {qrow['title']}] {user_q}", model, now_iso()),
+            user_msg_id = new_id()
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, created_at) "
+                "VALUES (?, ?, 'user', ?, 0, ?, ?)",
+                (user_msg_id, lesson["id"], f"[Quiz: {qrow['title']}] {user_q}", model, now_iso()),
             )
-            user_msg_id = cur.lastrowid
         return qrow, lesson, course, prior, questions, user_answers, model, user_msg_id
 
     qrow, lesson, course, prior, questions, user_answers, model, user_msg_id = await asyncio.to_thread(_prepare)
@@ -1411,14 +1422,15 @@ async def api_ask_quiz_followup(quiz_id: int, payload: QuizAskRequest):
         focus_index=payload.question_index,
     )
 
-    def _save_reply(reply: str, total_tokens: int) -> int:
+    def _save_reply(reply: str, total_tokens: int) -> str:
         with get_db() as conn:
-            cur = conn.execute(
-                "INSERT INTO chat_messages (lesson_id, role, content, is_doubt, model, tokens, created_at) "
-                "VALUES (?, 'assistant', ?, 0, ?, ?, ?)",
-                (lesson["id"], reply, model, total_tokens, now_iso()),
+            assistant_id = new_id()
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, ?, 'assistant', ?, 0, ?, ?, ?)",
+                (assistant_id, lesson["id"], reply, model, total_tokens, now_iso()),
             )
-            return int(cur.lastrowid)
+            return assistant_id
 
     async def event_stream():
         yield _sse({"type": "user_saved", "user_message_id": user_msg_id})
@@ -1449,7 +1461,7 @@ async def api_ask_quiz_followup(quiz_id: int, payload: QuizAskRequest):
 
 
 @app.post("/api/courses/{course_id}/propose-syllabus")
-async def api_propose_syllabus(course_id: int, payload: ProposeSyllabusRequest):
+async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
     def _prepare():
         with get_db() as conn:
             course = _get_course_or_404(conn, course_id)
@@ -1515,10 +1527,12 @@ async def api_propose_syllabus(course_id: int, payload: ProposeSyllabusRequest):
                     rel_path = str(existing.relative_to(root.expanduser().resolve())) if existing else ""
                     body = obsidian.read_vault_note(root, rel_path)["body"] if rel_path else ""
                     ts = now_iso()
-                    cur = conn.execute(
-                        "INSERT INTO lessons (course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    lid = new_id()
+                    conn.execute(
+                        "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
+                            lid,
                             course_id,
                             pos,
                             prefix,
@@ -1530,7 +1544,7 @@ async def api_propose_syllabus(course_id: int, payload: ProposeSyllabusRequest):
                             ts,
                         ),
                     )
-                    created.append(cur.lastrowid)
+                    created.append(lid)
                     pos += 1
         return created
 

@@ -7,7 +7,7 @@ We persist it locally and compare it against user-defined daily/weekly budgets.
 from datetime import datetime, timedelta
 from typing import Any
 
-from .db import get_db, get_setting, now_iso
+from .db import get_db, get_setting, new_id, now_iso
 
 DEFAULT_DAILY_BUDGET = 2_000_000
 DEFAULT_WEEKLY_BUDGET = 10_000_000
@@ -46,10 +46,11 @@ def record_usage(usage: dict[str, Any] | None, model: str = "", purpose: str = "
             return
         with get_db() as conn:
             conn.execute(
-                "INSERT INTO token_usage (created_at, local_ts, model, purpose, input_tokens, "
+                "INSERT INTO token_usage (id, created_at, local_ts, model, purpose, input_tokens, "
                 "output_tokens, thinking_tokens, cache_read_tokens, total_tokens) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
+                    new_id(),
                     now_iso(),
                     datetime.now().replace(microsecond=0).isoformat(),
                     model or "",
