@@ -139,7 +139,7 @@ function smartScrollToBottom(el) {
 // ---------------------------------------------------------------------------
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const res = await fetch(url, { cache: "no-store", ...opts });
   const text = await res.text();
   let data = null;
   try {
@@ -1594,13 +1594,13 @@ async function openImportObsidianModal() {
     `;
     const list = box.querySelector("#imp-folders-list");
     for (const f of data.folders) {
-      if (f.note_count === 0) continue;
       const row = document.createElement("div");
       row.className = "vault-list-item";
+      const countLabel = f.note_count === 0 ? "0 note Markdown (vuota)" : `${f.note_count} note Markdown`;
       row.innerHTML = `
         <div>
           <div style="font-weight:600; font-size:13px;">${escapeHtml(f.label)}</div>
-          <div class="muted small">${f.note_count} note Markdown</div>
+          <div class="muted small">${countLabel}</div>
         </div>
         <button class="btn btn-primary btn-sm">Importa</button>
       `;
