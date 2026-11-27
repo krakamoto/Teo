@@ -134,7 +134,62 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
     reset_time TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_quota_snap ON quota_snapshots(quota_key, ts);
+
+CREATE TABLE IF NOT EXISTS sync_deletions (
+    table_name TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    PRIMARY KEY (table_name, record_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sync_deletions_ts ON sync_deletions(deleted_at);
 """
+
+DELETABLE_TABLES = frozenset({
+    "courses",
+    "lessons",
+    "lesson_sources",
+    "chat_messages",
+    "lesson_doubts",
+    "quizzes",
+    "quiz_attempts",
+})
+
+
+def record_deletion(
+    conn: sqlite3.Connection,
+    table_name: str,
+    record_id: str,
+    deleted_at: str | None = None,
+) -> None:
+    """Record a tombstone so deletions propagate across synced PCs."""
+    if table_name not in DELETABLE_TABLES:
+        raise ValueError(f"Tabella non supportata per sync_deletions: {table_name}")
+    ts = deleted_at or now_iso()
+    conn.execute(
+        "INSERT INTO sync_deletions (table_name, record_id, deleted_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(table_name, record_id) DO UPDATE SET deleted_at = CASE "
+        "WHEN excluded.deleted_at > sync_deletions.deleted_at THEN excluded.deleted_at "
+        "ELSE sync_deletions.deleted_at END",
+        (table_name, str(record_id), ts),
+    )
+
+
+def apply_deletions(conn: sqlite3.Connection, deletions: list[dict]) -> None:
+    """Store incoming tombstones and delete matching local rows (cascading via FK)."""
+    for row in deletions or []:
+        tname = row.get("table_name")
+        rid = str(row.get("record_id") or "")
+        if tname not in DELETABLE_TABLES or not rid:
+            continue
+        ts = row.get("deleted_at") or now_iso()
+        record_deletion(conn, tname, rid, ts)
+        conn.execute(f"DELETE FROM {tname} WHERE id = ?", (rid,))
+
+
+def get_deleted_set(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    """Return {(table_name, record_id)} for all recorded tombstones."""
+    rows = conn.execute("SELECT table_name, record_id FROM sync_deletions").fetchall()
+    return {(r["table_name"], r["record_id"]) for r in rows}
 
 
 @contextmanager

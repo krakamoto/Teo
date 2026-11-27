@@ -23,7 +23,7 @@ from typing import Any
 import urllib.request
 import urllib.error
 
-from .db import get_db, now_iso, get_setting, set_setting
+from .db import apply_deletions, get_db, get_deleted_set, get_setting, now_iso, set_setting
 
 logger = logging.getLogger("teo.sync")
 
@@ -92,8 +92,12 @@ def _pull_blocking(url: str, token: str) -> dict[str, Any]:
 
 
 def _apply_remote_data(remote: dict[str, Any]) -> None:
-    """Applica i dati scaricati dal server nel DB locale (last-write-wins)."""
+    """Applica i dati scaricati dal server nel DB locale (tombstones + last-write-wins)."""
     with get_db() as conn:
+        # 0. Applica le cancellazioni (tombstones) prima di inserire/aggiornare
+        apply_deletions(conn, remote.get("deletions") or [])
+        deleted = get_deleted_set(conn)
+
         # Settings (escludi vault_path del server e impostazioni di sync locali)
         for key, value in (remote.get("settings") or {}).items():
             if key == "vault_path" or key.startswith("sync_"):
@@ -106,11 +110,14 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
 
         # Courses
         for row in remote.get("courses") or []:
+            cid = str(row["id"])
+            if ("courses", cid) in deleted:
+                continue
             conn.execute(
                 "INSERT OR IGNORE INTO courses (id, name, obsidian_folder, description, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (
-                    str(row["id"]),
+                    cid,
                     row["name"],
                     row.get("obsidian_folder", ""),
                     row.get("description", ""),
@@ -121,6 +128,9 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
         # Lessons (last-write-wins su updated_at)
         for row in remote.get("lessons") or []:
             rid = str(row["id"])
+            cid = str(row["course_id"])
+            if ("lessons", rid) in deleted or ("courses", cid) in deleted:
+                continue
             existing = conn.execute(
                 "SELECT updated_at FROM lessons WHERE id = ?", (rid,)
             ).fetchone()
@@ -132,7 +142,7 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (
                         rid,
-                        str(row["course_id"]),
+                        cid,
                         row["position"],
                         row.get("number_prefix", ""),
                         row["title"],
@@ -161,13 +171,17 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
 
         # Lesson sources (insert-only)
         for row in remote.get("lesson_sources") or []:
+            rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("lesson_sources", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 "INSERT OR IGNORE INTO lesson_sources "
                 "(id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (
-                    str(row["id"]),
-                    str(row["lesson_id"]),
+                    rid,
+                    lid,
                     row["source_type"],
                     row["label"],
                     row["path"],
@@ -180,13 +194,16 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
         # Chat messages (insert-only, aggiorna is_doubt)
         for row in remote.get("chat_messages") or []:
             rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("chat_messages", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 "INSERT OR IGNORE INTO chat_messages "
                 "(id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (
                     rid,
-                    str(row["lesson_id"]),
+                    lid,
                     row["role"],
                     row["content"],
                     row.get("is_doubt", 0),
@@ -204,13 +221,16 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
         # Lesson doubts (insert-only, aggiorna integrated)
         for row in remote.get("lesson_doubts") or []:
             rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("lesson_doubts", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 "INSERT OR IGNORE INTO lesson_doubts "
                 "(id, lesson_id, topic, detail, source, integrated, created_at) "
                 "VALUES (?,?,?,?,?,?,?)",
                 (
                     rid,
-                    str(row["lesson_id"]),
+                    lid,
                     row["topic"],
                     row["detail"],
                     row.get("source", "manual"),
@@ -226,13 +246,17 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
 
         # Quizzes (insert-only)
         for row in remote.get("quizzes") or []:
+            rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("quizzes", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 "INSERT OR IGNORE INTO quizzes "
                 "(id, lesson_id, title, questions_json, model, created_at) "
                 "VALUES (?,?,?,?,?,?)",
                 (
-                    str(row["id"]),
-                    str(row["lesson_id"]),
+                    rid,
+                    lid,
                     row["title"],
                     row["questions_json"],
                     row.get("model", ""),
@@ -242,14 +266,19 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
 
         # Quiz attempts (insert-only)
         for row in remote.get("quiz_attempts") or []:
+            rid = str(row["id"])
+            qid = str(row["quiz_id"])
+            lid = str(row["lesson_id"])
+            if ("quiz_attempts", rid) in deleted or ("quizzes", qid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 "INSERT OR IGNORE INTO quiz_attempts "
                 "(id, quiz_id, lesson_id, score, total, answers_json, created_at) "
                 "VALUES (?,?,?,?,?,?,?)",
                 (
-                    str(row["id"]),
-                    str(row["quiz_id"]),
-                    str(row["lesson_id"]),
+                    rid,
+                    qid,
+                    lid,
                     row["score"],
                     row["total"],
                     row["answers_json"],
@@ -335,6 +364,12 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
                 (last_sync_at,),
             ).fetchall()
         ]
+        deletions = [
+            dict(r) for r in conn.execute(
+                "SELECT table_name, record_id, deleted_at FROM sync_deletions WHERE deleted_at > ? ORDER BY deleted_at ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
     return {
         "courses": courses,
         "lessons": lessons,
@@ -344,6 +379,7 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
         "quizzes": quizzes,
         "quiz_attempts": attempts,
         "token_usage": token_usage,
+        "deletions": deletions,
     }
 
 

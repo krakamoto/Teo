@@ -20,10 +20,10 @@ sys.path.insert(0, str(ROOT))
 from fastapi import FastAPI, HTTPException, Request, Depends, Body
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db import get_db, init_db, now_iso, set_setting
+from app.db import apply_deletions, get_db, get_deleted_set, init_db, now_iso, set_setting
 from app.config import ensure_dirs
 
-SYNC_VERSION = "2.0.0"
+SYNC_VERSION = "2.1.0"
 
 # ---------------------------------------------------------------------------
 # Auth
@@ -112,6 +112,12 @@ def dump_db(_: None = Depends(require_token)):
         token_usage = [
             dict(r) for r in conn.execute("SELECT * FROM token_usage ORDER BY created_at ASC, id ASC").fetchall()
         ]
+        deletions = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT table_name, record_id, deleted_at FROM sync_deletions ORDER BY deleted_at ASC"
+            ).fetchall()
+        ]
 
     return {
         "version": SYNC_VERSION,
@@ -125,6 +131,7 @@ def dump_db(_: None = Depends(require_token)):
         "quizzes": quizzes,
         "quiz_attempts": quiz_attempts,
         "token_usage": token_usage,
+        "deletions": deletions,
     }
 
 
@@ -136,18 +143,25 @@ def dump_db(_: None = Depends(require_token)):
 @app.post("/sync/push")
 def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
     """
-    Il client invia le righe nuove/modificate localmente.
-    Strategia: UUID univoci globali + "last-write-wins" su updated_at per lessons.
+    Il client invia le righe nuove/modificate localmente e le cancellazioni (tombstone).
+    Strategia: UUID univoci globali + tombstones + "last-write-wins" su updated_at per lessons.
     """
     with get_db() as conn:
+        # 0. deletions (prima di tutto: applica tombstone ed evita resurrezioni)
+        apply_deletions(conn, payload.get("deletions") or [])
+        deleted = get_deleted_set(conn)
+
         # 1. courses
         for row in payload.get("courses", []):
+            cid = str(row["id"])
+            if ("courses", cid) in deleted:
+                continue
             conn.execute(
                 """INSERT OR IGNORE INTO courses
                    (id, name, obsidian_folder, description, created_at)
                    VALUES (?,?,?,?,?)""",
                 (
-                    str(row["id"]),
+                    cid,
                     row["name"],
                     row.get("obsidian_folder", ""),
                     row.get("description", ""),
@@ -158,6 +172,9 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
         # 2. lessons (last-write-wins su updated_at)
         for row in payload.get("lessons", []):
             rid = str(row["id"])
+            cid = str(row["course_id"])
+            if ("lessons", rid) in deleted or ("courses", cid) in deleted:
+                continue
             existing = conn.execute("SELECT updated_at FROM lessons WHERE id = ?", (rid,)).fetchone()
             if existing is None:
                 conn.execute(
@@ -167,7 +184,7 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
                        VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (
                         rid,
-                        str(row["course_id"]),
+                        cid,
                         row["position"],
                         row.get("number_prefix", ""),
                         row["title"],
@@ -198,13 +215,17 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
 
         # 3. lesson_sources (insert-only)
         for row in payload.get("lesson_sources", []):
+            rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("lesson_sources", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 """INSERT OR IGNORE INTO lesson_sources
                    (id, lesson_id, source_type, label, path, page_start, page_end, created_at)
                    VALUES (?,?,?,?,?,?,?,?)""",
                 (
-                    str(row["id"]),
-                    str(row["lesson_id"]),
+                    rid,
+                    lid,
                     row["source_type"],
                     row["label"],
                     row["path"],
@@ -217,13 +238,16 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
         # 4. chat_messages (insert-only, aggiorna is_doubt)
         for row in payload.get("chat_messages", []):
             rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("chat_messages", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 """INSERT OR IGNORE INTO chat_messages
                    (id, lesson_id, role, content, is_doubt, model, tokens, created_at)
                    VALUES (?,?,?,?,?,?,?,?)""",
                 (
                     rid,
-                    str(row["lesson_id"]),
+                    lid,
                     row["role"],
                     row["content"],
                     row.get("is_doubt", 0),
@@ -241,13 +265,16 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
         # 5. lesson_doubts (insert-only, aggiorna integrated)
         for row in payload.get("lesson_doubts", []):
             rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("lesson_doubts", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 """INSERT OR IGNORE INTO lesson_doubts
                    (id, lesson_id, topic, detail, source, integrated, created_at)
                    VALUES (?,?,?,?,?,?,?)""",
                 (
                     rid,
-                    str(row["lesson_id"]),
+                    lid,
                     row["topic"],
                     row["detail"],
                     row.get("source", "manual"),
@@ -263,13 +290,17 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
 
         # 6. quizzes (insert-only, prima di quiz_attempts per FK)
         for row in payload.get("quizzes", []):
+            rid = str(row["id"])
+            lid = str(row["lesson_id"])
+            if ("quizzes", rid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 """INSERT OR IGNORE INTO quizzes
                    (id, lesson_id, title, questions_json, model, created_at)
                    VALUES (?,?,?,?,?,?)""",
                 (
-                    str(row["id"]),
-                    str(row["lesson_id"]),
+                    rid,
+                    lid,
                     row["title"],
                     row["questions_json"],
                     row.get("model", ""),
@@ -279,14 +310,19 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
 
         # 7. quiz_attempts (insert-only)
         for row in payload.get("quiz_attempts", []):
+            rid = str(row["id"])
+            qid = str(row["quiz_id"])
+            lid = str(row["lesson_id"])
+            if ("quiz_attempts", rid) in deleted or ("quizzes", qid) in deleted or ("lessons", lid) in deleted:
+                continue
             conn.execute(
                 """INSERT OR IGNORE INTO quiz_attempts
                    (id, quiz_id, lesson_id, score, total, answers_json, created_at)
                    VALUES (?,?,?,?,?,?,?)""",
                 (
-                    str(row["id"]),
-                    str(row["quiz_id"]),
-                    str(row["lesson_id"]),
+                    rid,
+                    qid,
+                    lid,
                     row["score"],
                     row["total"],
                     row["answers_json"],

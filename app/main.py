@@ -15,7 +15,7 @@ import asyncio
 
 from . import agy_client, obsidian, pdf_utils, prompts, quota, usage, sync_client
 from .config import STATIC_DIR, UPLOADS_DIR, ensure_dirs
-from .db import get_all_settings, get_db, get_setting, init_db, new_id, now_iso, set_setting
+from .db import get_all_settings, get_db, get_setting, init_db, new_id, now_iso, record_deletion, set_setting
 
 
 @asynccontextmanager
@@ -533,6 +533,7 @@ def api_create_course(payload: CourseCreate):
 def api_delete_course(course_id: str):
     with get_db() as conn:
         _get_course_or_404(conn, course_id)
+        record_deletion(conn, "courses", course_id)
         conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
     return {"deleted": True}
 
@@ -733,6 +734,7 @@ def api_update_lesson(lesson_id: str, payload: LessonUpdate):
 def api_delete_lesson(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
+        record_deletion(conn, "lessons", lesson_id)
         conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
     return {"deleted": True}
 
@@ -836,6 +838,7 @@ def api_delete_source(source_id: str):
             p = Path(row["path"])
             if p.is_file() and p.is_relative_to(UPLOADS_DIR):
                 p.unlink(missing_ok=True)
+        record_deletion(conn, "lesson_sources", source_id)
         conn.execute("DELETE FROM lesson_sources WHERE id = ?", (source_id,))
     return {"deleted": True}
 
@@ -1000,6 +1003,9 @@ def api_get_chat(lesson_id: str):
 def api_clear_chat(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
+        ts = now_iso()
+        for r in conn.execute("SELECT id FROM chat_messages WHERE lesson_id = ?", (lesson_id,)).fetchall():
+            record_deletion(conn, "chat_messages", r["id"], ts)
         conn.execute("DELETE FROM chat_messages WHERE lesson_id = ?", (lesson_id,))
     return {"cleared": True}
 
@@ -1139,6 +1145,7 @@ def api_delete_doubt(doubt_id: str):
         row = conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (doubt_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Dubbio non trovato")
+        record_deletion(conn, "lesson_doubts", doubt_id)
         conn.execute("DELETE FROM lesson_doubts WHERE id = ?", (doubt_id,))
     return {"deleted": True}
 
