@@ -394,13 +394,40 @@ async function loadBootstrap() {
   }
 }
 
+function getSavedModel(key) {
+  const s = state.settings || {};
+  if (key === "theory_model") return s.theory_model || "gemini-4-neon-medium";
+  if (key === "chat_model") return s.chat_model || s.theory_model || "gemini-4-neon-medium";
+  if (key === "quiz_model") return s.quiz_model || s.fast_model || "gemini-3.8-flash-medium";
+  if (key === "quiz_ask_model") return s.quiz_ask_model || s.chat_model || s.theory_model || "gemini-4-neon-medium";
+  return s[key] || "gemini-4-neon-medium";
+}
+
+async function saveModelPreference(key, modelId) {
+  if (!modelId) return;
+  state.settings[key] = modelId;
+  if (key === "quiz_model") state.settings.fast_model = modelId;
+  try {
+    const res = await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [key]: modelId }),
+    });
+    if (res?.settings) state.settings = res.settings;
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
 function populateModelSelects() {
   const selects = [
-    { el: $("theory-model-select"), def: state.settings.theory_model || "gemini-4-neon-medium" },
-    { el: $("chat-model-select"), def: state.settings.theory_model || "gemini-4-neon-medium" },
-    { el: $("quiz-model-select"), def: state.settings.fast_model || "gemini-3.8-flash-medium" },
+    { el: $("theory-model-select"), key: "theory_model" },
+    { el: $("chat-model-select"), key: "chat_model" },
+    { el: $("quiz-model-select"), key: "quiz_model" },
   ];
-  for (const { el, def } of selects) {
+  for (const { el, key } of selects) {
+    if (!el) continue;
+    const def = getSavedModel(key);
     el.innerHTML = "";
     for (const m of state.models) {
       const opt = document.createElement("option");
@@ -409,6 +436,11 @@ function populateModelSelects() {
       if (m.id === def) opt.selected = true;
       el.appendChild(opt);
     }
+    el.onchange = () => saveModelPreference(key, el.value);
+  }
+  const quizAskEl = $("quiz-ask-model");
+  if (quizAskEl) {
+    quizAskEl.value = getSavedModel("quiz_ask_model");
   }
 }
 
@@ -1158,7 +1190,7 @@ async function askQuizFollowup(quiz, questionText, questionIndex = null, trigger
   if (!text) return;
 
   const lid = state.currentLessonDetail?.lesson?.id;
-  const model = $("quiz-ask-model")?.value || state.settings.theory_model || "gemini-4-neon-medium";
+  const model = $("quiz-ask-model")?.value || getSavedModel("quiz_ask_model");
   const courseFolder = state.currentLessonDetail?.course?.obsidian_folder || "";
 
   const controller = startJob(jobKey, "Spiegazione quiz...");
@@ -1348,9 +1380,10 @@ function renderQuizRunner(quiz) {
     `;
   } else {
     html += `<button id="btn-retry-quiz" class="btn btn-secondary">Ripeti Quiz</button>`;
+    const savedQuizAskModel = getSavedModel("quiz_ask_model");
     const modelOpts = state.models
       .map((m) => {
-        const sel = m.id === (state.settings.theory_model || "gemini-4-neon-medium") ? "selected" : "";
+        const sel = m.id === savedQuizAskModel ? "selected" : "";
         return `<option value="${escapeHtml(m.id)}" ${sel}>${escapeHtml(m.label)}</option>`;
       })
       .join("");
@@ -1406,6 +1439,9 @@ function renderQuizRunner(quiz) {
   }
 
   if (res) {
+    if ($("quiz-ask-model")) {
+      $("quiz-ask-model").onchange = (e) => saveModelPreference("quiz_ask_model", e.target.value);
+    }
     renderQuizQaMessages(c?.obsidian_folder || "");
     if ($("btn-explain-all-wrong")) {
       $("btn-explain-all-wrong").onclick = () =>
@@ -1877,10 +1913,14 @@ function openSettingsModal() {
     `
     <label class="small">Percorso Vault Obsidian</label>
     <input id="set-vault" type="text" class="input input-full" value="${escapeHtml(s.vault_path || "")}" />
-    <label class="small">Modello predefinito per Teoria &amp; Chat</label>
-    <select id="set-theory-model" class="input input-full">${opts(s.theory_model)}</select>
-    <label class="small">Modello predefinito per Quiz</label>
-    <select id="set-fast-model" class="input input-full">${opts(s.fast_model)}</select>
+    <label class="small">Modello per Teoria &amp; Nota</label>
+    <select id="set-theory-model" class="input input-full">${opts(getSavedModel("theory_model"))}</select>
+    <label class="small">Modello per Chat &amp; Dubbi</label>
+    <select id="set-chat-model" class="input input-full">${opts(getSavedModel("chat_model"))}</select>
+    <label class="small">Modello per Generazione Quiz</label>
+    <select id="set-quiz-model" class="input input-full">${opts(getSavedModel("quiz_model"))}</select>
+    <label class="small">Modello per Spiegazioni Post-Quiz</label>
+    <select id="set-quiz-ask-model" class="input input-full">${opts(getSavedModel("quiz_ask_model"))}</select>
     <label class="checkbox-label">
       <input id="set-autosave" type="checkbox" ${s.auto_save_obsidian === "true" ? "checked" : ""} />
       Salva/aggiorna automaticamente su Obsidian al termine della generazione
@@ -1944,10 +1984,14 @@ function openSettingsModal() {
 
   $("set-save").onclick = async () => {
     const tokenVal = $("set-sync-token").value.trim();
+    const quizModel = $("set-quiz-model").value;
     const body = {
       vault_path: $("set-vault").value.trim(),
       theory_model: $("set-theory-model").value,
-      fast_model: $("set-fast-model").value,
+      chat_model: $("set-chat-model").value,
+      quiz_model: quizModel,
+      fast_model: quizModel,
+      quiz_ask_model: $("set-quiz-ask-model").value,
       auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
       sync_enabled: $("set-sync-enabled").checked ? "true" : "false",
       sync_server_url: $("set-sync-url").value.trim(),

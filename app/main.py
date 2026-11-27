@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 import asyncio
 
 from . import agy_client, obsidian, pdf_utils, prompts, quota, usage, sync_client
-from .config import STATIC_DIR, UPLOADS_DIR, ensure_dirs
+from .config import DEFAULT_FAST_MODEL, DEFAULT_THEORY_MODEL, STATIC_DIR, UPLOADS_DIR, ensure_dirs
 from .db import get_all_settings, get_db, get_setting, init_db, new_id, now_iso, record_deletion, set_setting
 
 
@@ -105,6 +105,9 @@ app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static
 class SettingsUpdate(BaseModel):
     vault_path: str | None = None
     theory_model: str | None = None
+    chat_model: str | None = None
+    quiz_model: str | None = None
+    quiz_ask_model: str | None = None
     fast_model: str | None = None
     auto_save_obsidian: str | None = None
     # Sync settings
@@ -385,6 +388,15 @@ def api_update_settings(payload: SettingsUpdate):
             set_setting(conn, "vault_path", payload.vault_path.strip())
         if payload.theory_model is not None:
             set_setting(conn, "theory_model", payload.theory_model.strip())
+        if payload.chat_model is not None:
+            set_setting(conn, "chat_model", payload.chat_model.strip())
+        if payload.quiz_model is not None:
+            quiz_model_val = payload.quiz_model.strip()
+            set_setting(conn, "quiz_model", quiz_model_val)
+            if payload.fast_model is None:
+                set_setting(conn, "fast_model", quiz_model_val)
+        if payload.quiz_ask_model is not None:
+            set_setting(conn, "quiz_ask_model", payload.quiz_ask_model.strip())
         if payload.fast_model is not None:
             set_setting(conn, "fast_model", payload.fast_model.strip())
         if payload.auto_save_obsidian is not None:
@@ -408,12 +420,16 @@ def api_usage_stats():
 @app.get("/api/quota")
 def api_quota():
     with get_db() as conn:
-        theory_model = get_setting(conn, "theory_model")
-        fast_model = get_setting(conn, "fast_model")
+        theory_model = get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
+        chat_model = get_setting(conn, "chat_model") or theory_model
+        quiz_model = get_setting(conn, "quiz_model") or get_setting(conn, "fast_model", DEFAULT_FAST_MODEL)
+        quiz_ask_model = get_setting(conn, "quiz_ask_model") or chat_model
     report = quota.build_quota_report()
     report["teo_pools"] = {
         "theory": quota.model_pool(theory_model),
-        "fast": quota.model_pool(fast_model),
+        "chat": quota.model_pool(chat_model),
+        "quiz": quota.model_pool(quiz_model),
+        "quiz_ask": quota.model_pool(quiz_ask_model),
     }
     return report
 
@@ -918,7 +934,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             root = _vault_root(conn)
             prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
             sources_text = _collect_sources_text(conn, lesson_id, root)
-            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+            model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
             auto_save = (
                 payload.save_to_obsidian
                 if payload.save_to_obsidian is not None
@@ -1039,7 +1055,11 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
                     (lesson_id,),
                 ).fetchall()
             ]
-            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+            model = (
+                payload.model.strip()
+                or get_setting(conn, "chat_model")
+                or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
+            )
             user_msg_id = new_id()
             conn.execute(
                 "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, created_at) "
@@ -1184,7 +1204,7 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                     status_code=400,
                     detail="Non ci sono messaggi chat o dubbi registrati da integrare nella nota.",
                 )
-            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+            model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
             root = _vault_root(conn)
         return lesson, course, doubts, chat_history, model, root
 
@@ -1291,7 +1311,11 @@ async def api_generate_quiz(lesson_id: str, payload: QuizGenerateRequest):
             root = _vault_root(conn)
             prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
             sources_text = _collect_sources_text(conn, lesson_id, root, max_total_chars=26000)
-            model = payload.model.strip() or get_setting(conn, "fast_model", "gemini-3.8-flash-medium")
+            model = (
+                payload.model.strip()
+                or get_setting(conn, "quiz_model")
+                or get_setting(conn, "fast_model", DEFAULT_FAST_MODEL)
+            )
         return lesson, course, prior, sources_text, model
 
     lesson, course, prior, sources_text, model = await asyncio.to_thread(_prepare)
@@ -1424,7 +1448,12 @@ async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
 
             questions = json.loads(qrow["questions_json"])
             user_answers = json.loads(att_row["answers_json"])
-            model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
+            model = (
+                payload.model.strip()
+                or get_setting(conn, "quiz_ask_model")
+                or get_setting(conn, "chat_model")
+                or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
+            )
 
             user_msg_id = new_id()
             conn.execute(

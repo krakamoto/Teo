@@ -441,6 +441,19 @@ def init_db() -> None:
                 (key, value),
             )
 
+        current_theory = get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL) or DEFAULT_THEORY_MODEL
+        current_fast = get_setting(conn, "fast_model", DEFAULT_FAST_MODEL) or DEFAULT_FAST_MODEL
+        task_model_defaults = {
+            "chat_model": current_theory,
+            "quiz_model": current_fast,
+            "quiz_ask_model": current_theory,
+        }
+        for key, value in task_model_defaults.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+
 
 def get_all_settings(conn: sqlite3.Connection) -> dict[str, str]:
     rows = conn.execute("SELECT key, value FROM settings").fetchall()
