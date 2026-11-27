@@ -1,3 +1,4 @@
+import base64
 import re
 import shutil
 import unicodedata
@@ -385,3 +386,71 @@ def resolve_attachment(vault_root: Path, course_folder: str, filename: str) -> P
         if candidate.is_relative_to(root) and candidate.is_file():
             return candidate
     return None
+
+
+_IMAGE_EXTS = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_ALLOWED_ATTACHMENT_EXTS = _IMAGE_EXTS | {".csv", ".txt", ".md", ".json", ".html"}
+_TEO_FILE_RE = re.compile(
+    r"<teo-file\s+([^>]*?)>(.*?)</teo-file>",
+    re.IGNORECASE | re.DOTALL,
+)
+_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*"([^"]*)"')
+
+
+def _sanitize_attachment_filename(raw_name: str, content: str) -> str:
+    base = Path(raw_name or "allegato").name
+    stem = sanitize_filename(Path(base).stem)
+    ext = Path(base).suffix.lower()
+    if not ext and content.lstrip().startswith("<svg"):
+        ext = ".svg"
+    if ext not in _ALLOWED_ATTACHMENT_EXTS:
+        ext = ".txt"
+    return f"{stem}{ext}"
+
+
+def extract_and_save_vault_attachments(
+    vault_root: Path,
+    course_folder: str,
+    course_name: str,
+    markdown_text: str,
+) -> tuple[str, list[str]]:
+    """Extract `<teo-file name="...">...</teo-file>` blocks, save them in `<course>/Allegati/`, and replace with Obsidian embeds."""
+    if not markdown_text or "<teo-file" not in markdown_text.lower():
+        return markdown_text, []
+
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        return markdown_text, []
+
+    folder_rel = (course_folder or "").strip().strip("/") or f"Uni/{sanitize_filename(course_name)}"
+    allegati_rel = f"{folder_rel}/Allegati"
+    allegati_dir = safe_vault_path(root, allegati_rel)
+    allegati_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_paths: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        attrs = {k.lower(): v for k, v in _ATTR_RE.findall(match.group(1))}
+        raw_name = attrs.get("name", "").strip()
+        encoding = attrs.get("encoding", "").strip().lower()
+        body = match.group(2).strip()
+        if not raw_name or not body:
+            return match.group(0)
+
+        filename = _sanitize_attachment_filename(raw_name, body)
+        target_path = safe_vault_path(root, f"{allegati_rel}/{filename}")
+        ext = target_path.suffix.lower()
+
+        try:
+            if encoding == "base64":
+                target_path.write_bytes(base64.b64decode(body))
+            else:
+                target_path.write_text(body + "\n", encoding="utf-8")
+        except Exception:
+            return match.group(0)
+
+        saved_paths.append(str(target_path.relative_to(root)))
+        return f"![[{filename}]]" if ext in _IMAGE_EXTS else f"[[{filename}]]"
+
+    cleaned_md = _TEO_FILE_RE.sub(_replace, markdown_text)
+    return cleaned_md, saved_paths

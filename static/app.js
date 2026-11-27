@@ -765,8 +765,10 @@ async function generateTheory() {
               } else if (ev.obsidian?.error) {
                 obsMsg = ` · Errore Obsidian: ${ev.obsidian.error}`;
               }
+              const attCount = Array.isArray(ev.attachments) ? ev.attachments.length : 0;
+              const attMsg = attCount ? ` · ${attCount} allegat${attCount === 1 ? "o" : "i"} salvat${attCount === 1 ? "o" : "i"}` : "";
               banner.className = "status-banner";
-              banner.textContent = `Completato${tok}${obsMsg}`;
+              banner.textContent = `Completato${tok}${attMsg}${obsMsg}`;
             }
             toast(
               `Teoria pronta (${l.title})` + (ev.obsidian?.updated_existing ? " e nota aggiornata in-place!" : "!")

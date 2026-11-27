@@ -107,6 +107,14 @@ Compito: {mode_desc}
    - Inizia con `# {lesson_title}` e organizza in sezioni chiare (`## ...`).
    - Usa LaTeX standard (`$...$` inline e `$$...$$` in blocco su riga separata).
    - Se nella nota esistente è presente la sezione `## Chiarimenti e punti critici` (o link `![[...]]` ad immagini/allegati), PRESERVALI fedelmente.
+   - **GRAFICI, FIGURE E ALLEGATI NEL VAULT**:
+     - NON usare MAI blocchi ```` ```tikz ```` o `\begin{{tikzpicture}}` (non vengono compilati in Obsidian/Teo).
+     - Quando un concetto geometrico, vettoriale, fisico, strutturale o un grafico beneficia di una figura chiara (es. vettori, proiezioni, sistemi di riferimento, corpi deformati, diagrammi), crea un file `.svg` nella cartella `Allegati/` del corso emettendo un blocco nel formato esatto:
+       `<teo-file name="fig-nome-descrittivo.svg">`
+       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 280" width="460" height="280">...</svg>`
+       `</teo-file>`
+     - Per gli SVG usa uno sfondo bianco arrotondato (`<rect x="2" y="2" width="..." height="..." rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>`), frecce definite con `<marker>`, colori ad alto contrasto (`#2563eb`, `#dc2626`, `#0d9488`, `#ea580c`, `#0f172a`) e testo ben spaziato senza sovrapposizioni.
+     - Puoi anche creare altri allegati utili (`.csv`, `.txt`, `.json`, `.html`) con `<teo-file name="nome.ext">...</teo-file>`. Teo salverà automaticamente il file in `Allegati/` e sostituirà il blocco con `![[nome.svg]]` (o `[[nome.ext]]`).
    - Se sono presenti fonti qui sotto, attieniti fedelmente al loro contenuto e al loro ordine.
 
 ### FONTI AUTORIZZATE PER QUESTA LEZIONE
@@ -189,7 +197,8 @@ Lezione: {lesson_title}
    > [!tip] Chiarimento passo-passo
    > <spiegazione estesa, intuitiva e rigorosa con formule LaTeX che risolve definitivamente il dubbio>
 4. Se esisteva già una sezione `## Chiarimenti e punti critici`, UNISCI i nuovi chiarimenti a quelli già presenti senza perderli ed evitando duplicati.
-5. Restituisci SOLO il corpo Markdown completo e aggiornato della nota (SENZA frontmatter YAML `---`).
+5. Se un chiarimento beneficia di un diagramma o grafico esplicativo, NON usare ```` ```tikz ````: genera un file SVG tramite `<teo-file name="fig-chiarimento-breve.svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="...">...</svg></teo-file>` (sfondo bianco `#ffffff`, frecce e label ad alto contrasto); Teo lo salverà automaticamente in `Allegati/` collegandolo con `![[...]]`.
+6. Restituisci SOLO il corpo Markdown completo e aggiornato della nota (SENZA frontmatter YAML `---`).
 
 ### NOTA ATTUALE
 ```markdown

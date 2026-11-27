@@ -924,9 +924,9 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                 if payload.save_to_obsidian is not None
                 else get_setting(conn, "auto_save_obsidian", "true") == "true"
             )
-        return lesson, course, prior, sources_text, model, auto_save
+        return lesson, course, prior, sources_text, model, auto_save, root
 
-    lesson, course, prior, sources_text, model, auto_save = await asyncio.to_thread(_prepare)
+    lesson, course, prior, sources_text, model, auto_save, root = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_theory_prompt(
         course_name=course["name"],
@@ -941,6 +941,12 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
 
     def _save_result(new_md: str):
         _, body_clean = obsidian.parse_frontmatter(new_md)
+        body_clean, saved_attachments = obsidian.extract_and_save_vault_attachments(
+            vault_root=root,
+            course_folder=course.get("obsidian_folder") or "",
+            course_name=course["name"],
+            markdown_text=body_clean,
+        )
         obs_res = None
         with get_db() as conn:
             cur_lesson = _get_lesson_or_404(conn, lesson_id)
@@ -955,7 +961,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                 except Exception as exc:
                     obs_res = {"error": str(exc)}
             updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
-        return body_clean, obs_res, updated
+        return body_clean, obs_res, updated, saved_attachments
 
     async def event_stream():
         yield _sse({"type": "status", "message": f"Generazione con {model}..."})
@@ -967,13 +973,16 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                     yield _sse({"type": "error", "message": ev["message"]})
                     return
                 elif ev["type"] == "done":
-                    body_clean, obs_res, updated = await asyncio.to_thread(_save_result, ev["response"].strip())
+                    body_clean, obs_res, updated, saved_attachments = await asyncio.to_thread(
+                        _save_result, ev["response"].strip()
+                    )
                     yield _sse(
                         {
                             "type": "done",
                             "content_md": body_clean,
                             "lesson": updated,
                             "obsidian": obs_res,
+                            "attachments": saved_attachments,
                             "usage": ev.get("usage") or {},
                             "duration_seconds": ev.get("duration_seconds") or 0,
                         }
@@ -1176,9 +1185,10 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                     detail="Non ci sono messaggi chat o dubbi registrati da integrare nella nota.",
                 )
             model = payload.model.strip() or get_setting(conn, "theory_model", "gemini-4-neon-medium")
-        return lesson, course, doubts, chat_history, model
+            root = _vault_root(conn)
+        return lesson, course, doubts, chat_history, model, root
 
-    lesson, course, doubts, chat_history, model = await asyncio.to_thread(_prepare)
+    lesson, course, doubts, chat_history, model, root = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_integrate_doubts_prompt(
         course_name=course["name"],
@@ -1190,6 +1200,12 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
 
     def _save_integrated(new_md: str):
         _, body_clean = obsidian.parse_frontmatter(new_md)
+        body_clean, saved_attachments = obsidian.extract_and_save_vault_attachments(
+            vault_root=root,
+            course_folder=course.get("obsidian_folder") or "",
+            course_name=course["name"],
+            markdown_text=body_clean,
+        )
         obs_res = None
         with get_db() as conn:
             conn.execute(
@@ -1206,7 +1222,7 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                 except Exception as exc:
                     obs_res = {"error": str(exc)}
             updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
-        return body_clean, obs_res, updated
+        return body_clean, obs_res, updated, saved_attachments
 
     async def event_stream():
         yield _sse({"type": "status", "message": f"Integrazione punti critici con {model}..."})
@@ -1218,13 +1234,16 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                     yield _sse({"type": "error", "message": ev["message"]})
                     return
                 elif ev["type"] == "done":
-                    body_clean, obs_res, updated = await asyncio.to_thread(_save_integrated, ev["response"].strip())
+                    body_clean, obs_res, updated, saved_attachments = await asyncio.to_thread(
+                        _save_integrated, ev["response"].strip()
+                    )
                     yield _sse(
                         {
                             "type": "done",
                             "content_md": body_clean,
                             "lesson": updated,
                             "obsidian": obs_res,
+                            "attachments": saved_attachments,
                             "usage": ev.get("usage") or {},
                         }
                     )
