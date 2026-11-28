@@ -20,7 +20,16 @@ sys.path.insert(0, str(ROOT))
 from fastapi import FastAPI, HTTPException, Request, Depends, Body
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db import apply_deletions, get_db, get_deleted_set, init_db, now_iso, set_setting
+from app.db import (
+    apply_deletions,
+    get_all_settings_with_ts,
+    get_db,
+    get_deleted_set,
+    init_db,
+    is_syncable_setting,
+    now_iso,
+    set_setting_lww,
+)
 from app.config import ensure_dirs
 
 SYNC_VERSION = "2.1.0"
@@ -86,7 +95,9 @@ def health(_: None = Depends(require_token)):
 def dump_db(_: None = Depends(require_token)):
     """Restituisce l'intero stato del DB come JSON strutturato."""
     with get_db() as conn:
-        settings = dict(conn.execute("SELECT key, value FROM settings").fetchall() or [])
+        settings_full = get_all_settings_with_ts(conn)
+        settings = {k: v for k, (v, _) in settings_full.items() if is_syncable_setting(k)}
+        settings_updated_at = {k: ts for k, (_, ts) in settings_full.items() if is_syncable_setting(k)}
 
         courses = [
             dict(r) for r in conn.execute("SELECT * FROM courses ORDER BY created_at ASC, id ASC").fetchall()
@@ -123,6 +134,7 @@ def dump_db(_: None = Depends(require_token)):
         "version": SYNC_VERSION,
         "id_format": "uuid",
         "settings": settings,
+        "settings_updated_at": settings_updated_at,
         "courses": courses,
         "lessons": lessons,
         "lesson_sources": lesson_sources,
@@ -367,11 +379,14 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
                 ),
             )
 
-        # 9. settings (selettivi: mai sovrascrivere vault_path o sync_*)
-        for key, value in payload.get("settings", {}).items():
-            if key == "vault_path" or key.startswith("sync_"):
+        # 9. settings (selettivi + LWW: mai sovrascrivere vault_path o sync_*)
+        remote_settings = payload.get("settings") or {}
+        remote_settings_ts = payload.get("settings_updated_at") or {}
+        for key, value in remote_settings.items():
+            if not is_syncable_setting(key):
                 continue
-            set_setting(conn, key, str(value))
+            ts = str(remote_settings_ts.get(key) or "")
+            set_setting_lww(conn, key, str(value), ts)
 
     return {"ok": True, "pushed_at": now_iso()}
 

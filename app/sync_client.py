@@ -23,12 +23,22 @@ from typing import Any
 import urllib.request
 import urllib.error
 
-from .db import apply_deletions, get_db, get_deleted_set, get_setting, now_iso, set_setting
+from .db import (
+    apply_deletions,
+    get_db,
+    get_deleted_set,
+    get_setting,
+    is_syncable_setting,
+    now_iso,
+    set_setting,
+    set_setting_lww,
+)
 
 logger = logging.getLogger("teo.sync")
 
 SYNC_INTERVAL = 300  # 5 minuti
 _sync_lock = asyncio.Lock()
+_pending_push_task: asyncio.Task | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -98,15 +108,14 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
         apply_deletions(conn, remote.get("deletions") or [])
         deleted = get_deleted_set(conn)
 
-        # Settings (escludi vault_path del server e impostazioni di sync locali)
-        for key, value in (remote.get("settings") or {}).items():
-            if key == "vault_path" or key.startswith("sync_"):
+        # Settings (LWW su updated_at; escludi vault_path del server e impostazioni di sync locali)
+        remote_settings = remote.get("settings") or {}
+        remote_settings_ts = remote.get("settings_updated_at") or {}
+        for key, value in remote_settings.items():
+            if not is_syncable_setting(key):
                 continue
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, value),
-            )
+            ts = str(remote_settings_ts.get(key) or "")
+            set_setting_lww(conn, key, str(value), ts)
 
         # Courses (insert + last-write-wins su notation_updated_at)
         for row in remote.get("courses") or []:
@@ -387,7 +396,21 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
                 (last_sync_at,),
             ).fetchall()
         ]
+        setting_rows = conn.execute(
+            "SELECT key, value, updated_at FROM settings WHERE updated_at != '' AND updated_at >= ? ORDER BY key ASC",
+            (last_sync_at,),
+        ).fetchall()
+        settings_map: dict[str, str] = {}
+        settings_ts_map: dict[str, str] = {}
+        for r in setting_rows:
+            k = r["key"]
+            if not is_syncable_setting(k):
+                continue
+            settings_map[k] = r["value"]
+            settings_ts_map[k] = r["updated_at"]
     return {
+        "settings": settings_map,
+        "settings_updated_at": settings_ts_map,
         "courses": courses,
         "lessons": lessons,
         "lesson_sources": lesson_sources,
@@ -448,6 +471,31 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
         except Exception as exc:
             logger.warning(f"[sync] Errore: {exc}")
             return {"ok": False, "error": str(exc), "synced_at": None}
+
+
+def schedule_push(delay: float = 0.5) -> None:
+    """Schedule a debounced background push when sync is enabled."""
+    global _pending_push_task
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    if _pending_push_task is not None and not _pending_push_task.done():
+        return
+
+    async def _delayed_push() -> None:
+        try:
+            await asyncio.sleep(delay)
+            url, _, enabled = _get_sync_config()
+            if enabled and url:
+                await sync_now(direction="push")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"[sync-push] {exc}")
+
+    _pending_push_task = asyncio.create_task(_delayed_push())
 
 
 async def background_sync_loop() -> None:

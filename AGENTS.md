@@ -54,7 +54,7 @@ Principi architetturali fondamentali:
 ## 4. Schema SQLite e Settings
 
 ### Tabelle principali (`app/db.py`)
-- `settings (key PK, value)`: configurazione persistente chiave-valore.
+- `settings (key PK, value, updated_at)`: configurazione persistente chiave-valore con timestamp UTC `updated_at` per la risoluzione dei conflitti LWW (`''` per i default iniziali).
 - `courses (id, name, obsidian_folder, description, created_at)`
 - `lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at)`
 - `lesson_sources (id, lesson_id, source_type, label, path, page_start, page_end, created_at)` (`pdf_local` | `pdf_upload` | `obsidian_note`)
@@ -71,7 +71,7 @@ Ogni compito dell'app ha una propria chiave persistita in `settings` e salvata a
 - `quiz_model` — tab **Quiz Interattivo** (`#quiz-model-select`, sincronizzato anche su `fast_model` per retrocompatibilità).
 - `quiz_ask_model` — selettore **Chiedi informazioni sul quiz** post-verifica (`#quiz-ask-model`).
 - Altre chiavi: `vault_path`, `auto_save_obsidian`, `token_budget_daily`, `token_budget_weekly`, `token_reset_hour`, `token_week_reset_day`, `sync_enabled`, `sync_server_url`, `sync_token`, `sync_last_at`.
-- **Nota sync**: `app/sync_client.py` e `sync_server/main.py` sincronizzano i `settings`, ma escludono sempre `vault_path` e tutte le chiavi `sync_*`.
+- **Nota sync**: `app/sync_client.py` e `sync_server/main.py` sincronizzano i `settings` in modo bidirezionale con strategia **Last-Write-Wins (LWW)** per singola chiave tramite `updated_at` (`set_setting_lww`), escludendo sempre `vault_path` e tutte le chiavi `sync_*`. I default iniziali in `init_db()` hanno `updated_at = ''` per non sovrascrivere scelte esplicite fatte su altri client; le modifiche via `PUT /api/settings` o `PUT /api/usage/settings` aggiornano `updated_at` solo se il valore cambia e avviano un push asincrono debounced (`sync_client.schedule_push()`).
 
 ---
 

@@ -421,6 +421,14 @@ async function saveModelPreference(key, modelId) {
   }
 }
 
+function getModelsWithFallback(selectedId) {
+  const models = state.models || [];
+  if (!selectedId || models.some((m) => m.id === selectedId)) {
+    return models;
+  }
+  return [...models, { id: selectedId, label: `${selectedId} (non disponibile)` }];
+}
+
 function populateModelSelects() {
   const selects = [
     { el: $("theory-model-select"), key: "theory_model" },
@@ -431,7 +439,7 @@ function populateModelSelects() {
     if (!el) continue;
     const def = getSavedModel(key);
     el.innerHTML = "";
-    for (const m of state.models) {
+    for (const m of getModelsWithFallback(def)) {
       const opt = document.createElement("option");
       opt.value = m.id;
       opt.textContent = m.label;
@@ -442,12 +450,49 @@ function populateModelSelects() {
   }
   const quizAskEl = $("quiz-ask-model");
   if (quizAskEl) {
-    quizAskEl.value = getSavedModel("quiz_ask_model");
+    const savedQuizAsk = getSavedModel("quiz_ask_model");
+    const prevOnChange = quizAskEl.onchange;
+    quizAskEl.innerHTML = "";
+    for (const m of getModelsWithFallback(savedQuizAsk)) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label;
+      if (m.id === savedQuizAsk) opt.selected = true;
+      quizAskEl.appendChild(opt);
+    }
+    quizAskEl.onchange = prevOnChange || ((e) => saveModelPreference("quiz_ask_model", e.target.value));
   }
   const expEl = $("theory-expansion-select");
   if (expEl) {
     expEl.value = getSavedExpansion();
     expEl.onchange = () => saveExpansionPreference(expEl.value);
+  }
+}
+
+const SYNCED_UI_SETTING_KEYS = [
+  "theory_model",
+  "chat_model",
+  "quiz_model",
+  "quiz_ask_model",
+  "fast_model",
+  "theory_expansion",
+  "auto_save_obsidian",
+];
+
+async function syncSettingsFromBackend() {
+  if ($("set-save")) return;
+  try {
+    const res = await api("/api/settings");
+    if (!res?.settings) return;
+    const prev = state.settings || {};
+    const next = res.settings;
+    const changed = SYNCED_UI_SETTING_KEYS.some((k) => (prev[k] || "") !== (next[k] || ""));
+    state.settings = next;
+    if (changed) {
+      populateModelSelects();
+    }
+  } catch {
+    // Ignore transient polling failures
   }
 }
 
@@ -1430,7 +1475,7 @@ function renderQuizRunner(quiz) {
   } else {
     html += `<button id="btn-retry-quiz" class="btn btn-secondary">Ripeti Quiz</button>`;
     const savedQuizAskModel = getSavedModel("quiz_ask_model");
-    const modelOpts = state.models
+    const modelOpts = getModelsWithFallback(savedQuizAskModel)
       .map((m) => {
         const sel = m.id === savedQuizAskModel ? "selected" : "";
         return `<option value="${escapeHtml(m.id)}" ${sel}>${escapeHtml(m.label)}</option>`;
@@ -2259,10 +2304,19 @@ function openProposeSyllabusModal() {
   };
 }
 
-function openSettingsModal() {
+async function openSettingsModal() {
+  try {
+    const res = await api("/api/settings");
+    if (res?.settings) {
+      state.settings = res.settings;
+      populateModelSelects();
+    }
+  } catch {
+    // Keep existing state.settings on transient error
+  }
   const s = state.settings;
   const opts = (sel) =>
-    state.models
+    getModelsWithFallback(sel)
       .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === sel ? "selected" : ""}>${escapeHtml(m.label)}</option>`)
       .join("");
   openModal(
@@ -2545,7 +2599,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btn-open-settings").onclick = openSettingsModal;
   $("usage-widget").onclick = openUsageModal;
   refreshUsage();
-  setInterval(refreshUsage, 60000);
+  setInterval(() => {
+    refreshUsage();
+    syncSettingsFromBackend();
+  }, 60000);
 
   $("btn-new-lesson").onclick = openNewLessonModal;
   $("btn-course-notation").onclick = openCourseNotationModal;

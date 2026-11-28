@@ -15,7 +15,17 @@ import asyncio
 
 from . import agy_client, notation, obsidian, pdf_utils, prompts, quota, usage, sync_client
 from .config import DEFAULT_FAST_MODEL, DEFAULT_THEORY_MODEL, STATIC_DIR, UPLOADS_DIR, ensure_dirs
-from .db import get_all_settings, get_db, get_setting, init_db, new_id, now_iso, record_deletion, set_setting
+from .db import (
+    get_all_settings,
+    get_db,
+    get_setting,
+    init_db,
+    is_syncable_setting,
+    new_id,
+    now_iso,
+    record_deletion,
+    set_setting,
+)
 
 
 @asynccontextmanager
@@ -460,24 +470,35 @@ def api_get_settings():
     return {"settings": settings, "vault_exists": vault_ok}
 
 
+def _update_setting_if_changed(conn, key: str, new_value: str) -> bool:
+    """Persist setting only if absent or changed, avoiding false LWW timestamp bumps."""
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if row is not None and row["value"] == new_value:
+        return False
+    set_setting(conn, key, new_value)
+    return True
+
+
 @app.put("/api/settings")
-def api_update_settings(payload: SettingsUpdate):
+async def api_update_settings(payload: SettingsUpdate):
+    syncable_changed = False
     with get_db() as conn:
+        updates: list[tuple[str, str]] = []
         if payload.vault_path is not None:
-            set_setting(conn, "vault_path", payload.vault_path.strip())
+            updates.append(("vault_path", payload.vault_path.strip()))
         if payload.theory_model is not None:
-            set_setting(conn, "theory_model", payload.theory_model.strip())
+            updates.append(("theory_model", payload.theory_model.strip()))
         if payload.chat_model is not None:
-            set_setting(conn, "chat_model", payload.chat_model.strip())
+            updates.append(("chat_model", payload.chat_model.strip()))
         if payload.quiz_model is not None:
             quiz_model_val = payload.quiz_model.strip()
-            set_setting(conn, "quiz_model", quiz_model_val)
+            updates.append(("quiz_model", quiz_model_val))
             if payload.fast_model is None:
-                set_setting(conn, "fast_model", quiz_model_val)
+                updates.append(("fast_model", quiz_model_val))
         if payload.quiz_ask_model is not None:
-            set_setting(conn, "quiz_ask_model", payload.quiz_ask_model.strip())
+            updates.append(("quiz_ask_model", payload.quiz_ask_model.strip()))
         if payload.fast_model is not None:
-            set_setting(conn, "fast_model", payload.fast_model.strip())
+            updates.append(("fast_model", payload.fast_model.strip()))
         if payload.theory_expansion is not None:
             exp_val = payload.theory_expansion.strip().lower()
             if exp_val not in prompts.THEORY_EXPANSION_LEVELS:
@@ -485,16 +506,25 @@ def api_update_settings(payload: SettingsUpdate):
                     status_code=400,
                     detail="Livello di espansione non valido (usa: fedele, bilanciato, esteso)",
                 )
-            set_setting(conn, "theory_expansion", exp_val)
+            updates.append(("theory_expansion", exp_val))
         if payload.auto_save_obsidian is not None:
-            set_setting(conn, "auto_save_obsidian", payload.auto_save_obsidian.strip().lower())
+            updates.append(("auto_save_obsidian", payload.auto_save_obsidian.strip().lower()))
         if payload.sync_enabled is not None:
-            set_setting(conn, "sync_enabled", payload.sync_enabled.strip().lower())
+            updates.append(("sync_enabled", payload.sync_enabled.strip().lower()))
         if payload.sync_server_url is not None:
-            set_setting(conn, "sync_server_url", payload.sync_server_url.strip().rstrip("/"))
+            updates.append(("sync_server_url", payload.sync_server_url.strip().rstrip("/")))
         if payload.sync_token is not None:
-            set_setting(conn, "sync_token", payload.sync_token.strip())
+            updates.append(("sync_token", payload.sync_token.strip()))
+
+        for key, value in updates:
+            if _update_setting_if_changed(conn, key, value) and is_syncable_setting(key):
+                syncable_changed = True
+
         settings = get_all_settings(conn)
+
+    if syncable_changed:
+        sync_client.schedule_push()
+
     vault_ok = Path(settings.get("vault_path", "")).expanduser().is_dir()
     return {"settings": settings, "vault_exists": vault_ok}
 
@@ -528,10 +558,14 @@ async def api_quota_refresh():
 
 
 @app.put("/api/usage/settings")
-def api_update_usage_settings(payload: UsageSettingsUpdate):
+async def api_update_usage_settings(payload: UsageSettingsUpdate):
+    syncable_changed = False
     with get_db() as conn:
         for key, val in payload.model_dump(exclude_none=True).items():
-            set_setting(conn, key, str(int(val)))
+            if _update_setting_if_changed(conn, key, str(int(val))) and is_syncable_setting(key):
+                syncable_changed = True
+    if syncable_changed:
+        sync_client.schedule_push()
     return usage.get_usage_stats()
 
 

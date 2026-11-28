@@ -37,7 +37,8 @@ def new_id() -> str:
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS courses (
@@ -428,6 +429,13 @@ def _ensure_course_notation_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE courses ADD COLUMN notation_updated_at TEXT DEFAULT ''")
 
 
+def _ensure_settings_updated_at_column(conn: sqlite3.Connection) -> None:
+    """Safely add updated_at column to existing settings tables."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
+    if "updated_at" not in cols:
+        conn.execute("ALTER TABLE settings ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+
+
 def init_db() -> None:
     """Create database schema, migrate INTEGER IDs to UUID if needed, and seed default settings."""
     with get_db() as conn:
@@ -438,6 +446,7 @@ def init_db() -> None:
         else:
             conn.executescript(SCHEMA_SQL)
         _ensure_course_notation_columns(conn)
+        _ensure_settings_updated_at_column(conn)
 
         defaults = {
             "vault_path": DEFAULT_VAULT_PATH,
@@ -470,9 +479,20 @@ def init_db() -> None:
             )
 
 
+def is_syncable_setting(key: str) -> bool:
+    """Return True if a settings key should be synchronized across clients."""
+    return bool(key) and key != "vault_path" and not key.startswith("sync_")
+
+
 def get_all_settings(conn: sqlite3.Connection) -> dict[str, str]:
     rows = conn.execute("SELECT key, value FROM settings").fetchall()
     return {row["key"]: row["value"] for row in rows}
+
+
+def get_all_settings_with_ts(conn: sqlite3.Connection) -> dict[str, tuple[str, str]]:
+    """Return {key: (value, updated_at)} for all rows in settings."""
+    rows = conn.execute("SELECT key, value, updated_at FROM settings").fetchall()
+    return {row["key"]: (row["value"], row["updated_at"] or "") for row in rows}
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
@@ -480,9 +500,51 @@ def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
     return row["value"] if row else default
 
 
-def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+def set_setting(
+    conn: sqlite3.Connection,
+    key: str,
+    value: str,
+    updated_at: str | None = None,
+) -> None:
+    ts = now_iso() if updated_at is None else updated_at
     conn.execute(
-        "INSERT INTO settings (key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (key, value),
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (key, value, ts),
     )
+
+
+def set_setting_lww(
+    conn: sqlite3.Connection,
+    key: str,
+    value: str,
+    updated_at: str = "",
+) -> bool:
+    """Apply a remote setting using per-key Last-Write-Wins on updated_at."""
+    remote_ts = updated_at or ""
+    row = conn.execute("SELECT value, updated_at FROM settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+            (key, value, remote_ts),
+        )
+        return True
+
+    local_ts = row["updated_at"] or ""
+    if remote_ts:
+        if not local_ts or remote_ts > local_ts:
+            conn.execute(
+                "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                (value, remote_ts, key),
+            )
+            return True
+        return False
+
+    # Legacy peer without timestamps: update only if local has no timestamp either
+    if not local_ts and row["value"] != value:
+        conn.execute(
+            "UPDATE settings SET value = ?, updated_at = '' WHERE key = ?",
+            (value, key),
+        )
+        return True
+    return False
