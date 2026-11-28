@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS courses (
     name TEXT NOT NULL,
     obsidian_folder TEXT DEFAULT '',
     description TEXT DEFAULT '',
+    notation_md TEXT DEFAULT '',
+    notation_updated_at TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -266,13 +268,15 @@ def _migrate_integer_ids_to_uuid(conn: sqlite3.Connection) -> None:
 
     for r in courses:
         conn.execute(
-            "INSERT INTO courses (id, name, obsidian_folder, description, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO courses (id, name, obsidian_folder, description, notation_md, notation_updated_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 course_map[r["id"]],
                 r["name"],
                 r.get("obsidian_folder", ""),
                 r.get("description", ""),
+                r.get("notation_md", ""),
+                r.get("notation_updated_at", ""),
                 r["created_at"],
             ),
         )
@@ -415,6 +419,15 @@ def _migrate_integer_ids_to_uuid(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _ensure_course_notation_columns(conn: sqlite3.Connection) -> None:
+    """Safely add notation_md and notation_updated_at columns to existing courses tables."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(courses)").fetchall()}
+    if "notation_md" not in cols:
+        conn.execute("ALTER TABLE courses ADD COLUMN notation_md TEXT DEFAULT ''")
+    if "notation_updated_at" not in cols:
+        conn.execute("ALTER TABLE courses ADD COLUMN notation_updated_at TEXT DEFAULT ''")
+
+
 def init_db() -> None:
     """Create database schema, migrate INTEGER IDs to UUID if needed, and seed default settings."""
     with get_db() as conn:
@@ -424,11 +437,13 @@ def init_db() -> None:
             _migrate_integer_ids_to_uuid(conn)
         else:
             conn.executescript(SCHEMA_SQL)
+        _ensure_course_notation_columns(conn)
 
         defaults = {
             "vault_path": DEFAULT_VAULT_PATH,
             "theory_model": DEFAULT_THEORY_MODEL,
             "fast_model": DEFAULT_FAST_MODEL,
+            "theory_expansion": "bilanciato",
             "auto_save_obsidian": "true",
             "token_budget_daily": "2000000",
             "token_budget_weekly": "10000000",

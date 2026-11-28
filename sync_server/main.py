@@ -151,23 +151,39 @@ def push_db(payload: dict = Body(...), _: None = Depends(require_token)):
         apply_deletions(conn, payload.get("deletions") or [])
         deleted = get_deleted_set(conn)
 
-        # 1. courses
+        # 1. courses (insert + last-write-wins su notation_updated_at)
         for row in payload.get("courses", []):
             cid = str(row["id"])
             if ("courses", cid) in deleted:
                 continue
-            conn.execute(
-                """INSERT OR IGNORE INTO courses
-                   (id, name, obsidian_folder, description, created_at)
-                   VALUES (?,?,?,?,?)""",
-                (
-                    cid,
-                    row["name"],
-                    row.get("obsidian_folder", ""),
-                    row.get("description", ""),
-                    row.get("created_at", now_iso()),
-                ),
-            )
+            remote_notation = row.get("notation_md") or ""
+            remote_notation_ts = row.get("notation_updated_at") or ""
+            existing_course = conn.execute(
+                "SELECT notation_md, notation_updated_at FROM courses WHERE id = ?", (cid,)
+            ).fetchone()
+            if existing_course is None:
+                conn.execute(
+                    """INSERT OR IGNORE INTO courses
+                       (id, name, obsidian_folder, description, notation_md, notation_updated_at, created_at)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (
+                        cid,
+                        row["name"],
+                        row.get("obsidian_folder", ""),
+                        row.get("description", ""),
+                        remote_notation,
+                        remote_notation_ts,
+                        row.get("created_at", now_iso()),
+                    ),
+                )
+            elif remote_notation.strip():
+                local_notation = existing_course["notation_md"] or ""
+                local_ts = existing_course["notation_updated_at"] or ""
+                if not local_notation.strip() or (remote_notation_ts and remote_notation_ts > local_ts):
+                    conn.execute(
+                        "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                        (remote_notation, remote_notation_ts or now_iso(), cid),
+                    )
 
         # 2. lessons (last-write-wins su updated_at)
         for row in payload.get("lessons", []):
@@ -370,16 +386,33 @@ def sync_courses(payload: dict = Body(...), _: None = Depends(require_token)):
     """Upsert di corsi dal client."""
     with get_db() as conn:
         for row in payload.get("courses", []):
-            conn.execute(
-                """INSERT OR IGNORE INTO courses
-                   (id, name, obsidian_folder, description, created_at)
-                   VALUES (?,?,?,?,?)""",
-                (
-                    str(row["id"]),
-                    row["name"],
-                    row.get("obsidian_folder", ""),
-                    row.get("description", ""),
-                    row.get("created_at", now_iso()),
-                ),
-            )
+            cid = str(row["id"])
+            remote_notation = row.get("notation_md") or ""
+            remote_notation_ts = row.get("notation_updated_at") or ""
+            existing_course = conn.execute(
+                "SELECT notation_md, notation_updated_at FROM courses WHERE id = ?", (cid,)
+            ).fetchone()
+            if existing_course is None:
+                conn.execute(
+                    """INSERT OR IGNORE INTO courses
+                       (id, name, obsidian_folder, description, notation_md, notation_updated_at, created_at)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (
+                        cid,
+                        row["name"],
+                        row.get("obsidian_folder", ""),
+                        row.get("description", ""),
+                        remote_notation,
+                        remote_notation_ts,
+                        row.get("created_at", now_iso()),
+                    ),
+                )
+            elif remote_notation.strip():
+                local_notation = existing_course["notation_md"] or ""
+                local_ts = existing_course["notation_updated_at"] or ""
+                if not local_notation.strip() or (remote_notation_ts and remote_notation_ts > local_ts):
+                    conn.execute(
+                        "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                        (remote_notation, remote_notation_ts or now_iso(), cid),
+                    )
     return {"ok": True}

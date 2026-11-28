@@ -70,6 +70,7 @@
           </div>
           <div class="course-header-actions">
             <button id="btn-sync-course" class="btn btn-secondary btn-sm">Sincronizza Obsidian</button>
+            <button id="btn-course-notation" class="btn btn-secondary btn-sm">Notazione</button>
             <button id="btn-propose-syllabus" class="btn btn-secondary btn-sm">Proponi Scaletta</button>
             <button id="btn-new-lesson" class="btn btn-primary btn-sm">+ Nuova Lezione</button>
             <button id="btn-delete-course" class="btn btn-danger-ghost btn-sm">Elimina corso</button>
@@ -130,11 +131,17 @@
                 <option value="generate">Genera / Rigenera completa</option>
                 <option value="improve">Migliora nota esistente</option>
               </select>
+              <select id="theory-expansion-select" class="input input-sm" title="Livello di espansione della nota">
+                <option value="fedele">Espansione: Fedele</option>
+                <option value="bilanciato" selected>Espansione: Bilanciata</option>
+                <option value="esteso">Espansione: Estesa</option>
+              </select>
               <button id="btn-generate-theory" class="btn btn-primary btn-sm">Genera Teoria</button>
             </div>
             <div class="toolbar-group">
               <button id="btn-save-obsidian" class="btn btn-success btn-sm">Salva / Aggiorna Obsidian</button>
               <button id="btn-reload-obsidian" class="btn btn-secondary btn-sm">Ricarica da Obsidian</button>
+              <button id="btn-extract-lesson-notation" class="btn btn-secondary btn-sm" title="Estrai simboli e convenzioni da questa nota nella notazione del corso">Estrai notazione</button>
               <button id="btn-toggle-editor" class="btn btn-ghost btn-sm">Modifica Markdown</button>
             </div>
           </div>

@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 import asyncio
 
-from . import agy_client, obsidian, pdf_utils, prompts, quota, usage, sync_client
+from . import agy_client, notation, obsidian, pdf_utils, prompts, quota, usage, sync_client
 from .config import DEFAULT_FAST_MODEL, DEFAULT_THEORY_MODEL, STATIC_DIR, UPLOADS_DIR, ensure_dirs
 from .db import get_all_settings, get_db, get_setting, init_db, new_id, now_iso, record_deletion, set_setting
 
@@ -109,6 +109,7 @@ class SettingsUpdate(BaseModel):
     quiz_model: str | None = None
     quiz_ask_model: str | None = None
     fast_model: str | None = None
+    theory_expansion: str | None = None
     auto_save_obsidian: str | None = None
     # Sync settings
     sync_enabled: str | None = None
@@ -127,6 +128,19 @@ class CourseCreate(BaseModel):
     name: str
     obsidian_folder: str = ""
     description: str = ""
+
+
+class CourseNotationUpdate(BaseModel):
+    notation_md: str
+    save_to_obsidian: bool | None = None
+
+
+class CourseNotationGenerateRequest(BaseModel):
+    model: str = ""
+    instructions: str = ""
+    save_to_obsidian: bool | None = None
+    lesson_ids: list[str] | None = None
+    only_regenerated: bool = False
 
 
 class ObsidianImportRequest(BaseModel):
@@ -172,6 +186,7 @@ class GenerateTheoryRequest(BaseModel):
     model: str = ""
     instructions: str = ""
     mode: str = "generate"  # 'generate' | 'improve'
+    expansion_level: str = ""  # 'fedele' | 'bilanciato' | 'esteso'
     save_to_obsidian: bool | None = None
 
 
@@ -268,6 +283,70 @@ def _get_prior_lessons(conn, course_id: str, position: int) -> list[dict[str, An
         (course_id, position),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def _sync_course_notation_from_vault(
+    conn,
+    course: dict[str, Any],
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """Sync course notation from `<course_folder>/_notazione.md` when the vault note is newer or DB is empty."""
+    folder = (course.get("obsidian_folder") or "").strip()
+    if not folder:
+        return course
+    vault_root = root or _vault_root(conn)
+    try:
+        vault_note = obsidian.read_course_notation(vault_root, folder)
+    except Exception:
+        return course
+    if not vault_note:
+        return course
+    vault_body = (vault_note.get("body") or "").strip()
+    if not vault_body:
+        return course
+
+    db_md = (course.get("notation_md") or "").strip()
+    db_ts = course.get("notation_updated_at") or ""
+    vault_ts = vault_note.get("mtime_iso") or now_iso()
+
+    if not db_md or (vault_ts > db_ts and vault_body != db_md):
+        conn.execute(
+            "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+            (vault_note["body"], vault_ts, course["id"]),
+        )
+        updated = dict(course)
+        updated["notation_md"] = vault_note["body"]
+        updated["notation_updated_at"] = vault_ts
+        return updated
+    return course
+
+
+def _get_filtered_notation_for_lesson(
+    conn,
+    course: dict[str, Any],
+    lesson: dict[str, Any],
+    prior: list[dict[str, Any]],
+    root: Path | None = None,
+) -> str:
+    """Return chronologically filtered notation for lesson N (only symbols <= N)."""
+    synced_course = _sync_course_notation_from_vault(conn, course, root=root)
+    notation_md = synced_course.get("notation_md") or ""
+    if not notation_md.strip():
+        return ""
+    prior_prefixes: set[str] = set()
+    for p in prior:
+        pref = str(p.get("number_prefix") or "").strip()
+        if pref:
+            prior_prefixes.add(pref)
+        elif p.get("position") is not None:
+            prior_prefixes.add(f"{int(p['position']):03d}")
+            prior_prefixes.add(str(p["position"]))
+    return notation.filter_notation_for_lesson(
+        notation_md=notation_md,
+        lesson_prefix=lesson.get("number_prefix") or "",
+        prior_prefixes=prior_prefixes,
+        lesson_position=lesson.get("position"),
+    )
 
 
 def _collect_sources_text(conn, lesson_id: str, vault_root: Path, max_total_chars: int = 58000) -> str:
@@ -399,6 +478,14 @@ def api_update_settings(payload: SettingsUpdate):
             set_setting(conn, "quiz_ask_model", payload.quiz_ask_model.strip())
         if payload.fast_model is not None:
             set_setting(conn, "fast_model", payload.fast_model.strip())
+        if payload.theory_expansion is not None:
+            exp_val = payload.theory_expansion.strip().lower()
+            if exp_val not in prompts.THEORY_EXPANSION_LEVELS:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Livello di espansione non valido (usa: fedele, bilanciato, esteso)",
+                )
+            set_setting(conn, "theory_expansion", exp_val)
         if payload.auto_save_obsidian is not None:
             set_setting(conn, "auto_save_obsidian", payload.auto_save_obsidian.strip().lower())
         if payload.sync_enabled is not None:
@@ -644,13 +731,224 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
 @app.get("/api/courses/{course_id}/lessons")
 def api_list_lessons(course_id: str):
     with get_db() as conn:
-        course = _get_course_or_404(conn, course_id)
+        course = _sync_course_notation_from_vault(conn, _get_course_or_404(conn, course_id))
         rows = conn.execute(
             "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
             (course_id,),
         ).fetchall()
         lessons = [_format_lesson_summary(conn, dict(r)) for r in rows]
     return {"course": course, "lessons": lessons}
+
+
+@app.get("/api/courses/{course_id}/notation")
+def api_get_course_notation(course_id: str):
+    with get_db() as conn:
+        root = _vault_root(conn)
+        course = _sync_course_notation_from_vault(conn, _get_course_or_404(conn, course_id), root=root)
+        obs_rel_path = ""
+        if (course.get("obsidian_folder") or "").strip():
+            try:
+                note = obsidian.read_course_notation(root, course["obsidian_folder"])
+                if note:
+                    obs_rel_path = note["rel_path"]
+            except Exception:
+                pass
+        lesson_rows = conn.execute(
+            "SELECT id, position, number_prefix, title, status, content_md, created_at, updated_at "
+            "FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
+            (course_id,),
+        ).fetchall()
+        lessons_info = []
+        for lr in lesson_rows:
+            has_content = bool((lr["content_md"] or "").strip())
+            is_regenerated = has_content and ((lr["updated_at"] or "") > (lr["created_at"] or ""))
+            lessons_info.append(
+                {
+                    "id": lr["id"],
+                    "position": lr["position"],
+                    "number_prefix": lr["number_prefix"] or "",
+                    "title": lr["title"],
+                    "status": lr["status"],
+                    "has_content": has_content,
+                    "is_regenerated": is_regenerated,
+                }
+            )
+    return {
+        "course_id": course["id"],
+        "course_name": course["name"],
+        "obsidian_folder": course.get("obsidian_folder") or "",
+        "notation_md": course.get("notation_md") or "",
+        "notation_updated_at": course.get("notation_updated_at") or "",
+        "obsidian_rel_path": obs_rel_path,
+        "lessons": lessons_info,
+    }
+
+
+@app.put("/api/courses/{course_id}/notation")
+def api_update_course_notation(course_id: str, payload: CourseNotationUpdate):
+    with get_db() as conn:
+        course = _get_course_or_404(conn, course_id)
+        root = _vault_root(conn)
+        ts = now_iso()
+        _, body_clean = obsidian.parse_frontmatter(payload.notation_md or "")
+        conn.execute(
+            "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+            (body_clean, ts, course_id),
+        )
+        auto_save = (
+            payload.save_to_obsidian
+            if payload.save_to_obsidian is not None
+            else (
+                get_setting(conn, "auto_save_obsidian", "true") == "true"
+                and bool((course.get("obsidian_folder") or "").strip())
+            )
+        )
+        obs_res = None
+        if auto_save:
+            try:
+                obs_res = obsidian.save_course_notation(
+                    vault_root=root,
+                    course_name=course["name"],
+                    course_folder=course.get("obsidian_folder") or "",
+                    content_md=body_clean,
+                )
+            except Exception as exc:
+                obs_res = {"error": str(exc)}
+    return {
+        "course_id": course_id,
+        "notation_md": body_clean,
+        "notation_updated_at": ts,
+        "obsidian": obs_res,
+    }
+
+
+def _strip_outer_markdown_fence(text: str) -> str:
+    stripped = (text or "").strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2 and lines[0].lstrip().startswith("```") and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip() + "\n"
+    return stripped + ("\n" if stripped else "")
+
+
+@app.post("/api/courses/{course_id}/notation/generate")
+async def api_generate_course_notation(course_id: str, payload: CourseNotationGenerateRequest):
+    def _prepare():
+        with get_db() as conn:
+            root = _vault_root(conn)
+            course = _sync_course_notation_from_vault(conn, _get_course_or_404(conn, course_id), root=root)
+            selected_ids = [str(lid).strip() for lid in (payload.lesson_ids or []) if str(lid).strip()]
+            if selected_ids:
+                placeholders = ",".join("?" for _ in selected_ids)
+                lessons_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT id, position, number_prefix, title, content_md FROM lessons "
+                        f"WHERE course_id = ? AND id IN ({placeholders}) "
+                        f"AND TRIM(COALESCE(content_md, '')) != '' "
+                        f"ORDER BY position ASC, created_at ASC, id ASC",
+                        (course_id, *selected_ids),
+                    ).fetchall()
+                ]
+                if not lessons_rows:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Le lezioni selezionate non hanno ancora contenuto testuale.",
+                    )
+            elif payload.only_regenerated:
+                lessons_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT id, position, number_prefix, title, content_md FROM lessons "
+                        "WHERE course_id = ? AND TRIM(COALESCE(content_md, '')) != '' "
+                        "AND updated_at > created_at "
+                        "ORDER BY position ASC, created_at ASC, id ASC",
+                        (course_id,),
+                    ).fetchall()
+                ]
+                if not lessons_rows:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Nessuna lezione rigenerata trovata per questo corso. Seleziona manualmente le lezioni desiderate.",
+                    )
+            else:
+                lessons_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT id, position, number_prefix, title, content_md FROM lessons "
+                        "WHERE course_id = ? AND TRIM(COALESCE(content_md, '')) != '' "
+                        "ORDER BY position ASC, created_at ASC, id ASC",
+                        (course_id,),
+                    ).fetchall()
+                ]
+            model = (
+                payload.model.strip()
+                or get_setting(conn, "quiz_model")
+                or get_setting(conn, "fast_model", DEFAULT_FAST_MODEL)
+            )
+            auto_save = (
+                payload.save_to_obsidian
+                if payload.save_to_obsidian is not None
+                else (
+                    get_setting(conn, "auto_save_obsidian", "true") == "true"
+                    and bool((course.get("obsidian_folder") or "").strip())
+                )
+            )
+        return course, root, lessons_rows, model, auto_save
+
+    course, root, lessons_rows, model, auto_save = await asyncio.to_thread(_prepare)
+
+    prompt = prompts.build_notation_generate_prompt(
+        course_name=course["name"],
+        course_description=course.get("description") or "",
+        existing_notation=course.get("notation_md") or "",
+        lessons_data=lessons_rows,
+        user_instructions=payload.instructions,
+    )
+
+    final_text = ""
+    usage_data: dict[str, Any] = {}
+    async for ev in agy_client.stream_prompt(prompt, model=model, purpose="notazione"):
+        if ev["type"] == "error":
+            raise HTTPException(status_code=500, detail=ev["message"])
+        elif ev["type"] == "done":
+            final_text = ev.get("response") or ""
+            usage_data = ev.get("usage") or {}
+
+    _, clean_body = obsidian.parse_frontmatter(_strip_outer_markdown_fence(final_text))
+    if not clean_body.strip():
+        raise HTTPException(status_code=500, detail="Il modello ha restituito una notazione vuota.")
+
+    def _save_generated():
+        with get_db() as conn:
+            ts = now_iso()
+            conn.execute(
+                "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                (clean_body, ts, course_id),
+            )
+            obs_res = None
+            if auto_save:
+                try:
+                    obs_res = obsidian.save_course_notation(
+                        vault_root=root,
+                        course_name=course["name"],
+                        course_folder=course.get("obsidian_folder") or "",
+                        content_md=clean_body,
+                    )
+                except Exception as exc:
+                    obs_res = {"error": str(exc)}
+        return ts, obs_res
+
+    ts, obs_res = await asyncio.to_thread(_save_generated)
+    return {
+        "course_id": course_id,
+        "notation_md": clean_body,
+        "notation_updated_at": ts,
+        "obsidian": obs_res,
+        "usage": usage_data,
+        "model": model,
+        "analyzed_lessons_count": len(lessons_rows),
+    }
 
 
 @app.post("/api/courses/{course_id}/lessons")
@@ -934,15 +1232,20 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             root = _vault_root(conn)
             prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
             sources_text = _collect_sources_text(conn, lesson_id, root)
+            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
             model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
+            raw_exp = payload.expansion_level.strip().lower() or get_setting(
+                conn, "theory_expansion", prompts.DEFAULT_THEORY_EXPANSION
+            )
+            expansion_level = prompts.normalize_expansion_level(raw_exp)
             auto_save = (
                 payload.save_to_obsidian
                 if payload.save_to_obsidian is not None
                 else get_setting(conn, "auto_save_obsidian", "true") == "true"
             )
-        return lesson, course, prior, sources_text, model, auto_save, root
+        return lesson, course, prior, sources_text, course_notation, model, expansion_level, auto_save, root
 
-    lesson, course, prior, sources_text, model, auto_save, root = await asyncio.to_thread(_prepare)
+    lesson, course, prior, sources_text, course_notation, model, expansion_level, auto_save, root = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_theory_prompt(
         course_name=course["name"],
@@ -953,10 +1256,13 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         existing_md=lesson.get("content_md") or "",
         user_instructions=payload.instructions,
         mode=payload.mode,
+        course_notation=course_notation,
+        expansion_level=expansion_level,
     )
 
     def _save_result(new_md: str):
         _, body_clean = obsidian.parse_frontmatter(new_md)
+        body_clean, delta_text = notation.extract_notation_delta(body_clean)
         body_clean, saved_attachments = obsidian.extract_and_save_vault_attachments(
             vault_root=root,
             course_folder=course.get("obsidian_folder") or "",
@@ -964,6 +1270,11 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             markdown_text=body_clean,
         )
         obs_res = None
+        notation_update: dict[str, Any] = {
+            "updated": False,
+            "added_symbols": 0,
+            "added_conventions": 0,
+        }
         with get_db() as conn:
             cur_lesson = _get_lesson_or_404(conn, lesson_id)
             new_status = "in_corso" if cur_lesson["status"] == "da_fare" else cur_lesson["status"]
@@ -971,16 +1282,53 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                 "UPDATE lessons SET content_md = ?, status = ?, updated_at = ? WHERE id = ?",
                 (body_clean, new_status, now_iso(), lesson_id),
             )
+            if delta_text:
+                cur_course = _sync_course_notation_from_vault(
+                    conn, _get_course_or_404(conn, cur_lesson["course_id"]), root=root
+                )
+                lesson_tag = (cur_lesson.get("number_prefix") or "").strip() or (
+                    f"{int(cur_lesson['position']):03d}" if cur_lesson.get("position") is not None else "globale"
+                )
+                merged_md, added_sym, added_conv = notation.merge_notation_delta(
+                    existing_md=cur_course.get("notation_md") or "",
+                    delta_text=delta_text,
+                    lesson_tag=lesson_tag,
+                    course_name=cur_course["name"],
+                )
+                if added_sym > 0 or added_conv > 0:
+                    ts_not = now_iso()
+                    conn.execute(
+                        "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                        (merged_md, ts_not, cur_course["id"]),
+                    )
+                    if auto_save:
+                        try:
+                            obsidian.save_course_notation(
+                                vault_root=root,
+                                course_name=cur_course["name"],
+                                course_folder=cur_course.get("obsidian_folder") or "",
+                                content_md=merged_md,
+                            )
+                        except Exception:
+                            pass
+                    notation_update = {
+                        "updated": True,
+                        "added_symbols": added_sym,
+                        "added_conventions": added_conv,
+                        "notation_md": merged_md,
+                        "notation_updated_at": ts_not,
+                    }
             if auto_save:
                 try:
                     obs_res = _save_lesson_obsidian_sync(conn, lesson_id)
                 except Exception as exc:
                     obs_res = {"error": str(exc)}
             updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
-        return body_clean, obs_res, updated, saved_attachments
+        return body_clean, obs_res, updated, saved_attachments, notation_update
 
     async def event_stream():
-        yield _sse({"type": "status", "message": f"Generazione con {model}..."})
+        exp_label = prompts.THEORY_EXPANSION_LEVELS[expansion_level]["label"]
+        yield _sse({"type": "status", "message": f"Generazione con {model} (espansione: {exp_label})..."})
         try:
             async for ev in agy_client.stream_prompt(prompt, model=model, purpose="teoria"):
                 if ev["type"] == "delta":
@@ -989,7 +1337,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                     yield _sse({"type": "error", "message": ev["message"]})
                     return
                 elif ev["type"] == "done":
-                    body_clean, obs_res, updated, saved_attachments = await asyncio.to_thread(
+                    body_clean, obs_res, updated, saved_attachments, notation_update = await asyncio.to_thread(
                         _save_result, ev["response"].strip()
                     )
                     yield _sse(
@@ -999,6 +1347,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                             "lesson": updated,
                             "obsidian": obs_res,
                             "attachments": saved_attachments,
+                            "notation_update": notation_update,
                             "usage": ev.get("usage") or {},
                             "duration_seconds": ev.get("duration_seconds") or 0,
                         }
@@ -1048,6 +1397,7 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
             root = _vault_root(conn)
             prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
             sources_text = _collect_sources_text(conn, lesson_id, root, max_total_chars=28000)
+            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
             history = [
                 dict(r)
                 for r in conn.execute(
@@ -1066,9 +1416,9 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
                 "VALUES (?, ?, 'user', ?, 0, ?, ?)",
                 (user_msg_id, lesson_id, user_msg, model, now_iso()),
             )
-        return lesson, course, prior, sources_text, history, model, user_msg_id
+        return lesson, course, prior, sources_text, course_notation, history, model, user_msg_id
 
-    lesson, course, prior, sources_text, history, model, user_msg_id = await asyncio.to_thread(_prepare)
+    lesson, course, prior, sources_text, course_notation, history, model, user_msg_id = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_chat_prompt(
         course_name=course["name"],
@@ -1078,6 +1428,7 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
         sources_text=sources_text,
         chat_history=history,
         user_message=user_msg,
+        course_notation=course_notation,
     )
 
     def _save_reply(reply: str, total_tokens: int) -> str:
@@ -1206,9 +1557,11 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                 )
             model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
             root = _vault_root(conn)
-        return lesson, course, doubts, chat_history, model, root
+            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
+        return lesson, course, doubts, chat_history, course_notation, model, root
 
-    lesson, course, doubts, chat_history, model, root = await asyncio.to_thread(_prepare)
+    lesson, course, doubts, chat_history, course_notation, model, root = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_integrate_doubts_prompt(
         course_name=course["name"],
@@ -1216,6 +1569,7 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
         lesson_md=lesson.get("content_md") or "",
         doubts=doubts,
         chat_history=chat_history,
+        course_notation=course_notation,
     )
 
     def _save_integrated(new_md: str):
@@ -1311,14 +1665,15 @@ async def api_generate_quiz(lesson_id: str, payload: QuizGenerateRequest):
             root = _vault_root(conn)
             prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
             sources_text = _collect_sources_text(conn, lesson_id, root, max_total_chars=26000)
+            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
             model = (
                 payload.model.strip()
                 or get_setting(conn, "quiz_model")
                 or get_setting(conn, "fast_model", DEFAULT_FAST_MODEL)
             )
-        return lesson, course, prior, sources_text, model
+        return lesson, course, prior, sources_text, course_notation, model
 
-    lesson, course, prior, sources_text, model = await asyncio.to_thread(_prepare)
+    lesson, course, prior, sources_text, course_notation, model = await asyncio.to_thread(_prepare)
 
     if not (lesson.get("content_md") or "").strip() and not sources_text.strip():
         raise HTTPException(
@@ -1334,6 +1689,7 @@ async def api_generate_quiz(lesson_id: str, payload: QuizGenerateRequest):
         sources_text=sources_text,
         num_questions=payload.num_questions,
         include_prior=payload.include_prior,
+        course_notation=course_notation,
     )
 
     try:
@@ -1461,9 +1817,10 @@ async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
                 "VALUES (?, ?, 'user', ?, 0, ?, ?)",
                 (user_msg_id, lesson["id"], f"[Quiz: {qrow['title']}] {user_q}", model, now_iso()),
             )
-        return qrow, lesson, course, prior, questions, user_answers, model, user_msg_id
+            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior)
+        return qrow, lesson, course, prior, questions, user_answers, course_notation, model, user_msg_id
 
-    qrow, lesson, course, prior, questions, user_answers, model, user_msg_id = await asyncio.to_thread(_prepare)
+    qrow, lesson, course, prior, questions, user_answers, course_notation, model, user_msg_id = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_quiz_followup_prompt(
         course_name=course["name"],
@@ -1475,6 +1832,7 @@ async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
         user_answers=user_answers,
         user_question=user_q,
         focus_index=payload.question_index,
+        course_notation=course_notation,
     )
 
     def _save_reply(reply: str, total_tokens: int) -> str:

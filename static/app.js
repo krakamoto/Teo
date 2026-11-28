@@ -345,8 +345,9 @@ function showTab(tabName) {
   $(`tab-${tabName}`).classList.add("active");
 }
 
-function openModal(title, htmlOrElement) {
+function openModal(title, htmlOrElement, opts = {}) {
   $("modal-title").textContent = title;
+  $("modal-box").classList.toggle("modal-wide", Boolean(opts.wide));
   const body = $("modal-body");
   body.innerHTML = "";
   if (typeof htmlOrElement === "string") {
@@ -359,6 +360,7 @@ function openModal(title, htmlOrElement) {
 
 function closeModal() {
   $("modal-backdrop").classList.add("hidden");
+  $("modal-box").classList.remove("modal-wide");
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +443,33 @@ function populateModelSelects() {
   const quizAskEl = $("quiz-ask-model");
   if (quizAskEl) {
     quizAskEl.value = getSavedModel("quiz_ask_model");
+  }
+  const expEl = $("theory-expansion-select");
+  if (expEl) {
+    expEl.value = getSavedExpansion();
+    expEl.onchange = () => saveExpansionPreference(expEl.value);
+  }
+}
+
+const VALID_EXPANSIONS = new Set(["fedele", "bilanciato", "esteso"]);
+
+function getSavedExpansion() {
+  const val = (state.settings?.theory_expansion || "bilanciato").toLowerCase();
+  return VALID_EXPANSIONS.has(val) ? val : "bilanciato";
+}
+
+async function saveExpansionPreference(level) {
+  const val = VALID_EXPANSIONS.has(level) ? level : "bilanciato";
+  state.settings.theory_expansion = val;
+  try {
+    const res = await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ theory_expansion: val }),
+    });
+    if (res?.settings) state.settings = res.settings;
+  } catch (err) {
+    toast(err.message, "err");
   }
 }
 
@@ -743,6 +772,7 @@ async function generateTheory() {
   }
   const model = $("theory-model-select").value;
   const mode = $("theory-mode-select").value;
+  const expansion_level = $("theory-expansion-select")?.value || getSavedExpansion();
   const instructions = $("theory-instructions-input").value;
 
   const controller = startJob(jobKey, `Teoria: ${l.title.slice(0, 28)}`);
@@ -758,13 +788,16 @@ async function generateTheory() {
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid)) return;
     const wrap = $("theory-render-wrap");
-    if (wrap) wrap.innerHTML = renderMarkdownWithMath(acc, c.obsidian_folder);
+    if (wrap) {
+      const displayAcc = acc.replace(/\n*<teo-notation-delta>[\s\S]*$/i, "");
+      wrap.innerHTML = renderMarkdownWithMath(displayAcc, c.obsidian_folder);
+    }
   }, 240);
 
   try {
     await streamSSE(
       `/api/lessons/${lid}/generate`,
-      { model, mode, instructions },
+      { model, mode, instructions, expansion_level },
       {
         signal: controller.signal,
         onEvent(ev) {
@@ -805,6 +838,22 @@ async function generateTheory() {
             toast(
               `Teoria pronta (${l.title})` + (ev.obsidian?.updated_existing ? " e nota aggiornata in-place!" : "!")
             );
+            if (ev.notation_update?.updated) {
+              const parts = [];
+              if (ev.notation_update.added_symbols) {
+                const n = ev.notation_update.added_symbols;
+                parts.push(`+${n} simbol${n === 1 ? "o" : "i"}`);
+              }
+              if (ev.notation_update.added_conventions) {
+                const n = ev.notation_update.added_conventions;
+                parts.push(`+${n} convenzion${n === 1 ? "e" : "i"}`);
+              }
+              if (state.currentCourse && state.currentCourse.id === c.id && ev.notation_update.notation_md) {
+                state.currentCourse.notation_md = ev.notation_update.notation_md;
+                state.currentCourse.notation_updated_at = ev.notation_update.notation_updated_at || "";
+              }
+              toast(`Notazione corso aggiornata (${parts.join(", ")})`);
+            }
           }
         },
       }
@@ -1779,6 +1828,314 @@ async function openVaultNotePickerModal() {
   openModal("Seleziona nota Obsidian come fonte", box);
 }
 
+async function openCourseNotationModal() {
+  if (!state.currentCourse) return;
+  const courseId = state.currentCourse.id;
+  const courseName = state.currentCourse.name;
+  let data;
+  try {
+    data = await api(`/api/courses/${courseId}/notation`);
+  } catch (err) {
+    return toast(err.message, "err");
+  }
+
+  const defaultTemplate = `# Notazione — ${courseName}\n\n## Convenzioni tipografiche\n\n## Registro simboli\n\n| Simbolo | Significato | Note / Convenzione | Lezione |\n| :--- | :--- | :--- | :--- |\n`;
+  let currentMd = (data.notation_md || "").trim() ? data.notation_md : defaultTemplate;
+  let currentUpdatedAt = data.notation_updated_at || "";
+  let viewMode = "preview";
+
+  const fastModel = getSavedModel("quiz_model") || getSavedModel("fast_model");
+  const modelOpts = state.models
+    .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === fastModel ? "selected" : ""}>${escapeHtml(m.label)}</option>`)
+    .join("");
+  const obsBadgeText = data.obsidian_rel_path
+    ? `Obsidian: ${data.obsidian_rel_path}`
+    : data.obsidian_folder
+    ? `Obsidian: ${data.obsidian_folder}/_notazione.md (verrà creato al salvataggio)`
+    : "Solo locale (nessuna cartella Obsidian collegata)";
+  const updatedText = currentUpdatedAt
+    ? `Ultimo aggiornamento: ${currentUpdatedAt.replace("T", " ").slice(0, 16)} UTC`
+    : "Non ancora salvata";
+  const autoObsDefault = state.settings.auto_save_obsidian === "true" && Boolean(data.obsidian_folder);
+  const lessonsWithContent = (data.lessons || []).filter((l) => l.has_content);
+  const regenCount = lessonsWithContent.filter((l) => l.is_regenerated).length;
+
+  const lessonRowsHtml = lessonsWithContent.length
+    ? lessonsWithContent
+        .map((l) => {
+          const pref = l.number_prefix || String(l.position).padStart(3, "0");
+          const badge = l.is_regenerated
+            ? '<span class="badge badge-success">Rigenerata</span>'
+            : '<span class="badge badge-muted">Originale</span>';
+          return `
+            <div class="notation-lesson-opt">
+              <label>
+                <input type="checkbox" class="not-lesson-cb" value="${escapeHtml(l.id)}" data-regenerated="${l.is_regenerated ? "1" : "0"}" ${l.is_regenerated ? "checked" : ""} />
+                <span class="title"><strong>${escapeHtml(pref)}</strong> ${escapeHtml(l.title)}</span>
+              </label>
+              ${badge}
+            </div>
+          `;
+        })
+        .join("")
+    : '<div class="muted small">Nessuna lezione con contenuto disponibile in questo corso.</div>';
+
+  openModal(
+    `Notazione del corso — ${courseName}`,
+    `
+    <div class="notation-meta-row">
+      <span id="not-obs-badge" class="badge ${data.obsidian_rel_path ? "badge-accent" : "badge-muted"}">${escapeHtml(obsBadgeText)}</span>
+      <span id="not-updated-label" class="small muted">${escapeHtml(updatedText)}</span>
+    </div>
+
+    <div class="notation-toolbar">
+      <div class="row-gap">
+        <button id="not-tab-preview" type="button" class="btn btn-primary btn-sm">Anteprima</button>
+        <button id="not-tab-edit" type="button" class="btn btn-secondary btn-sm">Modifica Markdown</button>
+      </div>
+      <span class="small muted">La lezione N vede solo simboli introdotti fino alla lezione N (o <code>globale</code>).</span>
+    </div>
+
+    <div id="not-preview-wrap" class="notation-preview markdown-body"></div>
+    <textarea id="not-raw-editor" class="raw-editor notation-editor hidden"></textarea>
+
+    <details class="notation-lessons-picker" ${regenCount > 0 ? "open" : ""}>
+      <summary>
+        <span>Note da cui estrarre la notazione</span>
+        <span id="not-selected-summary" class="small muted">${regenCount} selezionat${regenCount === 1 ? "a" : "e"} (${regenCount} rigenerate)</span>
+      </summary>
+      <div class="notation-picker-actions">
+        <button id="not-pick-regen" type="button" class="btn btn-secondary btn-xs">Solo rigenerate (${regenCount})</button>
+        <button id="not-pick-all" type="button" class="btn btn-secondary btn-xs">Tutte (${lessonsWithContent.length})</button>
+        <button id="not-pick-none" type="button" class="btn btn-ghost btn-xs">Nessuna</button>
+      </div>
+      <div class="notation-lessons-list">${lessonRowsHtml}</div>
+    </details>
+
+    <div class="notation-ai-bar">
+      <select id="not-ai-model" class="input input-sm" title="Modello AI per notazione">${modelOpts}</select>
+      <input
+        id="not-ai-instructions"
+        type="text"
+        class="input input-full"
+        style="flex:1; min-width:180px;"
+        placeholder="Istruzioni opzionali (es. 'Usa vettori in grassetto \\mathbf{v} e tensori maiuscoli')"
+      />
+      <button id="not-ai-extract-selected" type="button" class="btn btn-primary btn-sm" ${regenCount === 0 ? "disabled" : ""}>Estrai da note rigenerate (${regenCount})</button>
+      <button id="not-ai-generate" type="button" class="btn btn-secondary btn-sm">Consolida tutto con AI</button>
+    </div>
+
+    <div class="notation-footer">
+      <label class="checkbox-label">
+        <input id="not-save-obs" type="checkbox" ${autoObsDefault ? "checked" : ""} ${data.obsidian_folder ? "" : "disabled"} />
+        Salva anche su Obsidian (<code>_notazione.md</code>)
+      </label>
+      <button id="not-save-btn" type="button" class="btn btn-primary">Salva notazione</button>
+    </div>
+    `,
+    { wide: true }
+  );
+
+  const getSelectedLessonIds = () =>
+    Array.from(document.querySelectorAll(".not-lesson-cb:checked")).map((cb) => cb.value);
+
+  const refreshSelectionUI = () => {
+    const selected = getSelectedLessonIds();
+    const n = selected.length;
+    if ($("not-selected-summary")) {
+      $("not-selected-summary").textContent = `${n} selezionat${n === 1 ? "a" : "e"} (${regenCount} rigenerate)`;
+    }
+    const extractBtn = $("not-ai-extract-selected");
+    if (extractBtn) {
+      extractBtn.disabled = n === 0;
+      const allSelectedRegen =
+        n > 0 && Array.from(document.querySelectorAll(".not-lesson-cb:checked")).every((cb) => cb.dataset.regenerated === "1");
+      extractBtn.textContent = allSelectedRegen
+        ? `Estrai da note rigenerate (${n})`
+        : `Estrai da selezionate (${n})`;
+    }
+  };
+
+  document.querySelectorAll(".not-lesson-cb").forEach((cb) => {
+    cb.onchange = refreshSelectionUI;
+  });
+  $("not-pick-regen").onclick = () => {
+    document.querySelectorAll(".not-lesson-cb").forEach((cb) => {
+      cb.checked = cb.dataset.regenerated === "1";
+    });
+    refreshSelectionUI();
+  };
+  $("not-pick-all").onclick = () => {
+    document.querySelectorAll(".not-lesson-cb").forEach((cb) => {
+      cb.checked = true;
+    });
+    refreshSelectionUI();
+  };
+  $("not-pick-none").onclick = () => {
+    document.querySelectorAll(".not-lesson-cb").forEach((cb) => {
+      cb.checked = false;
+    });
+    refreshSelectionUI();
+  };
+
+  const renderPreview = () => {
+    $("not-preview-wrap").innerHTML = renderMarkdownWithMath(currentMd, data.obsidian_folder || "");
+  };
+  const setMode = (next) => {
+    if (viewMode === "edit" && next === "preview") {
+      currentMd = $("not-raw-editor").value;
+    }
+    viewMode = next;
+    $("not-tab-preview").classList.toggle("btn-primary", viewMode === "preview");
+    $("not-tab-preview").classList.toggle("btn-secondary", viewMode !== "preview");
+    $("not-tab-edit").classList.toggle("btn-primary", viewMode === "edit");
+    $("not-tab-edit").classList.toggle("btn-secondary", viewMode !== "edit");
+    $("not-preview-wrap").classList.toggle("hidden", viewMode !== "preview");
+    $("not-raw-editor").classList.toggle("hidden", viewMode !== "edit");
+    if (viewMode === "preview") {
+      renderPreview();
+    } else {
+      $("not-raw-editor").value = currentMd;
+    }
+  };
+
+  renderPreview();
+  $("not-raw-editor").value = currentMd;
+  $("not-tab-preview").onclick = () => setMode("preview");
+  $("not-tab-edit").onclick = () => setMode("edit");
+
+  $("not-save-btn").onclick = async () => {
+    if (viewMode === "edit") {
+      currentMd = $("not-raw-editor").value;
+    }
+    const btn = $("not-save-btn");
+    setButtonLoading(btn, true, "Salvataggio...");
+    try {
+      const res = await api(`/api/courses/${courseId}/notation`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          notation_md: currentMd,
+          save_to_obsidian: $("not-save-obs").checked,
+        }),
+      });
+      currentMd = res.notation_md;
+      currentUpdatedAt = res.notation_updated_at || "";
+      if (state.currentCourse && state.currentCourse.id === courseId) {
+        state.currentCourse.notation_md = currentMd;
+        state.currentCourse.notation_updated_at = currentUpdatedAt;
+      }
+      $("not-updated-label").textContent = `Ultimo aggiornamento: ${currentUpdatedAt.replace("T", " ").slice(0, 16)} UTC`;
+      if (res.obsidian && !res.obsidian.error) {
+        $("not-obs-badge").textContent = `Obsidian: ${res.obsidian.rel_path}`;
+        $("not-obs-badge").className = "badge badge-accent";
+        toast("Notazione salvata su DB e Obsidian");
+      } else if (res.obsidian?.error) {
+        toast(`Salvata su DB, errore Obsidian: ${res.obsidian.error}`, "err");
+      } else {
+        toast("Notazione del corso salvata");
+      }
+      renderPreview();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      setButtonLoading(btn, false);
+    }
+  };
+
+  const runAiNotation = async (btn, lessonIds = null) => {
+    const model = $("not-ai-model").value;
+    const instructions = $("not-ai-instructions").value.trim();
+    const saveObs = $("not-save-obs").checked;
+    setButtonLoading(btn, true, "Analisi AI...");
+    try {
+      const bodyPayload = {
+        model,
+        instructions,
+        save_to_obsidian: saveObs,
+      };
+      if (Array.isArray(lessonIds) && lessonIds.length > 0) {
+        bodyPayload.lesson_ids = lessonIds;
+      }
+      const res = await api(`/api/courses/${courseId}/notation/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyPayload),
+      });
+      currentMd = res.notation_md;
+      currentUpdatedAt = res.notation_updated_at || "";
+      if (state.currentCourse && state.currentCourse.id === courseId) {
+        state.currentCourse.notation_md = currentMd;
+        state.currentCourse.notation_updated_at = currentUpdatedAt;
+      }
+      if ($("not-raw-editor")) {
+        $("not-raw-editor").value = currentMd;
+        renderPreview();
+        $("not-updated-label").textContent = `Ultimo aggiornamento: ${currentUpdatedAt.replace("T", " ").slice(0, 16)} UTC`;
+        if (res.obsidian && !res.obsidian.error) {
+          $("not-obs-badge").textContent = `Obsidian: ${res.obsidian.rel_path}`;
+          $("not-obs-badge").className = "badge badge-accent";
+        }
+      }
+      const analyzed = res.analyzed_lessons_count ? `${res.analyzed_lessons_count} lezion${res.analyzed_lessons_count === 1 ? "e" : "i"}` : "";
+      const tok = res.usage?.total_tokens ? `${res.usage.total_tokens} token` : "";
+      const metaInfo = [analyzed, tok].filter(Boolean).join(" · ");
+      toast(`Notazione aggiornata con AI${metaInfo ? ` (${metaInfo})` : ""}`);
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      if (btn && document.body.contains(btn)) {
+        setButtonLoading(btn, false);
+        refreshSelectionUI();
+      }
+    }
+  };
+
+  $("not-ai-extract-selected").onclick = () => {
+    const selected = getSelectedLessonIds();
+    if (selected.length === 0) {
+      return toast("Seleziona almeno una lezione da cui estrarre la notazione", "err");
+    }
+    runAiNotation($("not-ai-extract-selected"), selected);
+  };
+  $("not-ai-generate").onclick = () => runAiNotation($("not-ai-generate"), null);
+}
+
+async function extractCurrentLessonNotation() {
+  if (!state.currentLessonDetail) return;
+  const l = state.currentLessonDetail.lesson;
+  const c = state.currentLessonDetail.course;
+  if (!(l.content_md || "").trim()) {
+    return toast("Questa lezione non ha ancora contenuto testuale da cui estrarre la notazione", "err");
+  }
+  const btn = $("btn-extract-lesson-notation");
+  const model = getSavedModel("quiz_model") || getSavedModel("fast_model");
+  const saveObs = state.settings.auto_save_obsidian === "true" && Boolean(c.obsidian_folder);
+  setButtonLoading(btn, true, "Estrazione...");
+  try {
+    const res = await api(`/api/courses/${c.id}/notation/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        lesson_ids: [l.id],
+        save_to_obsidian: saveObs,
+      }),
+    });
+    if (state.currentCourse && state.currentCourse.id === c.id) {
+      state.currentCourse.notation_md = res.notation_md;
+      state.currentCourse.notation_updated_at = res.notation_updated_at || "";
+    }
+    const tok = res.usage?.total_tokens ? ` · ${res.usage.total_tokens} token` : "";
+    const obsMsg = res.obsidian && !res.obsidian.error ? " e salvata su Obsidian" : "";
+    toast(`Notazione estratta da "${l.title}"${obsMsg}${tok}`);
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    setButtonLoading(btn, false);
+  }
+}
+
 function openProposeSyllabusModal() {
   if (!state.currentCourse) return;
   const courseId = state.currentCourse.id;
@@ -1921,6 +2278,12 @@ function openSettingsModal() {
     <select id="set-quiz-model" class="input input-full">${opts(getSavedModel("quiz_model"))}</select>
     <label class="small">Modello per Spiegazioni Post-Quiz</label>
     <select id="set-quiz-ask-model" class="input input-full">${opts(getSavedModel("quiz_ask_model"))}</select>
+    <label class="small">Livello di espansione predefinito (Teoria)</label>
+    <select id="set-theory-expansion" class="input input-full">
+      <option value="fedele" ${getSavedExpansion() === "fedele" ? "selected" : ""}>Fedele alla nota / fonti (solo chiarimenti essenziali)</option>
+      <option value="bilanciato" ${getSavedExpansion() === "bilanciato" ? "selected" : ""}>Bilanciato (spiegazioni ed esempi, senza nuove dimostrazioni)</option>
+      <option value="esteso" ${getSavedExpansion() === "esteso" ? "selected" : ""}>Esteso (trattazione completa e dimostrazioni rigorose)</option>
+    </select>
     <label class="checkbox-label">
       <input id="set-autosave" type="checkbox" ${s.auto_save_obsidian === "true" ? "checked" : ""} />
       Salva/aggiorna automaticamente su Obsidian al termine della generazione
@@ -1992,6 +2355,7 @@ function openSettingsModal() {
       quiz_model: quizModel,
       fast_model: quizModel,
       quiz_ask_model: $("set-quiz-ask-model").value,
+      theory_expansion: $("set-theory-expansion").value,
       auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
       sync_enabled: $("set-sync-enabled").checked ? "true" : "false",
       sync_server_url: $("set-sync-url").value.trim(),
@@ -2184,6 +2548,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setInterval(refreshUsage, 60000);
 
   $("btn-new-lesson").onclick = openNewLessonModal;
+  $("btn-course-notation").onclick = openCourseNotationModal;
   $("btn-propose-syllabus").onclick = openProposeSyllabusModal;
   $("btn-sync-course").onclick = async () => {
     if (!state.currentCourse?.obsidian_folder) return;
@@ -2234,6 +2599,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btn-generate-theory").onclick = generateTheory;
   $("btn-save-obsidian").onclick = saveToObsidian;
   $("btn-reload-obsidian").onclick = reloadFromObsidian;
+  $("btn-extract-lesson-notation").onclick = extractCurrentLessonNotation;
 
   $("btn-toggle-editor").onclick = () => {
     $("theory-editor-wrap").classList.toggle("hidden");

@@ -9,6 +9,7 @@ from typing import Any
 import yaml
 
 from .config import BACKUPS_DIR
+from .notation import NOTATION_FILENAME
 
 SKIP_DIRS = {
     ".obsidian",
@@ -18,7 +19,7 @@ SKIP_DIRS = {
     ".git",
     "gemini-scribe",
 }
-IGNORED_NOTE_NAMES = {"_indice.md"}
+IGNORED_NOTE_NAMES = {"_indice.md", NOTATION_FILENAME}
 
 
 def safe_vault_path(vault_root: Path, rel_path: str) -> Path:
@@ -362,6 +363,97 @@ def save_lesson_to_vault(
         "abs_path": str(new_path),
         "updated_existing": False,
         "backup_path": None,
+    }
+
+
+def read_course_notation(vault_root: Path, course_folder: str) -> dict[str, Any] | None:
+    """Read `<course_folder>/_notazione.md` safely if it exists in the vault."""
+    folder_rel = (course_folder or "").strip().strip("/")
+    if not folder_rel:
+        return None
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        return None
+    rel_path = f"{folder_rel}/{NOTATION_FILENAME}"
+    target_path = safe_vault_path(root, rel_path)
+    if not target_path.is_file():
+        return None
+    raw = target_path.read_text(encoding="utf-8", errors="replace")
+    meta, body = parse_frontmatter(raw)
+    mtime_iso = (
+        datetime.fromtimestamp(target_path.stat().st_mtime, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    return {
+        "rel_path": rel_path,
+        "abs_path": str(target_path),
+        "meta": meta,
+        "body": body,
+        "mtime_iso": mtime_iso,
+    }
+
+
+def save_course_notation(
+    vault_root: Path,
+    course_name: str,
+    course_folder: str,
+    content_md: str,
+) -> dict[str, Any]:
+    """Save `<course_folder>/_notazione.md` safely, backing up and preserving YAML frontmatter."""
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
+
+    _, body_clean = parse_frontmatter(content_md or "")
+    now_str = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    folder_rel = (course_folder or "").strip().strip("/") or f"Uni/{sanitize_filename(course_name)}"
+    target_dir = safe_vault_path(root, folder_rel)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    rel_path = f"{folder_rel}/{NOTATION_FILENAME}"
+    target_path = safe_vault_path(root, rel_path)
+
+    if target_path.is_file():
+        backup_path = backup_vault_file(root, target_path)
+        old_raw = target_path.read_text(encoding="utf-8", errors="replace")
+        old_meta, _ = parse_frontmatter(old_raw)
+        meta: dict[str, Any] = dict(old_meta)
+        if not meta.get("title"):
+            meta["title"] = f"Notazione — {course_name}"
+        if not meta.get("course"):
+            meta["course"] = course_name
+        if not meta.get("subject"):
+            meta["subject"] = course_name
+        meta["updated"] = now_str
+        if "created" not in meta:
+            meta["created"] = now_str
+        target_path.write_text(serialize_frontmatter(meta, body_clean), encoding="utf-8")
+        return {
+            "rel_path": rel_path,
+            "abs_path": str(target_path),
+            "updated_existing": True,
+            "backup_path": str(backup_path),
+            "updated_at": now_str,
+        }
+
+    slug_course = re.sub(r"[^a-z0-9]+", "-", course_name.lower()).strip("-") or "corso"
+    meta = {
+        "title": f"Notazione — {course_name}",
+        "course": course_name,
+        "subject": course_name,
+        "tags": ["notazione", slug_course, "teo"],
+        "source": "Teo",
+        "created": now_str,
+        "updated": now_str,
+    }
+    target_path.write_text(serialize_frontmatter(meta, body_clean), encoding="utf-8")
+    return {
+        "rel_path": rel_path,
+        "abs_path": str(target_path),
+        "updated_existing": False,
+        "backup_path": None,
+        "updated_at": now_str,
     }
 
 

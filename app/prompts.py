@@ -1,5 +1,47 @@
 from typing import Any
 
+from .notation import filter_notation_for_lesson
+
+DEFAULT_THEORY_EXPANSION = "bilanciato"
+
+THEORY_EXPANSION_LEVELS: dict[str, dict[str, str]] = {
+    "fedele": {
+        "label": "Fedele",
+        "rule": (
+            "**FEDELE ALLA NOTA E ALLE FONTI**: Rimani molto vicino alla struttura, al perimetro e alla lunghezza "
+            "della nota esistente o delle fonti originali (al massimo +20–30%). Migliora chiarezza, fluidità e "
+            "formattazione LaTeX, e aggiungi brevi spiegazioni o piccoli esempi concreti *solo dove mancano o un "
+            "passaggio risulta oscuro*. **VIETATO** aggiungere nuove dimostrazioni, nuovi teoremi, nuove sezioni "
+            "teoriche o digressioni non presenti nelle fonti/nota originale."
+        ),
+    },
+    "bilanciato": {
+        "label": "Bilanciata",
+        "rule": (
+            "**ESPANSIONE BILANCIATA (SPIEGAZIONI ED ESEMPI)**: Sviluppa in modo chiaro il significato "
+            "fisico/geometrico, esplicita i passaggi algebrici intermedi saltati nelle fonti e inserisci esempi "
+            "concreti chiarificatori. Mantieni però rigorosamente il perimetro degli argomenti delle fonti: "
+            "**NON** introdurre lunghe dimostrazioni formali o approfondimenti estranei non presenti nelle fonti "
+            "(ammesse solo brevi verifiche dirette di 2–4 passaggi)."
+        ),
+    },
+    "esteso": {
+        "label": "Estesa",
+        "rule": (
+            "**NIENTE RIASSUNTI STRIMINZITI (TRATTAZIONE ESTESA E COMPLETA)**: Sviluppa la teoria in modo ESTESO, "
+            "completo e autosufficiente. Non limitarti a elenchi puntati telegrafici: spiega il significato "
+            "fisico/geometrico, tutte le ipotesi, i passaggi algebrici/matematici intermedi, le dimostrazioni "
+            "rigorose e le conseguenze."
+        ),
+    },
+}
+
+
+def normalize_expansion_level(level: str | None) -> str:
+    """Return a valid expansion level key, defaulting safely to 'bilanciato'."""
+    key = (level or "").strip().lower()
+    return key if key in THEORY_EXPANSION_LEVELS else DEFAULT_THEORY_EXPANSION
+
 
 QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -58,6 +100,17 @@ def _format_prior_lessons(prior_lessons: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _format_notation_block(course_notation: str) -> str:
+    if not (course_notation or "").strip():
+        return ""
+    return (
+        "\n### NOTAZIONE UFFICIALE DEL CORSO (DA RISPETTARE RIGOROSAMENTE)\n"
+        "Usa esattamente i simboli e le convenzioni tipografiche LaTeX indicati qui sotto. "
+        "Non cambiare simboli già definiti.\n"
+        f"{course_notation.strip()}\n"
+    )
+
+
 def build_theory_prompt(
     course_name: str,
     lesson_title: str,
@@ -67,8 +120,13 @@ def build_theory_prompt(
     existing_md: str,
     user_instructions: str,
     mode: str = "generate",
+    course_notation: str = "",
+    expansion_level: str = DEFAULT_THEORY_EXPANSION,
 ) -> str:
     prior_block = _format_prior_lessons(prior_lessons)
+    notation_block = _format_notation_block(course_notation)
+    norm_expansion = normalize_expansion_level(expansion_level)
+    expansion_rule = THEORY_EXPANSION_LEVELS[norm_expansion]["rule"]
     prefix_label = f"{lesson_number} " if lesson_number else ""
 
     existing_block = ""
@@ -93,7 +151,7 @@ Lezione corrente: {prefix_label}{lesson_title}
 Compito: {mode_desc}
 
 ### REGOLE PEDAGOGICHE INDEROGABILI
-1. **NIENTE RIASSUNTI STRIMINZITI**: Sviluppa la teoria in modo ESTESO, completo e autosufficiente. Non limitarti a elenchi puntati telegrafici: spiega il significato fisico/geometrico, tutte le ipotesi, i passaggi algebrici/matematici intermedi e le conseguenze.
+1. {expansion_rule}
 2. **ORDINE CRONOLOGICO E PREREQUISITI STRETTI**:
    Le UNICI lezioni già affrontate dallo studente finora sono queste:
 {prior_block}
@@ -116,7 +174,16 @@ Compito: {mode_desc}
      - Per gli SVG usa uno sfondo bianco arrotondato (`<rect x="2" y="2" width="..." height="..." rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>`), frecce definite con `<marker>`, colori ad alto contrasto (`#2563eb`, `#dc2626`, `#0d9488`, `#ea580c`, `#0f172a`) e testo ben spaziato senza sovrapposizioni.
      - Puoi anche creare altri allegati utili (`.csv`, `.txt`, `.json`, `.html`) con `<teo-file name="nome.ext">...</teo-file>`. Teo salverà automaticamente il file in `Allegati/` e sostituirà il blocco con `![[nome.svg]]` (o `[[nome.ext]]`).
    - Se sono presenti fonti qui sotto, attieniti fedelmente al loro contenuto e al loro ordine.
-
+5. **AGGIORNAMENTO INCREMENTALE DELLA NOTAZIONE DEL CORSO**:
+   - Se nella lezione corrente compaiono **nuovi simboli** o **nuove convenzioni tipografiche** non ancora presenti nella notazione ufficiale sopra, aggiungi **in fondo alla risposta** (dopo tutta la nota) questo blocco opzionale:
+     ```
+     <teo-notation-delta>
+     | `$simbolo$` | significato sintetico | eventuale nota o convenzione |
+     </teo-notation-delta>
+     ```
+   - Puoi inserire anche brevi regole generali (`- ...`) dentro `<teo-notation-delta>` solo se la notazione ufficiale è vuota o manca una regola tipografica essenziale.
+   - NON ripetere simboli già presenti nella notazione ufficiale e NON includere simboli di lezioni future. Se non ci sono novità, NON emettere `<teo-notation-delta>`.
+{notation_block}
 ### FONTI AUTORIZZATE PER QUESTA LEZIONE
 {sources_text if sources_text.strip() else "(Nessuna fonte esterna allegata: sviluppa rigorosamente l'argomento indicato nel titolo rispettando i prerequisiti sopra.)"}
 {existing_block}{extra_block}"""
@@ -130,8 +197,10 @@ def build_chat_prompt(
     sources_text: str,
     chat_history: list[dict[str, Any]],
     user_message: str,
+    course_notation: str = "",
 ) -> str:
     prior_block = _format_prior_lessons(prior_lessons)
+    notation_block = _format_notation_block(course_notation)
     history_lines = []
     for msg in chat_history[-12:]:
         role_lbl = "Studente" if msg["role"] == "user" else "Docente"
@@ -148,7 +217,7 @@ Lezione corrente: {lesson_title}
 {prior_block}
 - Non dare per scontato alcun concetto di lezioni future non ancora spiegate. Se fai un cenno al futuro, segnalalo esplicitamente come **Anticipazione** e definiscilo in 1-2 righe.
 - Quando lo studente mostra di non aver capito un passaggio, individua la radice del dubbio e spiegala con un esempio concreto o un'analogia geometrica/fisica.
-
+{notation_block}
 ### NOTA DELLA LEZIONE CORRENTE
 {lesson_md[:24000] if lesson_md.strip() else "(Nota ancora vuota)"}
 
@@ -168,7 +237,9 @@ def build_integrate_doubts_prompt(
     lesson_md: str,
     doubts: list[dict[str, Any]],
     chat_history: list[dict[str, Any]],
+    course_notation: str = "",
 ) -> str:
+    notation_block = _format_notation_block(course_notation)
     doubt_lines = []
     for d in doubts:
         doubt_lines.append(f"- [{d.get('source', 'chat')}] **{d['topic']}**: {d['detail']}")
@@ -199,7 +270,7 @@ Lezione: {lesson_title}
 4. Se esisteva già una sezione `## Chiarimenti e punti critici`, UNISCI i nuovi chiarimenti a quelli già presenti senza perderli ed evitando duplicati.
 5. Se un chiarimento beneficia di un diagramma o grafico esplicativo, NON usare ```` ```tikz ````: genera un file SVG tramite `<teo-file name="fig-chiarimento-breve.svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="...">...</svg></teo-file>` (sfondo bianco `#ffffff`, frecce e label ad alto contrasto); Teo lo salverà automaticamente in `Allegati/` collegandolo con `![[...]]`.
 6. Restituisci SOLO il corpo Markdown completo e aggiornato della nota (SENZA frontmatter YAML `---`).
-
+{notation_block}
 ### NOTA ATTUALE
 ```markdown
 {lesson_md[:32000] if lesson_md.strip() else f"# {lesson_title}"}
@@ -220,8 +291,10 @@ def build_quiz_prompt(
     sources_text: str,
     num_questions: int = 5,
     include_prior: bool = False,
+    course_notation: str = "",
 ) -> str:
     prior_block = _format_prior_lessons(prior_lessons)
+    notation_block = _format_notation_block(course_notation)
     scope_rule = (
         "Puoi includere anche richiami alle lezioni precedenti elencate sopra, oltre alla lezione corrente."
         if include_prior
@@ -240,7 +313,7 @@ Numero esatto di domande: {num_questions}
    VIETATO inserire domande o opzioni che richiedano concetti di lezioni future non ancora spiegate.
 3. Ogni domanda deve avere esattamente 4 opzioni plausibili (`options`), un `correct_index` (0..3), un campo `topic` sintetico (2-5 parole) e una `explanation` didattica dettagliata che spieghi perché la risposta corretta è giusta e perché le altre sono sbagliate.
 4. Usa LaTeX (`$...$`) dentro testi e spiegazioni quando ci sono formule o simboli matematici.
-
+{notation_block}
 ### CONTENUTO DELLA LEZIONE CORRENTE
 {lesson_md[:26000] if lesson_md.strip() else "(Nota lezione non ancora scritta: usa le fonti qui sotto)"}
 
@@ -258,8 +331,10 @@ def build_quiz_followup_prompt(
     user_answers: list[int],
     user_question: str,
     focus_index: int | None = None,
+    course_notation: str = "",
 ) -> str:
     prior_block = _format_prior_lessons(prior_lessons)
+    notation_block = _format_notation_block(course_notation)
     quiz_lines: list[str] = []
     for idx, q in enumerate(questions):
         chosen = user_answers[idx] if idx < len(user_answers) else -1
@@ -295,7 +370,7 @@ Quiz: {quiz_title}
 3. Rispetta rigorosamente l'ordine cronologico del corso. Lezioni già note:
 {prior_block}
    Non dare per scontato alcun concetto di lezioni future non ancora spiegate.
-
+{notation_block}
 ### CONTENUTO DELLA LEZIONE DI RIFERIMENTO
 {lesson_md[:20000] if lesson_md.strip() else "(Nota della lezione non ancora generata)"}
 
@@ -320,3 +395,63 @@ Restituisci un JSON con una lista `lessons`, ciascuna con:
 
 ### REGISTRO LEZIONI / MATERIALE DEL CORSO
 {source_text[:65000]}"""
+
+
+def build_notation_generate_prompt(
+    course_name: str,
+    course_description: str,
+    existing_notation: str,
+    lessons_data: list[dict[str, Any]],
+    user_instructions: str = "",
+) -> str:
+    non_empty = [l for l in lessons_data if (l.get("content_md") or "").strip()]
+    total_budget = 65000
+    per_lesson_cap = max(4500, total_budget // max(1, len(non_empty)))
+
+    lessons_blocks: list[str] = []
+    remaining = total_budget
+    for lesson in non_empty:
+        if remaining <= 400:
+            break
+        prefix = lesson.get("number_prefix") or f"{int(lesson.get('position') or 0):03d}"
+        title = lesson.get("title") or ""
+        body = (lesson.get("content_md") or "").strip()
+        snippet = body[: min(remaining, per_lesson_cap)]
+        block = f"#### Lezione {prefix} — {title}\n{snippet}"
+        lessons_blocks.append(block)
+        remaining -= len(block)
+
+    lessons_text = "\n\n".join(lessons_blocks) if lessons_blocks else "(Nessuna lezione già generata finora: proponi convenzioni tipografiche coerenti con il corso.)"
+    existing_block = (
+        f"\n### NOTAZIONE ATTUALE (da consolidare/ripulire senza perdere i simboli validi)\n{existing_notation.strip()[:12000]}\n"
+        if (existing_notation or "").strip()
+        else ""
+    )
+    extra_block = f"\n### ISTRUZIONI SPECIFICHE DELLO STUDENTE\n{user_instructions.strip()}\n" if (user_instructions or "").strip() else ""
+    desc_text = course_description.strip() or "(Nessuna descrizione)"
+
+    return f"""Sei un docente universitario rigoroso. Devi creare o consolidare la **Nota di Notazione Ufficiale** del corso "{course_name}" in italiano.
+Descrizione corso: {desc_text}
+
+### OBIETTIVO E FORMATO OBBLIGATORIO
+Restituisci **SOLO** il corpo Markdown della nota (SENZA frontmatter YAML `---` e SENZA commenti fuori dalla nota), usando ESATTAMENTE questa struttura a due sezioni:
+
+# Notazione — {course_name}
+
+## Convenzioni tipografiche
+- Elenco sintetico e chiaro di regole tipografiche LaTeX valide per tutto il corso (vettori, tensori, matrici, versori, derivate temporali/spaziali, trasposto, prodotti scalari/vettoriali/diadici, unità di misura).
+
+## Registro simboli
+
+| Simbolo | Significato | Note / Convenzione | Lezione |
+| :--- | :--- | :--- | :--- |
+| `$...$` | ... | ... | `001` |
+
+### REGOLE RIGOROSE
+1. Mantieni la nota **compatta e schematica** (solo regole pratiche e tabella dei simboli essenziali, niente discorsi lunghi).
+2. Nella colonna `Lezione`, indica il prefisso a 3 cifre della prima lezione in cui il simbolo compare (es. `001`, `002`) oppure `globale` solo per notazioni generali usate fin dall'inizio.
+3. NON inventare né anticipare simboli appartenenti a lezioni future non presenti negli estratti qui sotto.
+4. Elimina eventuali duplicati o ambiguità presenti nella bozza attuale.
+{existing_block}{extra_block}
+### LEZIONI GIÀ GENERATE FINORA
+{lessons_text}"""
