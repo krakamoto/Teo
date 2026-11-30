@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Teo — Studio Universitario &amp; Obsidian</title>
   <link rel="icon" type="image/svg+xml" href="/static/teo-icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
   <link rel="stylesheet" href="/static/styles.css" />
   <script defer src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
@@ -15,16 +18,27 @@
     <!-- Sidebar -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-logo">T</div>
-        <div>
-          <div class="brand-title">Teo</div>
+        <div class="brand-logo">
+          <img src="/static/teo-icon.svg" alt="Teo" width="38" height="38" />
+        </div>
+        <div class="brand-meta">
+          <div class="brand-title-row">
+            <span class="brand-title">Teo</span>
+            <span class="brand-tag">OSV·01</span>
+          </div>
           <div id="vault-status-pill" class="vault-pill">Verifica vault...</div>
         </div>
       </div>
 
       <div class="sidebar-actions">
-        <button id="btn-import-obsidian" class="btn btn-primary btn-sm">+ Importa Obsidian</button>
-        <button id="btn-new-course" class="btn btn-secondary btn-sm">+ Nuovo Corso</button>
+        <button id="btn-import-obsidian" class="btn btn-primary btn-sm">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Importa Obsidian</span>
+        </button>
+        <button id="btn-new-course" class="btn btn-secondary btn-sm">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>Nuovo Corso</span>
+        </button>
       </div>
 
       <div class="sidebar-section-label">I MIEI CORSI</div>
@@ -32,10 +46,17 @@
 
       <div class="sidebar-footer">
         <button id="usage-widget" class="usage-widget" title="Quota del piano Google AI: clicca per dettagli e previsioni">
+          <div class="usage-widget-head">
+            <span class="usage-kicker">TELEMETRIA QUOTA AI</span>
+            <span class="usage-chevron" aria-hidden="true">↗</span>
+          </div>
           <div id="usage-rows"><div class="usage-hint">Lettura quota piano Google...</div></div>
           <div id="usage-hint" class="usage-hint"></div>
         </button>
-        <button id="btn-open-settings" class="btn btn-ghost btn-full">Impostazioni &amp; Modelli</button>
+        <button id="btn-open-settings" class="btn btn-ghost btn-full">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Impostazioni &amp; Modelli</span>
+        </button>
       </div>
     </aside>
 
@@ -44,15 +65,41 @@
       <!-- Empty / Welcome State -->
       <section id="view-welcome" class="view active">
         <div class="welcome-card">
+          <div class="welcome-hero-badge">
+            <div class="welcome-logo-ring">
+              <img class="welcome-logo" src="/static/teo-icon.svg" alt="Logo Teo" width="76" height="76" />
+            </div>
+            <span class="welcome-eyebrow">STUDIO UNIVERSITARIO PROGRESSIVO</span>
+          </div>
           <h1>Studio progressivo senza salti logici</h1>
           <p>
             Collega il tuo vault Obsidian o carica le dispense PDF capitolo per capitolo.
             Ogni lezione legge <strong>solo le sue fonti</strong> e i titoli delle lezioni precedenti,
             scrive teoria estesa senza riassunti e salva le modifiche <strong>direttamente sulle tue note esistenti</strong>.
           </p>
+          <div class="welcome-pillars">
+            <span class="welcome-pillar">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+              Isolamento 1…N-1
+            </span>
+            <span class="welcome-pillar">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              Teoria LaTeX &amp; KaTeX
+            </span>
+            <span class="welcome-pillar">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              Obsidian in-place
+            </span>
+          </div>
           <div class="welcome-actions">
-            <button id="welcome-import-btn" class="btn btn-primary">Importa un corso da Obsidian</button>
-            <button id="welcome-new-btn" class="btn btn-secondary">Crea un nuovo corso</button>
+            <button id="welcome-import-btn" class="btn btn-primary">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Importa un corso da Obsidian</span>
+            </button>
+            <button id="welcome-new-btn" class="btn btn-secondary">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>Crea un nuovo corso</span>
+            </button>
           </div>
         </div>
       </section>
@@ -60,7 +107,7 @@
       <!-- Course Home View -->
       <section id="view-course" class="view">
         <header class="course-header">
-          <div>
+          <div class="course-header-info">
             <div class="course-eyebrow">
               <span id="course-vault-badge" class="badge badge-muted">Nessuna cartella Obsidian</span>
               <span id="course-progress-text" class="badge badge-accent">0 / 0 completate</span>
@@ -69,16 +116,37 @@
             <p id="course-desc" class="muted"></p>
           </div>
           <div class="course-header-actions">
-            <button id="btn-sync-course" class="btn btn-secondary btn-sm">Sincronizza Obsidian</button>
-            <button id="btn-course-notation" class="btn btn-secondary btn-sm">Notazione</button>
-            <button id="btn-propose-syllabus" class="btn btn-secondary btn-sm">Proponi Scaletta</button>
-            <button id="btn-new-lesson" class="btn btn-primary btn-sm">+ Nuova Lezione</button>
-            <button id="btn-delete-course" class="btn btn-danger-ghost btn-sm">Elimina corso</button>
+            <button id="btn-sync-course" class="btn btn-secondary btn-sm">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+              <span>Sincronizza Obsidian</span>
+            </button>
+            <button id="btn-course-notation" class="btn btn-secondary btn-sm">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/></svg>
+              <span>Notazione</span>
+            </button>
+            <button id="btn-propose-syllabus" class="btn btn-secondary btn-sm">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              <span>Proponi Scaletta</span>
+            </button>
+            <button id="btn-new-lesson" class="btn btn-primary btn-sm">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>Nuova Lezione</span>
+            </button>
+            <button id="btn-delete-course" class="btn btn-danger-ghost btn-sm">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+              <span>Elimina corso</span>
+            </button>
           </div>
         </header>
 
-        <div class="progress-bar-wrap">
-          <div id="course-progress-fill" class="progress-bar-fill" style="width: 0%"></div>
+        <div class="course-progress-block">
+          <div class="course-progress-meta">
+            <span class="course-progress-kicker">AVANZAMENTO ROTTA</span>
+            <span id="course-progress-pct" class="course-progress-pct">0%</span>
+          </div>
+          <div class="progress-bar-wrap">
+            <div id="course-progress-fill" class="progress-bar-fill" style="width: 0%"></div>
+          </div>
         </div>
 
         <div class="timeline-header">
@@ -116,16 +184,31 @@
         </header>
 
         <nav class="tabs-bar">
-          <button class="tab-btn active" data-tab="theory">Teoria &amp; Nota</button>
-          <button class="tab-btn" data-tab="sources">Fonti (<span id="tab-sources-count">0</span>)</button>
-          <button class="tab-btn" data-tab="chat">Chat &amp; Dubbi (<span id="tab-doubts-count">0</span>)</button>
-          <button class="tab-btn" data-tab="quiz">Quiz Interattivo (<span id="tab-quizzes-count">0</span>)</button>
+          <button class="tab-btn active" data-tab="theory">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>Teoria &amp; Nota</span>
+          </button>
+          <button class="tab-btn" data-tab="sources">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <span>Fonti</span>
+            <span id="tab-sources-count" class="tab-count">0</span>
+          </button>
+          <button class="tab-btn" data-tab="chat">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>Chat &amp; Dubbi</span>
+            <span id="tab-doubts-count" class="tab-count">0</span>
+          </button>
+          <button class="tab-btn" data-tab="quiz">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span>Quiz Interattivo</span>
+            <span id="tab-quizzes-count" class="tab-count">0</span>
+          </button>
         </nav>
 
         <!-- TAB 1: THEORY -->
         <div id="tab-theory" class="tab-panel active">
           <div class="theory-toolbar">
-            <div class="toolbar-group">
+            <div class="toolbar-group toolbar-group-ai">
               <select id="theory-model-select" class="input input-sm" title="Modello per teoria"></select>
               <select id="theory-mode-select" class="input input-sm">
                 <option value="generate">Genera / Rigenera completa</option>
@@ -136,13 +219,28 @@
                 <option value="bilanciato" selected>Espansione: Bilanciata</option>
                 <option value="esteso">Espansione: Estesa</option>
               </select>
-              <button id="btn-generate-theory" class="btn btn-primary btn-sm">Genera Teoria</button>
+              <button id="btn-generate-theory" class="btn btn-primary btn-sm">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>Genera Teoria</span>
+              </button>
             </div>
-            <div class="toolbar-group">
-              <button id="btn-save-obsidian" class="btn btn-success btn-sm">Salva / Aggiorna Obsidian</button>
-              <button id="btn-reload-obsidian" class="btn btn-secondary btn-sm">Ricarica da Obsidian</button>
-              <button id="btn-extract-lesson-notation" class="btn btn-secondary btn-sm" title="Estrai simboli e convenzioni da questa nota nella notazione del corso">Estrai notazione</button>
-              <button id="btn-toggle-editor" class="btn btn-ghost btn-sm">Modifica Markdown</button>
+            <div class="toolbar-group toolbar-group-obsidian">
+              <button id="btn-save-obsidian" class="btn btn-success btn-sm">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                <span>Salva / Aggiorna Obsidian</span>
+              </button>
+              <button id="btn-reload-obsidian" class="btn btn-secondary btn-sm">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                <span>Ricarica da Obsidian</span>
+              </button>
+              <button id="btn-extract-lesson-notation" class="btn btn-secondary btn-sm" title="Estrai simboli e convenzioni da questa nota nella notazione del corso">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/></svg>
+                <span>Estrai notazione</span>
+              </button>
+              <button id="btn-toggle-editor" class="btn btn-ghost btn-sm">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                <span>Modifica Markdown</span>
+              </button>
             </div>
           </div>
 
@@ -215,7 +313,10 @@
 
               <div class="subform">
                 <div class="subform-title">3. Nota dal vault Obsidian</div>
-                <button id="btn-pick-vault-source" class="btn btn-secondary btn-sm">Sfoglia note Obsidian...</button>
+                <button id="btn-pick-vault-source" class="btn btn-secondary btn-sm">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  <span>Sfoglia note Obsidian...</span>
+                </button>
               </div>
             </div>
           </div>
@@ -231,7 +332,8 @@
                   <button id="btn-clear-chat" class="btn btn-ghost btn-sm">Pulisci chat</button>
                 </div>
                 <button id="btn-integrate-doubts" class="btn btn-primary btn-sm">
-                  Integra dubbi nella nota (Obsidian)
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                  <span>Integra dubbi nella nota (Obsidian)</span>
                 </button>
               </div>
 
@@ -244,7 +346,10 @@
                   rows="2"
                   placeholder="Chiedi un chiarimento su un passaggio che non ti è chiaro... (Invio per inviare, Shift+Invio a capo)"
                 ></textarea>
-                <button id="btn-send-chat" type="submit" class="btn btn-primary">Invia</button>
+                <button id="btn-send-chat" type="submit" class="btn btn-primary">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                  <span>Invia</span>
+                </button>
               </form>
             </div>
 
@@ -283,7 +388,10 @@
                 <input id="quiz-include-prior" type="checkbox" />
                 Includi richiami alle lezioni precedenti
               </label>
-              <button id="btn-generate-quiz" class="btn btn-primary btn-sm">Genera Nuovo Quiz</button>
+              <button id="btn-generate-quiz" class="btn btn-primary btn-sm">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>Genera Nuovo Quiz</span>
+              </button>
             </div>
           </div>
 

@@ -447,6 +447,8 @@ def serve_index():
     html = index_path.read_text(encoding="utf-8")
     html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={ver}"')
     html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={ver}"')
+    html = html.replace('href="/static/teo-icon.svg"', f'href="/static/teo-icon.svg?v={ver}"')
+    html = html.replace('src="/static/teo-icon.svg"', f'src="/static/teo-icon.svg?v={ver}"')
     return HTMLResponse(content=html, headers=NO_CACHE_HEADERS)
 
 

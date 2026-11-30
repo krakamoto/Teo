@@ -526,6 +526,7 @@ function renderCoursesSidebar() {
     return;
   }
   for (const c of state.courses) {
+    const pct = c.total_lessons > 0 ? Math.round((c.completed_lessons / c.total_lessons) * 100) : 0;
     const row = document.createElement("div");
     row.className = "course-item-row" + (state.currentCourse?.id === c.id ? " active" : "");
 
@@ -534,6 +535,7 @@ function renderCoursesSidebar() {
     btn.innerHTML = `
       <div class="course-item-title">${escapeHtml(c.name)}</div>
       <div class="course-item-meta">${c.completed_lessons}/${c.total_lessons} lezioni${c.pending_doubts ? ` · ${c.pending_doubts} dubbi` : ""}</div>
+      <div class="course-item-progress"><div class="course-item-progress-fill" style="width:${pct}%"></div></div>
     `;
     btn.onclick = () => selectCourse(c.id);
 
@@ -633,8 +635,10 @@ function renderCourseHome() {
 
   const total = state.lessons.length;
   const completed = state.lessons.filter((l) => l.status === "completata").length;
+  const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
   $("course-progress-text").textContent = `${completed} / ${total} completate`;
-  $("course-progress-fill").style.width = total > 0 ? `${Math.round((completed / total) * 100)}%` : "0%";
+  $("course-progress-fill").style.width = `${pct}%`;
+  if ($("course-progress-pct")) $("course-progress-pct").textContent = `${pct}%`;
 
   const tl = $("lessons-timeline");
   tl.innerHTML = "";
@@ -661,7 +665,7 @@ function renderCourseHome() {
       : "";
 
     const card = document.createElement("div");
-    card.className = "lesson-card";
+    card.className = `lesson-card status-${l.status || "da_fare"}`;
     card.innerHTML = `
       <div class="lesson-card-left">
         <div class="lesson-num">${escapeHtml(l.number_prefix || String(idx + 1).padStart(3, "0"))}</div>
@@ -682,6 +686,7 @@ function renderCourseHome() {
         <button class="btn btn-primary btn-sm btn-open-lesson">Apri</button>
       </div>
     `;
+    card.querySelector(".lesson-card-left").onclick = () => openLesson(l.id);
     card.querySelector(".btn-open-lesson").onclick = () => openLesson(l.id);
     card.querySelector(".btn-move-up").onclick = () => moveLesson(idx, -1);
     card.querySelector(".btn-move-down").onclick = () => moveLesson(idx, 1);
