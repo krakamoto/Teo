@@ -180,6 +180,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean passwordRequired;
     private boolean authenticated = true;
     private boolean creatingCameraFile;
+    private boolean updatingBottomNav = false;
 
     private final Runnable pollRunnable = new Runnable() {
         @Override
@@ -382,26 +383,41 @@ public class MainActivity extends AppCompatActivity {
         bottomNav.inflateMenu(R.menu.bottom_nav_menu);
         bottomNav.setLabelVisibilityMode(BottomNavigationView.LABEL_VISIBILITY_LABELED);
         bottomNav.setOnItemSelectedListener(item -> {
+            if (updatingBottomNav) return true;
             int id = item.getItemId();
-            if (id == R.id.nav_upload) selectTab(TAB_UPLOAD);
-            else if (id == R.id.nav_queue) selectTab(TAB_QUEUE);
-            else if (id == R.id.nav_activity) selectTab(TAB_ACTIVITY);
-            else if (id == R.id.nav_settings) selectTab(TAB_SETTINGS);
+            updatingBottomNav = true;
+            try {
+                if (id == R.id.nav_upload) selectTab(TAB_UPLOAD, false);
+                else if (id == R.id.nav_queue) selectTab(TAB_QUEUE, false);
+                else if (id == R.id.nav_activity) selectTab(TAB_ACTIVITY, false);
+                else if (id == R.id.nav_settings) selectTab(TAB_SETTINGS, false);
+            } finally {
+                updatingBottomNav = false;
+            }
             return true;
         });
         return bottomNav;
     }
 
     private void selectTab(int index) {
+        selectTab(index, true);
+    }
+
+    private void selectTab(int index, boolean syncBottomNav) {
         if (index < 0 || index >= tabViews.size()) return;
         currentTab = index;
         for (int i = 0; i < tabViews.size(); i += 1) {
             tabViews.get(i).setVisibility(i == index ? View.VISIBLE : View.GONE);
         }
-        if (bottomNav != null) {
+        if (syncBottomNav && bottomNav != null) {
             int[] menuIds = {R.id.nav_upload, R.id.nav_queue, R.id.nav_activity, R.id.nav_settings};
             if (bottomNav.getSelectedItemId() != menuIds[index]) {
-                bottomNav.setSelectedItemId(menuIds[index]);
+                updatingBottomNav = true;
+                try {
+                    bottomNav.setSelectedItemId(menuIds[index]);
+                } finally {
+                    updatingBottomNav = false;
+                }
             }
         }
         if (index == TAB_ACTIVITY) {
@@ -587,8 +603,7 @@ public class MainActivity extends AppCompatActivity {
 
     private View uploadCard() {
         LinearLayout card = card();
-        card.addView(text("Nuova lezione", 20, TEXT, Typeface.BOLD));
-        card.addView(text("Seleziona foto o PDF. Le foto vengono ottimizzate localmente; i PDF vengono divisi automaticamente in parti per ridurre token e tempi.", 12, MUTED, Typeface.NORMAL), matchTop(dp(4)));
+        card.addView(text("Seleziona foto o PDF. Le foto vengono ottimizzate localmente; i PDF vengono divisi automaticamente in parti per ridurre token e tempi.", 12, MUTED, Typeface.NORMAL));
 
         LinearLayout sourceButtons = new LinearLayout(this);
         sourceButtons.setOrientation(LinearLayout.HORIZONTAL);
@@ -625,27 +640,26 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout courseField = new LinearLayout(this);
         courseField.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout courseRow = new LinearLayout(this);
-        courseRow.setOrientation(LinearLayout.HORIZONTAL);
-        courseRow.setGravity(Gravity.CENTER_VERTICAL);
         courseDropdown = exposedDropdown();
         courseAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, courses);
         courseDropdown.setAdapter(courseAdapter);
         courseDropdown.setOnItemClickListener((parent, view, position, id) -> {
             setCourseSelection(position);
         });
-        courseRow.addView(dropdownContainer("Corso", courseDropdown), weighted());
-        Button addCourse = secondaryButton("+ Corso");
+        courseField.addView(dropdownContainer("Corso", courseDropdown));
+
+        LinearLayout courseActions = new LinearLayout(this);
+        courseActions.setOrientation(LinearLayout.HORIZONTAL);
+        courseActions.setGravity(Gravity.END);
+        Button addCourse = smallButton("+ Nuovo corso");
         addCourse.setOnClickListener(view -> showCreateCourseDialog());
-        LinearLayout.LayoutParams addCourseParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        addCourseParams.setMarginStart(dp(8));
-        courseRow.addView(addCourse, addCourseParams);
-        Button manageCourses = smallButton("Gestisci");
+        courseActions.addView(addCourse);
+        Button manageCourses = smallButton("Gestisci corsi");
         LinearLayout.LayoutParams manageCourseParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        manageCourseParams.setMarginStart(dp(6));
+        manageCourseParams.setMarginStart(dp(8));
         manageCourses.setOnClickListener(view -> showManageCoursesDialog());
-        courseRow.addView(manageCourses, manageCourseParams);
-        courseField.addView(courseRow, matchTop(dp(4)));
+        courseActions.addView(manageCourses, manageCourseParams);
+        courseField.addView(courseActions, matchTop(dp(6)));
         card.addView(courseField, matchTop(dp(12)));
 
         lessonDropdown = exposedDropdown();
@@ -2368,12 +2382,20 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private View field(String label, EditText input) {
+        String placeholder = "";
+        if (input.getHint() != null) {
+            placeholder = input.getHint().toString();
+            input.setHint(null);
+        }
         if (input instanceof TextInputEditText && input.getParent() instanceof TextInputLayout) {
-            ((TextInputLayout) input.getParent()).setHint(label);
-            return (View) input.getParent();
+            TextInputLayout parentTil = (TextInputLayout) input.getParent();
+            parentTil.setHint(label);
+            if (!placeholder.isEmpty()) parentTil.setPlaceholderText(placeholder);
+            return parentTil;
         }
         TextInputLayout til = new TextInputLayout(this);
         til.setHint(label);
+        if (!placeholder.isEmpty()) til.setPlaceholderText(placeholder);
         til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
         til.setBoxCornerRadii(dp(12), dp(12), dp(12), dp(12));
         til.addView(input, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
