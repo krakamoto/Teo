@@ -308,3 +308,32 @@ class M3VaultAndWebdavTests(unittest.TestCase):
         nota_a = (self.vault_dir / "Materia" / "NotaA.md").read_text(encoding="utf-8")
         self.assertNotIn("[[NotaB]]", nota_a)
         self.assertIn("NotaB", nota_a)
+
+    def test_webdav_root_override_serves_parent_while_vault_path_points_to_subdir(self) -> None:
+        parent_root = self.tmp / "obsidian-vault"
+        uni_dir = parent_root / "uni"
+        uni_dir.mkdir(parents=True, exist_ok=True)
+        (uni_dir / "test.md").write_text("# Test WebDAV Root\n", encoding="utf-8")
+
+        with app_db.get_db() as conn:
+            app_db.set_setting(conn, "vault_path", str(uni_dir))
+
+        prev_env = {k: os.environ.get(k) for k in ("WEBDAV_ENABLED", "WEBDAV_USERNAME", "WEBDAV_PASSWORD", "WEBDAV_ROOT")}
+        try:
+            os.environ["WEBDAV_ENABLED"] = "true"
+            os.environ["WEBDAV_USERNAME"] = "uniai"
+            os.environ["WEBDAV_PASSWORD"] = "segreto123"
+            os.environ["WEBDAV_ROOT"] = str(parent_root)
+
+            auth_val = "Basic " + base64.b64encode(b"uniai:segreto123").decode("ascii")
+            st, _, body = asyncio.run(
+                _raw_webdav("GET", "/webdav/uni/test.md", headers={"authorization": auth_val})
+            )
+            self.assertEqual(st, 200)
+            self.assertIn(b"Test WebDAV Root", body)
+        finally:
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v

@@ -163,7 +163,7 @@
       <section id="view-lesson" class="view">
         <header class="lesson-topbar">
           <div class="lesson-topbar-left">
-            <button id="btn-back-course" class="btn btn-ghost btn-sm">← Corso</button>
+            <button id="btn-back-course" class="btn btn-secondary btn-sm btn-back-course">← Corso</button>
             <div>
               <div class="lesson-meta-row">
                 <span id="lesson-prefix-badge" class="badge badge-accent">001</span>
@@ -173,14 +173,11 @@
             </div>
           </div>
           <div class="lesson-topbar-right">
-            <label class="inline-label">
-              Stato
-              <select id="lesson-status-select" class="input input-sm">
-                <option value="da_fare">Da fare</option>
-                <option value="in_corso">In corso</option>
-                <option value="completata">Completata</option>
-              </select>
-            </label>
+            <div id="lesson-status-pills" class="status-pills" role="group" aria-label="Stato lezione">
+              <button type="button" class="status-pill" data-status="da_fare">Da fare</button>
+              <button type="button" class="status-pill" data-status="in_corso">In corso</button>
+              <button type="button" class="status-pill" data-status="completata">Completata</button>
+            </div>
             <button id="btn-delete-lesson" class="btn btn-danger-ghost btn-sm">Elimina</button>
           </div>
         </header>

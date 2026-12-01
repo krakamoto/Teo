@@ -101,6 +101,7 @@ WEBDAV_USERNAME = os.environ.get("WEBDAV_USERNAME", "teo").strip() or "teo"
 WEBDAV_PASSWORD = os.environ.get("WEBDAV_PASSWORD", "")
 WEBDAV_AUTO_CLEAN_LINKS = _env_bool("WEBDAV_AUTO_CLEAN_LINKS", True)
 WEBDAV_MAX_UPLOAD_MB = _env_int("WEBDAV_MAX_UPLOAD_MB", 50, min_val=1)
+WEBDAV_ROOT = os.environ.get("WEBDAV_ROOT", "").strip()
 
 # Uploads, image preparation & PDF hybrid pipeline
 MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 20, min_val=1)

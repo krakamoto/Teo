@@ -64,8 +64,12 @@ def _require_basic_auth(request: Request) -> Response | None:
 
 
 def _get_vault_root() -> Path:
-    with get_db() as conn:
-        raw = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
+    override = os.environ.get("WEBDAV_ROOT", config.WEBDAV_ROOT).strip()
+    if override:
+        raw = override
+    else:
+        with get_db() as conn:
+            raw = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
     root = Path(raw).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
@@ -142,7 +146,16 @@ def _auto_clean_links_if_enabled(vault_root: Path) -> None:
     if not config.WEBDAV_AUTO_CLEAN_LINKS:
         return
     try:
-        res = vault_maintenance.clean_broken_wikilinks(vault_root, dry_run=False)
+        clean_root = vault_root
+        try:
+            with get_db() as conn:
+                raw_vp = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
+            vp = Path(raw_vp).expanduser().resolve()
+            if vp.is_dir():
+                clean_root = vp
+        except Exception:
+            pass
+        res = vault_maintenance.clean_broken_wikilinks(clean_root, dry_run=False)
         if res["removed_links"] > 0:
             logger.info("[webdav] rimossi %d wikilink orfani in %d note.", res["removed_links"], res["changed_files"])
     except Exception as exc:

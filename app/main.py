@@ -784,12 +784,13 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
 
         for n in notes:
             note_data = obsidian.read_vault_note(root, n["rel_path"])
-            raw_status = str(note_data["meta"].get("status") or "").lower()
-            mapped_status = "completata" if raw_status in ("completata", "done", "fatto") else (
-                "in_corso" if raw_status in ("bozza", "in_corso", "draft") and note_data["body"].strip() else "da_fare"
-            )
-            if mapped_status == "da_fare" and note_data["body"].strip():
+            raw_status = str(note_data["meta"].get("status") or "").strip().lower()
+            if raw_status in ("completata", "done", "fatto"):
+                mapped_status = "completata"
+            elif raw_status in ("bozza", "in_corso", "draft"):
                 mapped_status = "in_corso"
+            else:
+                mapped_status = "da_fare"
 
             existing_lesson = conn.execute(
                 "SELECT * FROM lessons WHERE course_id = ? AND obsidian_rel_path = ?",

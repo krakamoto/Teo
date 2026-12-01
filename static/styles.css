@@ -788,12 +788,26 @@ h1, h2, h3, h4 {
    Lesson Workspace & Tabs
    --------------------------------------------------------------------------- */
 .lesson-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 16px;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  padding: 12px 14px;
+  margin: -8px -8px 16px;
+  background: rgba(11, 17, 32, 0.90);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.btn-back-course {
+  flex-shrink: 0;
+  font-weight: 600;
 }
 .lesson-topbar-left {
   display: flex;
@@ -814,6 +828,59 @@ h1, h2, h3, h4 {
   display: flex;
   gap: 10px;
   align-items: center;
+  flex-wrap: wrap;
+}
+.status-pills {
+  display: inline-flex;
+  align-items: center;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px;
+  gap: 3px;
+}
+.status-pill {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.status-pill:hover {
+  color: var(--text);
+  background: rgba(148, 179, 226, 0.1);
+}
+.status-pill.active[data-status="da_fare"] {
+  background: rgba(148, 163, 184, 0.22);
+  color: #f1f5f9;
+}
+.status-pill.active[data-status="in_corso"] {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.4);
+}
+.status-pill.active[data-status="completata"] {
+  background: rgba(52, 211, 153, 0.22);
+  color: #6ee7b7;
+  box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.4);
+}
+.lesson-card-status-select {
+  width: auto;
+  min-width: 112px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.lesson-card-status-select.status-in_corso {
+  border-color: rgba(56, 189, 248, 0.4);
+  color: #7dd3fc;
+}
+.lesson-card-status-select.status-completata {
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #6ee7b7;
 }
 
 .inline-label {

@@ -685,6 +685,11 @@ function renderCourseHome() {
         </div>
       </div>
       <div class="lesson-card-actions">
+        <select class="input input-sm lesson-card-status-select status-${escapeHtml(l.status || "da_fare")}" title="Cambia stato">
+          <option value="da_fare" ${l.status === "da_fare" || !l.status ? "selected" : ""}>Da fare</option>
+          <option value="in_corso" ${l.status === "in_corso" ? "selected" : ""}>In corso</option>
+          <option value="completata" ${l.status === "completata" ? "selected" : ""}>Completata</option>
+        </select>
         <button class="btn btn-ghost btn-sm btn-move-up" title="Sposta su" ${idx === 0 ? "disabled" : ""}>↑</button>
         <button class="btn btn-ghost btn-sm btn-move-down" title="Sposta giù" ${idx === total - 1 ? "disabled" : ""}>↓</button>
         <button class="btn btn-primary btn-sm btn-open-lesson">Apri</button>
@@ -694,6 +699,9 @@ function renderCourseHome() {
     card.querySelector(".btn-open-lesson").onclick = () => openLesson(l.id);
     card.querySelector(".btn-move-up").onclick = () => moveLesson(idx, -1);
     card.querySelector(".btn-move-down").onclick = () => moveLesson(idx, 1);
+    const cardStatusSel = card.querySelector(".lesson-card-status-select");
+    cardStatusSel.onclick = (e) => e.stopPropagation();
+    cardStatusSel.onchange = (e) => updateLessonStatus(l.id, e.target.value);
     tl.appendChild(card);
   });
 }
@@ -735,6 +743,40 @@ async function openLesson(lessonId, tab = "theory") {
   showTab(tab);
 }
 
+function renderLessonStatusPills(status) {
+  const active = status || "da_fare";
+  document.querySelectorAll("#lesson-status-pills .status-pill").forEach((btn) => {
+    const isMatch = btn.dataset.status === active;
+    btn.classList.toggle("active", isMatch);
+    btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
+  });
+}
+
+async function updateLessonStatus(lessonId, newStatus) {
+  await api(`/api/lessons/${lessonId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: newStatus }),
+  });
+  if (state.currentLessonDetail?.lesson?.id === lessonId) {
+    state.currentLessonDetail.lesson.status = newStatus;
+    renderLessonStatusPills(newStatus);
+  }
+  const idx = state.lessons.findIndex((x) => x.id === lessonId);
+  if (idx !== -1) {
+    state.lessons[idx].status = newStatus;
+  }
+  if (state.currentCourse) {
+    const courseSummary = state.courses.find((c) => c.id === state.currentCourse.id);
+    if (courseSummary) {
+      courseSummary.completed_lessons = state.lessons.filter((x) => x.status === "completata").length;
+    }
+    renderCourseHome();
+  }
+  renderSidebar();
+  toast("Stato aggiornato");
+}
+
 function renderLessonWorkspace() {
   const d = state.currentLessonDetail;
   if (!d) return;
@@ -743,7 +785,7 @@ function renderLessonWorkspace() {
 
   $("lesson-prefix-badge").textContent = l.number_prefix || String(l.position).padStart(3, "0");
   $("lesson-title-heading").textContent = l.title;
-  $("lesson-status-select").value = l.status;
+  renderLessonStatusPills(l.status);
 
   const obsBadge = $("lesson-obsidian-badge");
   if (l.obsidian_rel_path) {
@@ -2672,15 +2714,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   };
 
   $("btn-back-course").onclick = () => selectCourse(state.currentCourse.id);
-  $("lesson-status-select").onchange = async (e) => {
-    if (!state.currentLessonDetail) return;
-    await api(`/api/lessons/${state.currentLessonDetail.lesson.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: e.target.value }),
-    });
-    toast("Stato aggiornato");
-  };
+  document.querySelectorAll("#lesson-status-pills .status-pill").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state.currentLessonDetail) return;
+      await updateLessonStatus(state.currentLessonDetail.lesson.id, btn.dataset.status);
+    };
+  });
   $("btn-delete-lesson").onclick = async () => {
     if (!state.currentLessonDetail || !confirm("Eliminare questa lezione dall'app? (Il file Obsidian non viene cancellato)"))
       return;

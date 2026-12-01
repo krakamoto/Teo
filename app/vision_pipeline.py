@@ -133,10 +133,34 @@ def _next_number_prefix(folder: Path) -> int:
         for entry in folder.iterdir():
             if not entry.is_file() or not entry.name.endswith(".md"):
                 continue
+            low = entry.name.lower()
+            if low in obsidian.IGNORED_NOTE_NAMES or ".bak" in low:
+                continue
             prefix, _ = obsidian.split_prefix_and_title(entry.stem)
             if prefix.isdigit():
                 max_num = max(max_num, int(prefix))
     return max_num + 1
+
+
+_PART_TITLE_PATTERNS = (
+    re.compile(r"\s*\((?:[^()]*?[-–—:,]\s*)?(?:parte|part|blocco)\s+\d+(?:\s*/\s*\d+)?\)\s*$", re.IGNORECASE),
+    re.compile(r"\s*[-–—:,]\s*(?:parte|part|blocco)\s+\d+(?:\s*/\s*\d+)?\s*$", re.IGNORECASE),
+    re.compile(r"\s+(?:parte|part|blocco)\s+\d+\s*/\s*\d+\s*$", re.IGNORECASE),
+    re.compile(r"^(?:parte|part|blocco)\s+\d+(?:\s*/\s*\d+)?\s*[-–—:]\s*", re.IGNORECASE),
+)
+
+
+def _clean_note_title(title: str) -> str:
+    """Strip internal chunk/part labels (e.g. 'Parte 1/2') from generated note titles."""
+    cleaned = str(title or "").strip()
+    if not cleaned:
+        return ""
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        for pat in _PART_TITLE_PATTERNS:
+            cleaned = pat.sub("", cleaned).strip()
+    return cleaned or str(title or "").strip()
 
 
 def _resolve_unique_note_path(folder: Path, prefix: str, title: str) -> Path:
@@ -230,7 +254,9 @@ def build_capture_vision_prompt(
     if user_notes:
         lines.append(f"NOTE / ISTRUZIONI DELL'UTENTE: {user_notes}")
     if part_label:
-        lines.append(f"PARTE CORRENTE: {part_label}")
+        lines.append(
+            f"CONTESTO INTERNO ELABORAZIONE (NON inserire nel titolo delle note): blocco {part_label} dello stesso caricamento."
+        )
 
     if existing_titles:
         lines.append("")
@@ -276,6 +302,7 @@ def build_capture_vision_prompt(
             "`bbox` normalizzato `[0..1]` (`x`, `y`, `width`, `height`). Puoi inserire il segnaposto `[FIGURA N]` nel Markdown.",
             "5. Inserisci in `analyzedImageIndexes` tutti gli `imageIndex` delle immagini effettivamente lette.",
             "6. Rispondi SOLO con JSON valido conforme allo schema richiesto.",
+            "7. Titoli puliti: assegna a ogni nota un titolo descrittivo dell'argomento trattato, SENZA prefissi numerici (es. '001') e SENZA diciture o suffissi di suddivisione del caricamento come 'Parte 1', 'Parte 1/2', '(Parte 1)', '(Lezione N - Parte 1)', 'Part 1/2' o 'Blocco 1/2'.",
         ]
     )
     return "\n".join(lines)
@@ -287,8 +314,15 @@ def _merge_chunk_results(results: list[dict[str, Any]], default_subject: str) ->
         raise ValueError("Nessun risultato restituito dal modello Vision.")
     if len(results) == 1:
         res = dict(results[0])
-        notes = (res.get("notes") or [])[:6]
+        notes = []
+        for n in (res.get("notes") or [])[:6]:
+            nd = dict(n)
+            if nd.get("title"):
+                nd["title"] = _clean_note_title(nd["title"])
+            notes.append(nd)
         res["notes"] = notes
+        if res.get("title"):
+            res["title"] = _clean_note_title(res["title"])
         return res
 
     all_notes: list[dict[str, Any]] = []
@@ -298,7 +332,10 @@ def _merge_chunk_results(results: list[dict[str, Any]], default_subject: str) ->
 
     for part in results:
         for n in part.get("notes") or []:
-            all_notes.append(dict(n))
+            nd = dict(n)
+            if nd.get("title"):
+                nd["title"] = _clean_note_title(nd["title"])
+            all_notes.append(nd)
         for w in part.get("warnings") or []:
             if w and w not in all_warnings:
                 all_warnings.append(str(w))
@@ -322,7 +359,8 @@ def _merge_chunk_results(results: list[dict[str, Any]], default_subject: str) ->
         all_notes = head + [merged_last]
 
     avg_conf = sum(confidences) / len(confidences) if confidences else 0.85
-    title = results[0].get("title") or (all_notes[0].get("title") if all_notes else default_subject)
+    raw_title = results[0].get("title") or (all_notes[0].get("title") if all_notes else default_subject)
+    title = _clean_note_title(raw_title) or default_subject
     return {
         "title": title,
         "summary": results[0].get("summary", ""),
@@ -616,6 +654,7 @@ def save_capture_job_to_vault(
             )
 
             if not (lesson_dict.get("content_md") or "").strip() and combined_md:
+                target_status = lesson_dict.get("status") or "da_fare"
                 save_res = obsidian.save_lesson_to_vault(
                     vault_root=vault_root,
                     course_name=course_name,
@@ -623,12 +662,12 @@ def save_capture_job_to_vault(
                     obsidian_rel_path=lesson_dict.get("obsidian_rel_path") or "",
                     number_prefix=lesson_dict.get("number_prefix") or "",
                     title=lesson_dict["title"],
-                    status="completata",
+                    status=target_status,
                     content_md=combined_md,
                 )
                 conn.execute(
-                    "UPDATE lessons SET content_md = ?, obsidian_rel_path = ?, status = 'completata', updated_at = ? WHERE id = ?",
-                    (combined_md, save_res["rel_path"], now_str, eff_target_lesson),
+                    "UPDATE lessons SET content_md = ?, obsidian_rel_path = ?, status = ?, updated_at = ? WHERE id = ?",
+                    (combined_md, save_res["rel_path"], target_status, now_str, eff_target_lesson),
                 )
                 vault_paths.append(save_res["rel_path"])
 
@@ -644,7 +683,8 @@ def save_capture_job_to_vault(
             user_tags = json.loads(job.get("user_tags_json") or "[]")
 
             for idx, n in enumerate(notes, start=1):
-                note_title = str(n.get("title") or job.get("requested_title") or f"Lezione {next_num}").strip()
+                raw_note_title = str(n.get("title") or job.get("requested_title") or "").strip()
+                note_title = _clean_note_title(raw_note_title) or f"Lezione {next_num}"
                 prefix_str = f"{next_num:03d}"
                 next_num += 1
 
@@ -668,7 +708,7 @@ def save_capture_job_to_vault(
                     "source": "Teo",
                     "created": now_str,
                     "updated": now_str,
-                    "status": "completata",
+                    "status": "da_fare",
                 }
                 if job.get("lesson_date"):
                     meta["date"] = job["lesson_date"]
@@ -684,7 +724,7 @@ def save_capture_job_to_vault(
                 lid = new_id()
                 conn.execute(
                     "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'completata', ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, 'da_fare', ?, ?, ?, ?)",
                     (lid, eff_course_id, next_pos, prefix_str, note_title, rel_out, md, now_str, now_str),
                 )
                 next_pos += 1

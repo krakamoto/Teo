@@ -454,3 +454,132 @@ class M2VisionCaptureTests(unittest.TestCase):
             asyncio.run(vision_pipeline.capture_worker.process_job(job_id))
 
         self.assertEqual(used_models, ["gemini-4-neon-medium"])
+
+    def test_capture_save_uses_local_vault_files_for_numbering(self) -> None:
+        course_folder = "Uni/Scienza delle Costruzioni"
+        subject_dir = self.vault_dir / course_folder
+        subject_dir.mkdir(parents=True, exist_ok=True)
+
+        with app_db.get_db() as conn:
+            cid = app_db.new_id()
+            ts = app_db.now_iso()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, '', ?)",
+                (cid, "Scienza delle Costruzioni", course_folder, ts),
+            )
+            # DB has stale/higher lesson number (009), while vault folder on disk is initially empty
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, created_at, updated_at) "
+                "VALUES (?, ?, 1, '009', 'Lezione DB', 'completata', ?, ?, ?)",
+                (app_db.new_id(), cid, f"{course_folder}/009 Lezione DB.md", ts, ts),
+            )
+
+            job1_id = app_db.new_id()
+            result1 = {
+                "title": "Compatibilità",
+                "notes": [{"title": "De Saint-Venant", "markdown": "Contenuto 1"}],
+            }
+            conn.execute(
+                "INSERT INTO capture_jobs ("
+                "id, status, course_id, course_name, result_json, markdown, created_at, updated_at"
+                ") VALUES (?, 'completed', ?, ?, ?, '', ?, ?)",
+                (job1_id, cid, "Scienza delle Costruzioni", json.dumps(result1), ts, ts),
+            )
+
+        # Empty local vault folder -> starts at 001 regardless of DB
+        res1 = vision_pipeline.save_capture_job_to_vault(job1_id)
+        self.assertTrue(res1["ok"])
+        self.assertTrue(Path(res1["vault_paths"][0]).name.startswith("001 "))
+
+        # Populate local vault folder with 001..007 plus ignored files (_Indice.md, _notazione.md, .bak)
+        for idx in range(2, 8):
+            (subject_dir / f"{idx:03d} Nota locale {idx}.md").write_text(f"# Nota {idx}\n", encoding="utf-8")
+        (subject_dir / "_Indice.md").write_text("# Indice\n", encoding="utf-8")
+        (subject_dir / "_notazione.md").write_text("# Notazione\n", encoding="utf-8")
+        (subject_dir / "099 Backup.md.bak").write_text("# Backup\n", encoding="utf-8")
+
+        with app_db.get_db() as conn:
+            ts2 = app_db.now_iso()
+            job2_id = app_db.new_id()
+            result2 = {
+                "title": "Cinematica",
+                "notes": [
+                    {"title": "Trave di Timoshenko", "markdown": "Contenuto 8"},
+                    {"title": "Bernoulli-Navier", "markdown": "Contenuto 9"},
+                ],
+            }
+            conn.execute(
+                "INSERT INTO capture_jobs ("
+                "id, status, course_id, course_name, result_json, markdown, created_at, updated_at"
+                ") VALUES (?, 'completed', ?, ?, ?, '', ?, ?)",
+                (job2_id, cid, "Scienza delle Costruzioni", json.dumps(result2), ts2, ts2),
+            )
+
+        res2 = vision_pipeline.save_capture_job_to_vault(job2_id)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(len(res2["vault_paths"]), 2)
+        self.assertTrue(Path(res2["vault_paths"][0]).name.startswith("008 "))
+        self.assertTrue(Path(res2["vault_paths"][1]).name.startswith("009 "))
+
+        with app_db.get_db() as conn:
+            rows2 = conn.execute(
+                "SELECT number_prefix, status FROM lessons WHERE id IN (?, ?) ORDER BY position ASC",
+                tuple(res2["saved_lesson_ids"]),
+            ).fetchall()
+        self.assertEqual([r["number_prefix"] for r in rows2], ["008", "009"])
+        self.assertEqual([r["status"] for r in rows2], ["da_fare", "da_fare"])
+        written_note = (self.vault_dir / res2["vault_paths"][0]).read_text(encoding="utf-8")
+        self.assertIn("status: da_fare", written_note)
+
+    def test_clean_note_title_and_merge_strips_part_labels(self) -> None:
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Spostamento rigido infinitesimo (Lezione 3 - Parte 1)"),
+            "Spostamento rigido infinitesimo",
+        )
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Deformazioni infinitesime (Parte 1/2)"),
+            "Deformazioni infinitesime",
+        )
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Cinematica della trave - Parte 1/2"),
+            "Cinematica della trave",
+        )
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Cinematica della trave Parte 1/2"),
+            "Cinematica della trave",
+        )
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Parte 1: Equazioni di compatibilità"),
+            "Equazioni di compatibilità",
+        )
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Teorema di Cauchy"),
+            "Teorema di Cauchy",
+        )
+
+        merged = vision_pipeline._merge_chunk_results(
+            [
+                {
+                    "title": "Deformazioni (Parte 1/2)",
+                    "notes": [{"title": "Tensore di deformazione (Parte 1/2)", "markdown": "Testo 1"}],
+                },
+                {
+                    "title": "Deformazioni (Parte 2/2)",
+                    "notes": [{"title": "Compatibilità - Parte 2/2", "markdown": "Testo 2"}],
+                },
+            ],
+            "Scienza",
+        )
+        self.assertEqual(merged["title"], "Deformazioni")
+        self.assertEqual([n["title"] for n in merged["notes"]], ["Tensore di deformazione", "Compatibilità"])
+
+        prompt = vision_pipeline.build_capture_vision_prompt(
+            course_name="Scienza delle Costruzioni",
+            image_entries=[],
+            digital_text_blocks=["Testo"],
+            existing_titles=[],
+            part_label="1/2",
+        )
+        self.assertNotIn("PARTE CORRENTE: 1/2", prompt)
+        self.assertIn("NON inserire nel titolo delle note", prompt)
+        self.assertIn("Titoli puliti", prompt)
