@@ -49,6 +49,7 @@ from .db import (
     new_id,
     now_iso,
     record_deletion,
+    record_deletion_cascade,
     set_setting,
 )
 
@@ -745,7 +746,7 @@ def api_create_course(payload: CourseCreate):
 def api_delete_course(course_id: str):
     with get_db() as conn:
         _get_course_or_404(conn, course_id)
-        record_deletion(conn, "courses", course_id)
+        record_deletion_cascade(conn, "courses", course_id)
         conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
     return {"deleted": True}
 
@@ -1157,7 +1158,7 @@ def api_update_lesson(lesson_id: str, payload: LessonUpdate):
 def api_delete_lesson(lesson_id: str):
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
-        record_deletion(conn, "lessons", lesson_id)
+        record_deletion_cascade(conn, "lessons", lesson_id)
         conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
     return {"deleted": True}
 

@@ -208,15 +208,46 @@ def record_deletion(
     )
 
 
+def record_deletion_cascade(
+    conn: sqlite3.Connection,
+    table_name: str,
+    record_id: str,
+    deleted_at: str | None = None,
+) -> None:
+    """Record tombstones for a row and all its FK-cascading descendants before deletion."""
+    if table_name not in DELETABLE_TABLES:
+        raise ValueError(f"Tabella non supportata per sync_deletions: {table_name}")
+    ts = deleted_at or now_iso()
+    rid = str(record_id)
+
+    if table_name == "courses":
+        for row in conn.execute("SELECT id FROM lessons WHERE course_id = ?", (rid,)).fetchall():
+            record_deletion_cascade(conn, "lessons", row["id"], ts)
+        record_deletion(conn, "courses", rid, ts)
+    elif table_name == "lessons":
+        for row in conn.execute("SELECT id FROM quizzes WHERE lesson_id = ?", (rid,)).fetchall():
+            record_deletion_cascade(conn, "quizzes", row["id"], ts)
+        for child_table in ("quiz_attempts", "lesson_doubts", "chat_messages", "lesson_sources"):
+            for row in conn.execute(f"SELECT id FROM {child_table} WHERE lesson_id = ?", (rid,)).fetchall():
+                record_deletion(conn, child_table, row["id"], ts)
+        record_deletion(conn, "lessons", rid, ts)
+    elif table_name == "quizzes":
+        for row in conn.execute("SELECT id FROM quiz_attempts WHERE quiz_id = ?", (rid,)).fetchall():
+            record_deletion(conn, "quiz_attempts", row["id"], ts)
+        record_deletion(conn, "quizzes", rid, ts)
+    else:
+        record_deletion(conn, table_name, rid, ts)
+
+
 def apply_deletions(conn: sqlite3.Connection, deletions: list[dict]) -> None:
-    """Store incoming tombstones and delete matching local rows (cascading via FK)."""
+    """Store incoming tombstones (including descendants) and delete matching local rows."""
     for row in deletions or []:
         tname = row.get("table_name")
         rid = str(row.get("record_id") or "")
         if tname not in DELETABLE_TABLES or not rid:
             continue
         ts = row.get("deleted_at") or now_iso()
-        record_deletion(conn, tname, rid, ts)
+        record_deletion_cascade(conn, tname, rid, ts)
         conn.execute(f"DELETE FROM {tname} WHERE id = ?", (rid,))
 
 
@@ -610,3 +641,259 @@ def set_setting_lww(
         )
         return True
     return False
+
+
+def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
+    """Merge an incoming sync payload into SQLite in FK order with tombstones and LWW."""
+    # 0. Deletions (apply tombstones first to prevent resurrections)
+    apply_deletions(conn, payload.get("deletions") or [])
+    deleted = get_deleted_set(conn)
+
+    # 1. Courses (insert + LWW on notation_updated_at)
+    for row in payload.get("courses") or []:
+        cid = str(row["id"])
+        if ("courses", cid) in deleted:
+            continue
+        remote_notation = row.get("notation_md") or ""
+        remote_notation_ts = row.get("notation_updated_at") or ""
+        existing_course = conn.execute(
+            "SELECT notation_md, notation_updated_at FROM courses WHERE id = ?",
+            (cid,),
+        ).fetchone()
+        if existing_course is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO courses
+                   (id, name, obsidian_folder, description, notation_md, notation_updated_at, created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (
+                    cid,
+                    row["name"],
+                    row.get("obsidian_folder", ""),
+                    row.get("description", ""),
+                    remote_notation,
+                    remote_notation_ts,
+                    row.get("created_at", now_iso()),
+                ),
+            )
+        elif remote_notation.strip():
+            local_notation = existing_course["notation_md"] or ""
+            local_ts = existing_course["notation_updated_at"] or ""
+            if not local_notation.strip() or (
+                remote_notation_ts and remote_notation_ts > local_ts
+            ):
+                conn.execute(
+                    "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                    (remote_notation, remote_notation_ts or now_iso(), cid),
+                )
+
+    existing_courses = {r[0] for r in conn.execute("SELECT id FROM courses").fetchall()}
+
+    # 2. Lessons (LWW on updated_at)
+    for row in payload.get("lessons") or []:
+        rid = str(row["id"])
+        cid = str(row["course_id"])
+        if ("lessons", rid) in deleted or ("courses", cid) in deleted or cid not in existing_courses:
+            continue
+        existing = conn.execute(
+            "SELECT updated_at FROM lessons WHERE id = ?", (rid,)
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO lessons
+                   (id, course_id, position, number_prefix, title, status,
+                    obsidian_rel_path, content_md, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    cid,
+                    row["position"],
+                    row.get("number_prefix", ""),
+                    row["title"],
+                    row.get("status", "da_fare"),
+                    row.get("obsidian_rel_path", ""),
+                    row.get("content_md", ""),
+                    row.get("created_at", now_iso()),
+                    row["updated_at"],
+                ),
+            )
+        elif row["updated_at"] > existing["updated_at"]:
+            conn.execute(
+                """UPDATE lessons SET
+                   position=?, number_prefix=?, title=?, status=?,
+                   obsidian_rel_path=?, content_md=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row["position"],
+                    row.get("number_prefix", ""),
+                    row["title"],
+                    row.get("status", "da_fare"),
+                    row.get("obsidian_rel_path", ""),
+                    row.get("content_md", ""),
+                    row["updated_at"],
+                    rid,
+                ),
+            )
+
+    existing_lessons = {r[0] for r in conn.execute("SELECT id FROM lessons").fetchall()}
+
+    # 3. Lesson sources (insert-only + backfill extracted_md)
+    for row in payload.get("lesson_sources") or []:
+        rid = str(row["id"])
+        lid = str(row["lesson_id"])
+        if ("lesson_sources", rid) in deleted or ("lessons", lid) in deleted or lid not in existing_lessons:
+            continue
+        extracted_md = row.get("extracted_md") or ""
+        conn.execute(
+            """INSERT OR IGNORE INTO lesson_sources
+               (id, lesson_id, source_type, label, path, page_start, page_end, extracted_md, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                rid,
+                lid,
+                row["source_type"],
+                row["label"],
+                row["path"],
+                row.get("page_start"),
+                row.get("page_end"),
+                extracted_md,
+                row.get("created_at", now_iso()),
+            ),
+        )
+        if extracted_md:
+            conn.execute(
+                "UPDATE lesson_sources SET extracted_md = ? WHERE id = ? AND extracted_md = ''",
+                (extracted_md, rid),
+            )
+
+    # 4. Chat messages (insert-only, update is_doubt)
+    for row in payload.get("chat_messages") or []:
+        rid = str(row["id"])
+        lid = str(row["lesson_id"])
+        if ("chat_messages", rid) in deleted or ("lessons", lid) in deleted or lid not in existing_lessons:
+            continue
+        conn.execute(
+            """INSERT OR IGNORE INTO chat_messages
+               (id, lesson_id, role, content, is_doubt, model, tokens, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                rid,
+                lid,
+                row["role"],
+                row["content"],
+                row.get("is_doubt", 0),
+                row.get("model", ""),
+                row.get("tokens", 0),
+                row.get("created_at", now_iso()),
+            ),
+        )
+        if row.get("is_doubt"):
+            conn.execute(
+                "UPDATE chat_messages SET is_doubt=1 WHERE id=? AND is_doubt=0",
+                (rid,),
+            )
+
+    # 5. Lesson doubts (insert-only, update integrated)
+    for row in payload.get("lesson_doubts") or []:
+        rid = str(row["id"])
+        lid = str(row["lesson_id"])
+        if ("lesson_doubts", rid) in deleted or ("lessons", lid) in deleted or lid not in existing_lessons:
+            continue
+        conn.execute(
+            """INSERT OR IGNORE INTO lesson_doubts
+               (id, lesson_id, topic, detail, source, integrated, created_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (
+                rid,
+                lid,
+                row["topic"],
+                row["detail"],
+                row.get("source", "manual"),
+                row.get("integrated", 0),
+                row.get("created_at", now_iso()),
+            ),
+        )
+        if row.get("integrated"):
+            conn.execute(
+                "UPDATE lesson_doubts SET integrated=1 WHERE id=? AND integrated=0",
+                (rid,),
+            )
+
+    # 6. Quizzes (insert-only, before quiz_attempts for FK)
+    for row in payload.get("quizzes") or []:
+        rid = str(row["id"])
+        lid = str(row["lesson_id"])
+        if ("quizzes", rid) in deleted or ("lessons", lid) in deleted or lid not in existing_lessons:
+            continue
+        conn.execute(
+            """INSERT OR IGNORE INTO quizzes
+               (id, lesson_id, title, questions_json, model, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            (
+                rid,
+                lid,
+                row["title"],
+                row["questions_json"],
+                row.get("model", ""),
+                row.get("created_at", now_iso()),
+            ),
+        )
+
+    existing_quizzes = {r[0] for r in conn.execute("SELECT id FROM quizzes").fetchall()}
+
+    # 7. Quiz attempts (insert-only)
+    for row in payload.get("quiz_attempts") or []:
+        rid = str(row["id"])
+        qid = str(row["quiz_id"])
+        lid = str(row["lesson_id"])
+        if (
+            ("quiz_attempts", rid) in deleted
+            or ("quizzes", qid) in deleted
+            or ("lessons", lid) in deleted
+            or qid not in existing_quizzes
+            or lid not in existing_lessons
+        ):
+            continue
+        conn.execute(
+            """INSERT OR IGNORE INTO quiz_attempts
+               (id, quiz_id, lesson_id, score, total, answers_json, created_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (
+                rid,
+                qid,
+                lid,
+                row["score"],
+                row["total"],
+                row["answers_json"],
+                row.get("created_at", now_iso()),
+            ),
+        )
+
+    # 8. Token usage (insert-only)
+    for row in payload.get("token_usage") or []:
+        conn.execute(
+            """INSERT OR IGNORE INTO token_usage
+               (id, created_at, local_ts, model, purpose, input_tokens, output_tokens,
+                thinking_tokens, cache_read_tokens, total_tokens)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (
+                str(row["id"]),
+                row["created_at"],
+                row.get("local_ts", row["created_at"]),
+                row.get("model", ""),
+                row.get("purpose", ""),
+                row.get("input_tokens", 0),
+                row.get("output_tokens", 0),
+                row.get("thinking_tokens", 0),
+                row.get("cache_read_tokens", 0),
+                row.get("total_tokens", 0),
+            ),
+        )
+
+    # 9. Settings (selective + LWW: never overwrite vault_path or sync_*)
+    remote_settings = payload.get("settings") or {}
+    remote_settings_ts = payload.get("settings_updated_at") or {}
+    for key, value in remote_settings.items():
+        if not is_syncable_setting(key):
+            continue
+        ts = str(remote_settings_ts.get(key) or "")
+        set_setting_lww(conn, key, str(value), ts)
