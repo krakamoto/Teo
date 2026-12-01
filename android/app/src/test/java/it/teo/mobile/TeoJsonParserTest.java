@@ -215,4 +215,30 @@ public class TeoJsonParserTest {
         assertEquals("Password errata", TeoJsonParser.parseErrorMessage("{\"detail\":\"Password errata\"}"));
         assertEquals("", TeoJsonParser.parseErrorMessage("not json"));
     }
+
+    @Test
+    public void parseModelsSettingsQuotaAndModelMultipartField() {
+        String modelsJson = "{\"models\":[{\"id\":\"gemini-4-carbon-medium\",\"label\":\"Gemini 4 Carbon (Medium)\"},{\"id\":\"gemini-4-neon-medium\",\"label\":\"Gemini 4 Neon (Medium)\"}]}";
+        List<TeoModels.AiModelItem> models = TeoJsonParser.parseModelsResponse(modelsJson);
+        assertEquals(2, models.size());
+        assertEquals("gemini-4-carbon-medium", models.get(0).id);
+
+        List<TeoModels.AiModelItem> restored = TeoJsonParser.deserializeModels(TeoJsonParser.serializeModels(models));
+        assertEquals(2, restored.size());
+        assertEquals("Gemini 4 Neon (Medium)", restored.get(1).label);
+
+        assertEquals("gemini-4-carbon-medium", TeoJsonParser.parseVisionModelSetting("{\"settings\":{\"vision_model\":\"gemini-4-carbon-medium\"}}"));
+        assertTrue(TeoJsonParser.buildVisionModelSettingPayload("gemini-4-neon-medium").contains("\"vision_model\":\"gemini-4-neon-medium\""));
+
+        String quotaJson = "{\"available\":true,\"plan_tier\":\"AI Pro\",\"pools\":[{\"id\":\"gemini\",\"label\":\"Gemini\",\"windows\":[{\"window\":\"5h\",\"label\":\"Finestra 5h\",\"remaining_pct\":84.5,\"reset_in_seconds\":3600}]}]}";
+        TeoModels.QuotaSummary q = TeoJsonParser.parseQuotaResponse(quotaJson);
+        assertTrue(q.available);
+        assertEquals("AI Pro", q.planTier);
+        assertEquals(1, q.pools.size());
+        assertEquals(84.5f, q.pools.get(0).windows.get(0).remainingPct, 0.01f);
+
+        TeoModels.UploadQueueItem item = new TeoModels.UploadQueueItem();
+        item.model = "gemini-4-neon-medium";
+        assertEquals("gemini-4-neon-medium", TeoJsonParser.buildMultipartFields(item).get("model"));
+    }
 }

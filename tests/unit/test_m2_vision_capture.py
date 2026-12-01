@@ -426,3 +426,31 @@ class M2VisionCaptureTests(unittest.TestCase):
         with app_db.get_db() as conn:
             collected = app_main._collect_sources_text(conn, lid, self.vault_dir)
         self.assertIn("2H_2 + O_2", collected)
+
+    def test_upload_per_job_model_override(self) -> None:
+        img_path = self._make_sample_note_image(self.tmp / "override.png")
+        body, ctype = _build_multipart_body(
+            {"course": "Fisica", "model": "gemini-4-neon-medium"},
+            [("files", "override.png", img_path.read_bytes(), "image/png")],
+        )
+        status, resp_bytes = asyncio.run(
+            _raw_asgi_request(app_main.app, "POST", "/api/uploads", body=body, headers={"content-type": ctype})
+        )
+        self.assertEqual(status, 200)
+        job = json.loads(resp_bytes)["job"]
+        self.assertEqual(job["model"], "gemini-4-neon-medium")
+        job_id = job["id"]
+
+        used_models: list[str] = []
+
+        async def fake_run(prompt, schema, model, **kwargs):
+            used_models.append(model)
+            return (
+                {"title": "Nota", "analyzedImageIndexes": [0], "notes": [{"title": "Nota", "markdown": "Testo."}]},
+                {"input_tokens": 5, "output_tokens": 5},
+            )
+
+        with mock.patch("app.agy_client.run_prompt_json", side_effect=fake_run):
+            asyncio.run(vision_pipeline.capture_worker.process_job(job_id))
+
+        self.assertEqual(used_models, ["gemini-4-neon-medium"])

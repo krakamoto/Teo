@@ -264,6 +264,71 @@ final class TeoModels {
         String title = "";
         String tags = "";
         String userNotes = "";
+        String model = "";
         List<UploadQueueFile> files = new ArrayList<>();
+    }
+
+    static final class AiModelItem {
+        final String id;
+        final String label;
+
+        AiModelItem(String id, String label) {
+            this.id = id == null ? "" : id.trim();
+            this.label = label == null || label.trim().isEmpty() ? this.id : label.trim();
+        }
+
+        static AiModelItem serverDefault(String defaultLabel) {
+            String suffix = defaultLabel == null || defaultLabel.trim().isEmpty() ? "" : " (" + defaultLabel.trim() + ")";
+            return new AiModelItem("", "Predefinito del server" + suffix);
+        }
+
+        boolean isServerDefault() {
+            return id.isEmpty();
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
+
+    static final class QuotaWindowItem {
+        final String window;
+        final String label;
+        final float remainingPct;
+        final int resetInSeconds;
+
+        QuotaWindowItem(String window, String label, float remainingPct, int resetInSeconds) {
+            this.window = window == null ? "" : window;
+            this.label = label == null ? "" : label;
+            this.remainingPct = Math.max(0f, Math.min(100f, remainingPct));
+            this.resetInSeconds = Math.max(0, resetInSeconds);
+        }
+    }
+
+    static final class QuotaPoolItem {
+        final String id;
+        final String label;
+        final List<QuotaWindowItem> windows;
+
+        QuotaPoolItem(String id, String label, List<QuotaWindowItem> windows) {
+            this.id = id == null ? "" : id;
+            this.label = label == null ? "" : label;
+            this.windows = windows == null ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(windows));
+        }
+    }
+
+    static final class QuotaSummary {
+        final boolean available;
+        final String planTier;
+        final String error;
+        final List<QuotaPoolItem> pools;
+
+        QuotaSummary(boolean available, String planTier, String error, List<QuotaPoolItem> pools) {
+            this.available = available;
+            this.planTier = planTier == null ? "" : planTier;
+            this.error = error == null ? "" : error;
+            this.pools = pools == null ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(pools));
+        }
     }
 }

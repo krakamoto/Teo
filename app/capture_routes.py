@@ -58,6 +58,7 @@ def _format_job_row(row: dict[str, Any], include_detail: bool = False) -> dict[s
         "result_title": result_title,
         "title": result_title or row.get("requested_title") or row.get("course_name") or "",
         "user_notes": row.get("user_notes") or "",
+        "model": row.get("model") or "",
         "user_tags": user_tags,
         "original_names": original_names,
         "note_count": len(notes) if notes else (1 if row.get("markdown") else 0),
@@ -110,6 +111,7 @@ async def api_upload_capture(
     title: str = Form(default=""),
     tags: str = Form(default=""),
     user_notes: str = Form(default=""),
+    model: str = Form(default=""),
 ):
     """Receive photos/PDFs from Web UI or Android app and enqueue a Vision capture job."""
     if not files:
@@ -186,8 +188,8 @@ async def api_upload_capture(
         conn.execute(
             "INSERT INTO capture_jobs ("
             "id, status, course_id, target_lesson_id, course_name, lesson_date, requested_title, "
-            "user_notes, user_tags_json, original_names_json, source_files_json, created_at, updated_at"
-            ") VALUES (?, 'uploaded', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "user_notes, model, user_tags_json, original_names_json, source_files_json, created_at, updated_at"
+            ") VALUES (?, 'uploaded', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 job_id,
                 eff_course_id,
@@ -196,6 +198,7 @@ async def api_upload_capture(
                 lesson_date.strip(),
                 title.strip(),
                 user_notes.strip(),
+                model.strip(),
                 json.dumps(_parse_tags(tags), ensure_ascii=False),
                 json.dumps(original_names, ensure_ascii=False),
                 json.dumps(source_files, ensure_ascii=False),

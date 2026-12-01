@@ -437,6 +437,7 @@ final class TeoJsonParser {
                 obj.addProperty("title", nonNull(item.title));
                 obj.addProperty("tags", nonNull(item.tags));
                 obj.addProperty("user_notes", nonNull(item.userNotes));
+                obj.addProperty("model", nonNull(item.model));
 
                 JsonArray filesArr = new JsonArray();
                 if (item.files != null) {
@@ -478,6 +479,7 @@ final class TeoJsonParser {
             item.title = getString(obj, "title");
             item.tags = getString(obj, "tags");
             item.userNotes = getString(obj, "user_notes");
+            item.model = getString(obj, "model");
 
             JsonArray filesArr = getArray(obj, "files");
             if (filesArr != null) {
@@ -513,6 +515,9 @@ final class TeoJsonParser {
         fields.put("title", nonNull(item.title));
         fields.put("tags", nonNull(item.tags));
         fields.put("user_notes", nonNull(item.userNotes));
+        if (!nonNull(item.model).trim().isEmpty()) {
+            fields.put("model", item.model.trim());
+        }
         return fields;
     }
 
@@ -530,6 +535,106 @@ final class TeoJsonParser {
 
     static List<String> deserializeStringList(String json) {
         return extractStringArray(parseArray(json));
+    }
+
+    static List<TeoModels.AiModelItem> parseModelsResponse(String json) {
+        List<TeoModels.AiModelItem> models = new ArrayList<>();
+        JsonObject root = parseObject(json);
+        if (root == null) return models;
+        JsonArray arr = getArray(root, "models");
+        if (arr == null) return models;
+        for (int i = 0; i < arr.size(); i += 1) {
+            JsonElement el = arr.get(i);
+            if (!el.isJsonObject()) continue;
+            JsonObject obj = el.getAsJsonObject();
+            String id = getString(obj, "id");
+            if (id.isEmpty()) continue;
+            String label = firstNonEmpty(getString(obj, "label"), id);
+            models.add(new TeoModels.AiModelItem(id, label));
+        }
+        return models;
+    }
+
+    static String serializeModels(List<TeoModels.AiModelItem> models) {
+        JsonArray arr = new JsonArray();
+        if (models != null) {
+            for (TeoModels.AiModelItem m : models) {
+                if (m == null || m.isServerDefault()) continue;
+                JsonObject obj = new JsonObject();
+                obj.addProperty("id", m.id);
+                obj.addProperty("label", m.label);
+                arr.add(obj);
+            }
+        }
+        return GSON.toJson(arr);
+    }
+
+    static List<TeoModels.AiModelItem> deserializeModels(String json) {
+        List<TeoModels.AiModelItem> models = new ArrayList<>();
+        JsonArray arr = parseArray(json);
+        if (arr == null) return models;
+        for (int i = 0; i < arr.size(); i += 1) {
+            JsonElement el = arr.get(i);
+            if (!el.isJsonObject()) continue;
+            JsonObject obj = el.getAsJsonObject();
+            String id = getString(obj, "id");
+            if (id.isEmpty()) continue;
+            models.add(new TeoModels.AiModelItem(id, firstNonEmpty(getString(obj, "label"), id)));
+        }
+        return models;
+    }
+
+    static String parseVisionModelSetting(String json) {
+        JsonObject root = parseObject(json);
+        if (root == null) return "";
+        JsonObject settings = getObject(root, "settings");
+        if (settings == null) settings = root;
+        return getString(settings, "vision_model");
+    }
+
+    static String buildVisionModelSettingPayload(String modelId) {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("vision_model", modelId == null ? "" : modelId.trim());
+        return GSON.toJson(payload);
+    }
+
+    static TeoModels.QuotaSummary parseQuotaResponse(String json) {
+        JsonObject root = parseObject(json);
+        if (root == null) {
+            return new TeoModels.QuotaSummary(false, "", "", null);
+        }
+        boolean available = getBoolean(root, "available", false);
+        String planTier = getString(root, "plan_tier");
+        String error = getString(root, "error");
+        List<TeoModels.QuotaPoolItem> pools = new ArrayList<>();
+        JsonArray poolsArr = getArray(root, "pools");
+        if (poolsArr != null) {
+            for (int i = 0; i < poolsArr.size(); i += 1) {
+                JsonElement el = poolsArr.get(i);
+                if (!el.isJsonObject()) continue;
+                JsonObject pObj = el.getAsJsonObject();
+                String pid = getString(pObj, "id");
+                String plabel = firstNonEmpty(getString(pObj, "label"), pid);
+                List<TeoModels.QuotaWindowItem> windows = new ArrayList<>();
+                JsonArray winArr = getArray(pObj, "windows");
+                if (winArr != null) {
+                    for (int j = 0; j < winArr.size(); j += 1) {
+                        JsonElement wEl = winArr.get(j);
+                        if (!wEl.isJsonObject()) continue;
+                        JsonObject wObj = wEl.getAsJsonObject();
+                        float pct = hasNonNull(wObj, "remaining_pct") ? wObj.get("remaining_pct").getAsFloat() : 0f;
+                        windows.add(new TeoModels.QuotaWindowItem(
+                            getString(wObj, "window"),
+                            firstNonEmpty(getString(wObj, "label"), getString(wObj, "window")),
+                            pct,
+                            getInt(wObj, "reset_in_seconds", 0)
+                        ));
+                    }
+                }
+                pools.add(new TeoModels.QuotaPoolItem(pid, plabel, windows));
+            }
+        }
+        return new TeoModels.QuotaSummary(available, planTier, error, pools);
     }
 
     private static JsonObject parseObject(String json) {

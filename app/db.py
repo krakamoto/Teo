@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS capture_jobs (
     lesson_date TEXT DEFAULT '',
     requested_title TEXT DEFAULT '',
     user_notes TEXT DEFAULT '',
+    model TEXT DEFAULT '',
     user_tags_json TEXT NOT NULL DEFAULT '[]',
     original_names_json TEXT NOT NULL DEFAULT '[]',
     source_files_json TEXT NOT NULL DEFAULT '[]',
@@ -476,6 +477,13 @@ def _ensure_lesson_sources_extracted_md_column(conn: sqlite3.Connection) -> None
         conn.execute("ALTER TABLE lesson_sources ADD COLUMN extracted_md TEXT NOT NULL DEFAULT ''")
 
 
+def _ensure_capture_jobs_model_column(conn: sqlite3.Connection) -> None:
+    """Safely add model column to existing capture_jobs tables."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(capture_jobs)").fetchall()}
+    if cols and "model" not in cols:
+        conn.execute("ALTER TABLE capture_jobs ADD COLUMN model TEXT DEFAULT ''")
+
+
 def init_db() -> None:
     """Create database schema, migrate INTEGER IDs to UUID if needed, and seed default settings."""
     with get_db() as conn:
@@ -489,6 +497,7 @@ def init_db() -> None:
         _ensure_course_notation_columns(conn)
         _ensure_settings_updated_at_column(conn)
         _ensure_lesson_sources_extracted_md_column(conn)
+        _ensure_capture_jobs_model_column(conn)
 
         defaults = {
             "vault_path": DEFAULT_VAULT_PATH,

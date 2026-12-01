@@ -1,12 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <style name="Theme.Teo" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#9B8CFF</item>
-        <item name="android:windowBackground">#121119</item>
-        <item name="android:statusBarColor">#121119</item>
-        <item name="android:navigationBarColor">#121119</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar" tools:targetApi="27">false</item>
+<resources>
+    <style name="Theme.Teo" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/teo_primary_dark</item>
+        <item name="colorOnPrimary">@color/teo_on_primary_dark</item>
+        <item name="colorPrimaryContainer">@color/teo_primary_container_dark</item>
+        <item name="colorOnPrimaryContainer">@color/teo_on_primary_container_dark</item>
+        <item name="colorSecondary">@color/teo_secondary_dark</item>
+        <item name="colorOnSecondary">@color/teo_on_secondary_dark</item>
+        <item name="colorSecondaryContainer">@color/teo_secondary_container_dark</item>
+        <item name="colorOnSecondaryContainer">@color/teo_on_secondary_container_dark</item>
+        <item name="android:colorBackground">@color/teo_background_dark</item>
+        <item name="colorSurface">@color/teo_surface_dark</item>
+        <item name="colorSurfaceContainer">@color/teo_surface_container_dark</item>
+        <item name="colorOnSurface">@color/teo_on_surface_dark</item>
+        <item name="colorOnSurfaceVariant">@color/teo_on_surface_variant_dark</item>
+        <item name="colorOutline">@color/teo_outline_dark</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 </resources>

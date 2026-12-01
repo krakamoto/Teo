@@ -807,7 +807,8 @@ class CaptureWorker:
             vault_raw = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
             vault_root = Path(vault_raw).expanduser().resolve()
             vision_model = (
-                get_setting(conn, "vision_model", config.DEFAULT_VISION_MODEL)
+                (job.get("model") or "").strip()
+                or get_setting(conn, "vision_model", config.DEFAULT_VISION_MODEL)
                 or config.DEFAULT_VISION_MODEL
             )
             auto_save = get_setting(conn, "auto_save_capture", "false").lower() == "true"

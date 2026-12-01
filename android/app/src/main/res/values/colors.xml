@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Deep-Space Observatory fallback palette (light) -->
+    <color name="teo_primary_light">#5B4BDB</color>
+    <color name="teo_on_primary_light">#FFFFFF</color>
+    <color name="teo_primary_container_light">#E5DEFF</color>
+    <color name="teo_on_primary_container_light">#1A0F5C</color>
+    <color name="teo_secondary_light">#5F5B71</color>
+    <color name="teo_on_secondary_light">#FFFFFF</color>
+    <color name="teo_secondary_container_light">#E5DFF9</color>
+    <color name="teo_on_secondary_container_light">#1C192B</color>
+    <color name="teo_background_light">#F7F5FC</color>
+    <color name="teo_surface_light">#F7F5FC</color>
+    <color name="teo_surface_container_light">#EEEBF8</color>
+    <color name="teo_on_surface_light">#1B1A24</color>
+    <color name="teo_on_surface_variant_light">#484554</color>
+    <color name="teo_outline_light">#797586</color>
+
+    <!-- Deep-Space Observatory fallback palette (dark) -->
+    <color name="teo_primary_dark">#9B8CFF</color>
+    <color name="teo_on_primary_dark">#24146B</color>
+    <color name="teo_primary_container_dark">#3C2CA3</color>
+    <color name="teo_on_primary_container_dark">#E5DEFF</color>
+    <color name="teo_secondary_dark">#C9C3DC</color>
+    <color name="teo_on_secondary_dark">#312E41</color>
+    <color name="teo_secondary_container_dark">#474459</color>
+    <color name="teo_on_secondary_container_dark">#E5DFF9</color>
+    <color name="teo_background_dark">#121119</color>
+    <color name="teo_surface_dark">#121119</color>
+    <color name="teo_surface_container_dark">#1D1B28</color>
+    <color name="teo_on_surface_dark">#E7E5F0</color>
+    <color name="teo_on_surface_variant_dark">#C9C4D4</color>
+    <color name="teo_outline_dark">#938E9F</color>
+</resources>

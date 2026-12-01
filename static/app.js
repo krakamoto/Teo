@@ -2932,6 +2932,20 @@ function populateCaptureCourseSelect() {
     sel.appendChild(opt);
   }
   loadCaptureLessonsForCourse(sel.value);
+
+  const modelSel = $("capture-model-select");
+  if (modelSel) {
+    const prevM = modelSel.value;
+    const defLabel = getSavedModel("vision_model");
+    modelSel.innerHTML = `<option value="">Predefinito del server (${escapeHtml(defLabel)})</option>`;
+    for (const m of state.models || []) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label;
+      if (m.id === prevM) opt.selected = true;
+      modelSel.appendChild(opt);
+    }
+  }
 }
 
 async function loadCaptureLessonsForCourse(courseId) {
@@ -3152,6 +3166,7 @@ async function submitCaptureUpload() {
   if ($("capture-title")?.value.trim()) fd.append("title", $("capture-title").value.trim());
   if ($("capture-tags")?.value.trim()) fd.append("tags", $("capture-tags").value.trim());
   if ($("capture-notes")?.value.trim()) fd.append("user_notes", $("capture-notes").value.trim());
+  if ($("capture-model-select")?.value) fd.append("model", $("capture-model-select").value);
 
   try {
     const res = await api("/api/uploads", { method: "POST", body: fd });

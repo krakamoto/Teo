@@ -1,8 +1,6 @@
 package it.teo.mobile;
 
 import android.Manifest;
-import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
@@ -28,9 +26,9 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -39,11 +37,28 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.app.AppCompatDelegate;
+
+import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.badge.BadgeDrawable;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.chip.Chip;
+import com.google.android.material.color.DynamicColors;
+import com.google.android.material.color.MaterialColors;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.textfield.MaterialAutoCompleteTextView;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
 
 import java.io.IOException;
 import java.text.SimpleDateFormat;
@@ -57,7 +72,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity {
+public class MainActivity extends AppCompatActivity {
     private static final String PREFS = "teo";
     private static final String DEFAULT_SERVER_URL = "http://10.0.2.2:8765";
     private static final String KEY_COURSES_JSON = "teo_courses_json";
@@ -65,6 +80,10 @@ public class MainActivity extends Activity {
     private static final String KEY_SELECTED_COURSE_NAME = "selected_course";
     private static final String KEY_HIDDEN_COURSES = "hidden_courses_json";
     private static final String KEY_LESSONS_CACHE_PREFIX = "lessons_cache_";
+    private static final String KEY_MODELS_CACHE = "teo_models_cache_json";
+    private static final String KEY_SERVER_VISION_MODEL = "server_vision_model";
+    private static final String KEY_UPLOAD_MODEL_OVERRIDE = "upload_model_override";
+    private static final String KEY_DYNAMIC_COLORS = "dynamic_colors";
 
     private static final int REQUEST_PICK_IMAGES = 4001;
     private static final int REQUEST_PICK_PDF = 4002;
@@ -98,24 +117,35 @@ public class MainActivity extends Activity {
     private ApiClient api;
     private FrameLayout tabContentFrame;
     private final List<View> tabViews = new ArrayList<>();
-    private LinearLayout[] tabItems;
-    private ImageView[] tabIcons;
-    private TextView[] tabLabels;
+    private MaterialToolbar topToolbar;
+    private BottomNavigationView bottomNav;
     private TextView topStatusView;
-    private TextView queueTabLabel;
+    private Chip topNetworkChip;
     private int currentTab = TAB_UPLOAD;
     private Uri cameraOutputUri;
 
     private EditText serverUrlInput;
     private EditText certPinInput;
     private EditText passwordInput;
-    private Spinner courseSpinner;
+    private MaterialAutoCompleteTextView courseDropdown;
     private ArrayAdapter<TeoModels.CourseItem> courseAdapter;
     private final List<TeoModels.CourseItem> courses = new ArrayList<>();
-    private Spinner lessonSpinner;
+    private int selectedCoursePos = 0;
+    private MaterialAutoCompleteTextView lessonDropdown;
     private ArrayAdapter<TeoModels.LessonItem> lessonAdapter;
     private final List<TeoModels.LessonItem> lessons = new ArrayList<>();
+    private int selectedLessonPos = 0;
     private String activeLessonCourseId = "";
+
+    private MaterialAutoCompleteTextView uploadModelDropdown;
+    private ArrayAdapter<TeoModels.AiModelItem> uploadModelAdapter;
+    private final List<TeoModels.AiModelItem> uploadModels = new ArrayList<>();
+    private String selectedUploadModelId = "";
+
+    private MaterialAutoCompleteTextView settingsModelDropdown;
+    private ArrayAdapter<TeoModels.AiModelItem> settingsModelAdapter;
+    private final List<TeoModels.AiModelItem> settingsModels = new ArrayList<>();
+    private String serverDefaultVisionModel = "";
 
     private EditText dateInput;
     private EditText titleInput;
@@ -123,11 +153,15 @@ public class MainActivity extends Activity {
     private EditText notesInput;
     private LinearLayout loginCard;
     private LinearLayout selectedContainer;
+    private TextView selectedCountBadge;
+    private LinearLayout quotaContainer;
+    private TextView quotaStatusView;
     private LinearLayout historyContainer;
     private TextView historyStatus;
+    private LinearProgressIndicator activityProgress;
     private TextView uploadStatus;
     private Button uploadButton;
-    private ProgressBar uploadProgress;
+    private LinearProgressIndicator uploadProgress;
     private LinearLayout networkPanel;
     private TextView networkStatusView;
     private CheckBox networkCompatibilityCheck;
@@ -138,7 +172,7 @@ public class MainActivity extends Activity {
     private LinearLayout queuePanel;
     private LinearLayout queueItemsContainer;
     private TextView queueStatusView;
-    private ProgressBar queueProgress;
+    private LinearProgressIndicator queueProgress;
     private Button queueRetryButton;
     private BroadcastReceiver queueReceiver;
     private ConnectivityManager connectivityManager;
@@ -159,8 +193,17 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String savedTheme = prefs.getString("theme_mode", "system");
-        if ("dark".equals(savedTheme)) setTheme(R.style.Theme_Teo_Dark);
-        else if ("light".equals(savedTheme)) setTheme(R.style.Theme_Teo_Light);
+        if ("dark".equals(savedTheme)) {
+            AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
+        } else if ("light".equals(savedTheme)) {
+            AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO);
+        } else {
+            AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM);
+        }
+        setTheme(R.style.Theme_Teo);
+        if (prefs.getBoolean(KEY_DYNAMIC_COLORS, true)) {
+            DynamicColors.applyToActivityIfAvailable(this);
+        }
         super.onCreate(savedInstanceState);
         applyPalette();
         api = new ApiClient(prefs.getString("server_url", DEFAULT_SERVER_URL));
@@ -168,6 +211,7 @@ public class MainActivity extends Activity {
         api.setCertificatePin(prefs.getString("server_cert_pin", ""));
         UploadQueueStore.requeueUploading(this);
         buildUi();
+        loadCachedModels();
         loadCourses();
         refreshQueueStatus();
         refreshNetworkStatus();
@@ -233,9 +277,15 @@ public class MainActivity extends Activity {
         TextView historyTitle = text("Attività", 26, TEXT, Typeface.BOLD);
         historyHeader.addView(historyTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button refresh = smallButton("Aggiorna");
-        refresh.setOnClickListener(view -> loadJobs(false));
+        refresh.setOnClickListener(view -> {
+            loadJobs(false);
+            loadQuota();
+        });
         historyHeader.addView(refresh);
         activityTab.addView(historyHeader);
+        activityTab.addView(quotaCard(), matchTop(dp(12)));
+        activityProgress = linearProgress();
+        activityTab.addView(activityProgress, matchTop(dp(8)));
         historyStatus = text("", 12, MUTED, Typeface.NORMAL);
         activityTab.addView(historyStatus, matchTop(dp(6)));
         historyContainer = new LinearLayout(this);
@@ -244,8 +294,9 @@ public class MainActivity extends Activity {
 
         LinearLayout settingsTab = createTabContent();
         settingsTab.addView(text("Impostazioni", 26, TEXT, Typeface.BOLD));
-        settingsTab.addView(text("Server, sicurezza della rete e accesso.", 13, MUTED, Typeface.NORMAL), matchTop(dp(4)));
-        settingsTab.addView(networkCard(), matchTop(dp(14)));
+        settingsTab.addView(text("Modello Vision, server, sicurezza della rete e aspetto.", 13, MUTED, Typeface.NORMAL), matchTop(dp(4)));
+        settingsTab.addView(modelSettingsCard(), matchTop(dp(14)));
+        settingsTab.addView(networkCard(), matchTop(dp(12)));
         settingsTab.addView(serverCard(), matchTop(dp(12)));
         settingsTab.addView(tlsCard(), matchTop(dp(12)));
         loginCard = loginCard();
@@ -259,39 +310,57 @@ public class MainActivity extends Activity {
         selectTab(TAB_UPLOAD);
     }
 
-    private LinearLayout buildTopBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(18), dp(12), dp(10), dp(8));
-        bar.setBackgroundColor(BG);
+    private View buildTopBar() {
+        LinearLayout wrapper = new LinearLayout(this);
+        wrapper.setOrientation(LinearLayout.VERTICAL);
+        wrapper.setBackgroundColor(SURFACE);
 
-        TextView mark = text("T", 19, ON_PRIMARY, Typeface.BOLD);
-        mark.setGravity(Gravity.CENTER);
-        GradientDrawable markBg = new GradientDrawable();
-        markBg.setColor(PRIMARY);
-        markBg.setCornerRadius(dp(13));
-        mark.setBackground(markBg);
-        bar.addView(mark, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        topToolbar = new MaterialToolbar(this);
+        topToolbar.setBackgroundColor(SURFACE);
+        topToolbar.setTitle("Teo");
+        topToolbar.setTitleTextColor(TEXT);
+        topToolbar.setSubtitle("Material 3 · Studio & Appunti");
+        topToolbar.setSubtitleTextColor(MUTED);
 
-        LinearLayout titles = new LinearLayout(this);
-        titles.setOrientation(LinearLayout.VERTICAL);
-        titles.setPadding(dp(11), 0, 0, 0);
-        TextView title = text("Teo", 20, TEXT, Typeface.BOLD);
-        topStatusView = text("Verifica rete…", 11, MUTED, Typeface.NORMAL);
-        titles.addView(title);
-        titles.addView(topStatusView);
-        bar.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        MenuItem settingsItem = topToolbar.getMenu().add(0, 1001, 0, "Impostazioni");
+        settingsItem.setIcon(R.drawable.ic_settings);
+        settingsItem.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        settingsItem.setContentDescription("Apri impostazioni");
+        topToolbar.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == 1001) {
+                selectTab(TAB_SETTINGS);
+                return true;
+            }
+            return false;
+        });
+        wrapper.addView(topToolbar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        ImageView settings = new ImageView(this);
-        settings.setImageResource(R.drawable.ic_settings);
-        settings.setColorFilter(TEXT);
-        settings.setContentDescription("Apri impostazioni");
-        settings.setPadding(dp(10), dp(10), dp(10), dp(10));
-        settings.setBackgroundColor(Color.TRANSPARENT);
-        settings.setOnClickListener(view -> selectTab(TAB_SETTINGS));
-        bar.addView(settings, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        return bar;
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setPadding(dp(16), 0, dp(16), dp(10));
+
+        topNetworkChip = new Chip(this);
+        topNetworkChip.setText("Verifica rete…");
+        topNetworkChip.setClickable(true);
+        topNetworkChip.setCheckable(false);
+        topNetworkChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        topNetworkChip.setChipBackgroundColor(ColorStateList.valueOf(SURFACE_ALT));
+        topNetworkChip.setTextColor(TEXT);
+        topNetworkChip.setChipStrokeWidth(dp(1));
+        topNetworkChip.setChipStrokeColor(ColorStateList.valueOf(BORDER));
+        topNetworkChip.setOnClickListener(v -> selectTab(TAB_SETTINGS));
+        statusRow.addView(topNetworkChip, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        topStatusView = text("", 11, MUTED, Typeface.NORMAL);
+        topStatusView.setPadding(dp(10), 0, 0, 0);
+        statusRow.addView(topStatusView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        wrapper.addView(statusRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(BORDER);
+        wrapper.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        return wrapper;
     }
 
     private LinearLayout createTabContent() {
@@ -300,54 +369,27 @@ public class MainActivity extends Activity {
         scroll.setBackgroundColor(BG);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(18), dp(12), dp(18), dp(28));
+        content.setPadding(dp(16), dp(14), dp(16), dp(28));
         scroll.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         tabContentFrame.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         tabViews.add(scroll);
         return content;
     }
 
-    private LinearLayout buildBottomNavigation() {
-        LinearLayout nav = new LinearLayout(this);
-        nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.setGravity(Gravity.CENTER);
-        nav.setPadding(dp(8), dp(5), dp(8), dp(7));
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(SURFACE);
-        background.setStroke(dp(1), BORDER);
-        nav.setBackground(background);
-
-        tabItems = new LinearLayout[4];
-        tabIcons = new ImageView[4];
-        tabLabels = new TextView[4];
-        tabItems[0] = addTabItem(nav, R.drawable.ic_upload, "Carica", TAB_UPLOAD);
-        tabItems[1] = addTabItem(nav, R.drawable.ic_queue, "Coda", TAB_QUEUE);
-        tabItems[2] = addTabItem(nav, R.drawable.ic_activity, "Attività", TAB_ACTIVITY);
-        tabItems[3] = addTabItem(nav, R.drawable.ic_settings, "Impostazioni", TAB_SETTINGS);
-        queueTabLabel = tabLabels[TAB_QUEUE];
-        return nav;
-    }
-
-    private LinearLayout addTabItem(LinearLayout parent, int iconRes, String label, int index) {
-        LinearLayout item = new LinearLayout(this);
-        item.setOrientation(LinearLayout.VERTICAL);
-        item.setGravity(Gravity.CENTER);
-        item.setPadding(dp(4), dp(7), dp(4), dp(5));
-        item.setClickable(true);
-        item.setFocusable(true);
-        item.setContentDescription(label);
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(iconRes);
-        icon.setColorFilter(MUTED);
-        item.addView(icon, new LinearLayout.LayoutParams(dp(23), dp(23)));
-        TextView textLabel = text(label, 10, MUTED, Typeface.BOLD);
-        textLabel.setGravity(Gravity.CENTER);
-        item.addView(textLabel);
-        item.setOnClickListener(view -> selectTab(index));
-        parent.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        tabIcons[index] = icon;
-        tabLabels[index] = textLabel;
-        return item;
+    private View buildBottomNavigation() {
+        bottomNav = new BottomNavigationView(this);
+        bottomNav.setBackgroundColor(SURFACE);
+        bottomNav.inflateMenu(R.menu.bottom_nav_menu);
+        bottomNav.setLabelVisibilityMode(BottomNavigationView.LABEL_VISIBILITY_LABELED);
+        bottomNav.setOnItemSelectedListener(item -> {
+            int id = item.getItemId();
+            if (id == R.id.nav_upload) selectTab(TAB_UPLOAD);
+            else if (id == R.id.nav_queue) selectTab(TAB_QUEUE);
+            else if (id == R.id.nav_activity) selectTab(TAB_ACTIVITY);
+            else if (id == R.id.nav_settings) selectTab(TAB_SETTINGS);
+            return true;
+        });
+        return bottomNav;
     }
 
     private void selectTab(int index) {
@@ -355,11 +397,17 @@ public class MainActivity extends Activity {
         currentTab = index;
         for (int i = 0; i < tabViews.size(); i += 1) {
             tabViews.get(i).setVisibility(i == index ? View.VISIBLE : View.GONE);
-            int color = i == index ? PRIMARY : MUTED;
-            if (tabIcons[i] != null) tabIcons[i].setColorFilter(color);
-            if (tabLabels[i] != null) tabLabels[i].setTextColor(color);
         }
-        if (index == TAB_ACTIVITY) loadJobs(true);
+        if (bottomNav != null) {
+            int[] menuIds = {R.id.nav_upload, R.id.nav_queue, R.id.nav_activity, R.id.nav_settings};
+            if (bottomNav.getSelectedItemId() != menuIds[index]) {
+                bottomNav.setSelectedItemId(menuIds[index]);
+            }
+        }
+        if (index == TAB_ACTIVITY) {
+            loadJobs(true);
+            loadQuota();
+        }
         if (index == TAB_SETTINGS) refreshNetworkStatus();
         if (index == TAB_QUEUE) refreshQueueStatus();
     }
@@ -373,34 +421,25 @@ public class MainActivity extends Activity {
     }
 
     private void applyPalette() {
-        if (isDarkMode()) {
-            BG = Color.rgb(18, 17, 25);
-            SURFACE = Color.rgb(29, 26, 39);
-            SURFACE_ALT = Color.rgb(39, 35, 52);
-            INPUT_BG = Color.rgb(34, 30, 45);
-            TEXT = Color.rgb(244, 241, 255);
-            MUTED = Color.rgb(181, 175, 201);
-            PRIMARY = Color.rgb(155, 140, 255);
-            PRIMARY_DARK = Color.rgb(184, 172, 255);
+        boolean dark = isDarkMode();
+        BG = MaterialColors.getColor(this, android.R.attr.colorBackground, dark ? Color.rgb(18, 17, 25) : Color.rgb(247, 245, 252));
+        SURFACE = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurface, dark ? Color.rgb(29, 26, 39) : Color.WHITE);
+        SURFACE_ALT = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceContainer, dark ? Color.rgb(39, 35, 52) : Color.rgb(238, 235, 248));
+        INPUT_BG = SURFACE_ALT;
+        TEXT = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface, dark ? Color.rgb(244, 241, 255) : Color.rgb(23, 21, 42));
+        MUTED = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, dark ? Color.rgb(181, 175, 201) : Color.rgb(104, 100, 126));
+        PRIMARY = MaterialColors.getColor(this, com.google.android.material.R.attr.colorPrimary, dark ? Color.rgb(155, 140, 255) : Color.rgb(91, 75, 219));
+        PRIMARY_DARK = PRIMARY;
+        ON_PRIMARY = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnPrimary, dark ? Color.rgb(20, 16, 32) : Color.WHITE);
+        BORDER = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOutline, dark ? Color.argb(60, 255, 255, 255) : Color.argb(40, 36, 30, 80));
+        if (dark) {
             SUCCESS = Color.rgb(94, 212, 168);
             WARNING = Color.rgb(255, 199, 102);
             DANGER = Color.rgb(255, 143, 163);
-            BORDER = Color.argb(45, 255, 255, 255);
-            ON_PRIMARY = Color.rgb(20, 16, 32);
         } else {
-            BG = Color.rgb(247, 245, 252);
-            SURFACE = Color.WHITE;
-            SURFACE_ALT = Color.rgb(242, 240, 250);
-            INPUT_BG = Color.rgb(252, 251, 255);
-            TEXT = Color.rgb(23, 21, 42);
-            MUTED = Color.rgb(104, 100, 126);
-            PRIMARY = Color.rgb(91, 75, 219);
-            PRIMARY_DARK = Color.rgb(68, 54, 184);
             SUCCESS = Color.rgb(17, 122, 85);
             WARNING = Color.rgb(162, 100, 0);
             DANGER = Color.rgb(179, 52, 79);
-            BORDER = Color.argb(24, 36, 30, 80);
-            ON_PRIMARY = Color.WHITE;
         }
     }
 
@@ -428,7 +467,7 @@ public class MainActivity extends Activity {
 
     private View themeCard() {
         LinearLayout card = card();
-        card.addView(text("Aspetto", 17, TEXT, Typeface.BOLD));
+        card.addView(text("Aspetto Material 3", 17, TEXT, Typeface.BOLD));
         String mode = prefs.getString("theme_mode", "system");
         String label = "system".equals(mode) ? "Segue il sistema" : ("dark".equals(mode) ? "Tema scuro" : "Tema chiaro");
         TextView current = text("Tema attuale: " + label, 12, MUTED, Typeface.NORMAL);
@@ -438,7 +477,7 @@ public class MainActivity extends Activity {
             String[] themes = {"Segui il sistema", "Chiaro", "Scuro"};
             String[] values = {"system", "light", "dark"};
             int selected = "dark".equals(mode) ? 2 : ("light".equals(mode) ? 1 : 0);
-            new AlertDialog.Builder(this)
+            new MaterialAlertDialogBuilder(this)
                 .setTitle("Tema dell'app")
                 .setSingleChoiceItems(themes, selected, (dialog, which) -> {
                     prefs.edit().putString("theme_mode", values[which]).apply();
@@ -449,13 +488,68 @@ public class MainActivity extends Activity {
                 .show();
         });
         card.addView(change, matchTop(dp(10)));
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            MaterialSwitch dynamicSwitch = new MaterialSwitch(this);
+            dynamicSwitch.setText("Colori dinamici Material You");
+            dynamicSwitch.setTextColor(TEXT);
+            dynamicSwitch.setChecked(prefs.getBoolean(KEY_DYNAMIC_COLORS, true));
+            dynamicSwitch.setOnCheckedChangeListener((btn, checked) -> {
+                prefs.edit().putBoolean(KEY_DYNAMIC_COLORS, checked).apply();
+                recreate();
+            });
+            card.addView(dynamicSwitch, matchTop(dp(10)));
+        }
         return card;
     }
 
     private View infoCard() {
         LinearLayout card = card();
         card.addView(text("Informazioni", 17, TEXT, Typeface.BOLD));
-        card.addView(text("Teo 1.0 · pronto per Android 17\nLe foto vengono compresse sul telefono. Il server viene contattato solo su reti fidate, VPN o emulatore locale.", 12, MUTED, Typeface.NORMAL), matchTop(dp(6)));
+        card.addView(text("Teo v2.2.0 · Material 3\nLe foto vengono compresse sul telefono. Il server viene contattato solo su reti fidate, VPN o emulatore locale.", 12, MUTED, Typeface.NORMAL), matchTop(dp(6)));
+        return card;
+    }
+
+    private View modelSettingsCard() {
+        LinearLayout card = card();
+        card.addView(text("Modello Vision AI predefinito", 17, TEXT, Typeface.BOLD));
+        card.addView(text("Imposta il modello predefinito usato dal server Teo quando acquisisci foto o PDF.", 12, MUTED, Typeface.NORMAL), matchTop(dp(4)));
+
+        settingsModelDropdown = exposedDropdown();
+        settingsModelAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, settingsModels);
+        settingsModelDropdown.setAdapter(settingsModelAdapter);
+        settingsModelDropdown.setOnItemClickListener((parent, view, position, id) -> {
+            if (position >= 0 && position < settingsModels.size()) {
+                TeoModels.AiModelItem chosen = settingsModels.get(position);
+                if (!chosen.id.isEmpty()) {
+                    saveDefaultVisionModel(chosen.id);
+                }
+            }
+        });
+        card.addView(dropdownContainer("Modello Vision predefinito", settingsModelDropdown), matchTop(dp(12)));
+
+        Button refreshModels = secondaryButton("Aggiorna elenco modelli");
+        refreshModels.setOnClickListener(v -> fetchModelsAndSettings(true));
+        card.addView(refreshModels, matchTop(dp(10)));
+        return card;
+    }
+
+    private View quotaCard() {
+        LinearLayout card = card();
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(text("Quota Google AI", 17, TEXT, Typeface.BOLD), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button refreshQuotaBtn = smallButton("Aggiorna");
+        refreshQuotaBtn.setOnClickListener(v -> loadQuota());
+        hdr.addView(refreshQuotaBtn);
+        card.addView(hdr);
+
+        quotaStatusView = text("Caricamento quota…", 12, MUTED, Typeface.NORMAL);
+        card.addView(quotaStatusView, matchTop(dp(4)));
+        quotaContainer = new LinearLayout(this);
+        quotaContainer.setOrientation(LinearLayout.VERTICAL);
+        card.addView(quotaContainer, matchTop(dp(8)));
         return card;
     }
 
@@ -521,9 +615,9 @@ public class MainActivity extends Activity {
         reviewRow.setOrientation(LinearLayout.HORIZONTAL);
         reviewRow.setGravity(Gravity.CENTER_VERTICAL);
         reviewRow.setPadding(0, dp(6), 0, 0);
-        TextView reviewHint = text("Tocca una miniatura per riordinare o rimuovere.", 11, MUTED, Typeface.NORMAL);
-        reviewRow.addView(reviewHint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button reviewImages = smallButton("Rivedi");
+        selectedCountBadge = text("0 file selezionati", 11, MUTED, Typeface.BOLD);
+        reviewRow.addView(selectedCountBadge, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button reviewImages = smallButton("Rivedi ordine");
         reviewImages.setOnClickListener(view -> showReviewImagesDialog());
         reviewRow.addView(reviewImages);
         card.addView(reviewRow);
@@ -531,34 +625,17 @@ public class MainActivity extends Activity {
 
         LinearLayout courseField = new LinearLayout(this);
         courseField.setOrientation(LinearLayout.VERTICAL);
-        courseField.addView(text("Corso", 12, MUTED, Typeface.BOLD));
         LinearLayout courseRow = new LinearLayout(this);
         courseRow.setOrientation(LinearLayout.HORIZONTAL);
         courseRow.setGravity(Gravity.CENTER_VERTICAL);
-        courseSpinner = new Spinner(this);
-        courseAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, courses);
-        courseAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        courseSpinner.setAdapter(courseAdapter);
-        courseSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                TeoModels.CourseItem selected = getSelectedCourseItem();
-                String selectedId = selected == null ? "" : selected.id;
-                String selectedName = selected == null || selected.isPlaceholder() ? "" : selected.name;
-                prefs.edit()
-                    .putString(KEY_SELECTED_COURSE_ID, selectedId)
-                    .putString(KEY_SELECTED_COURSE_NAME, selectedName)
-                    .apply();
-                onCourseChanged(selected);
-            }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-            }
+        courseDropdown = exposedDropdown();
+        courseAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, courses);
+        courseDropdown.setAdapter(courseAdapter);
+        courseDropdown.setOnItemClickListener((parent, view, position, id) -> {
+            setCourseSelection(position);
         });
-        courseRow.addView(courseSpinner, weighted());
+        courseRow.addView(dropdownContainer("Corso", courseDropdown), weighted());
         Button addCourse = secondaryButton("+ Corso");
-        addCourse.setMinHeight(dp(42));
         addCourse.setOnClickListener(view -> showCreateCourseDialog());
         LinearLayout.LayoutParams addCourseParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         addCourseParams.setMarginStart(dp(8));
@@ -568,19 +645,29 @@ public class MainActivity extends Activity {
         manageCourseParams.setMarginStart(dp(6));
         manageCourses.setOnClickListener(view -> showManageCoursesDialog());
         courseRow.addView(manageCourses, manageCourseParams);
-        courseField.addView(courseRow, matchTop(dp(6)));
+        courseField.addView(courseRow, matchTop(dp(4)));
         card.addView(courseField, matchTop(dp(12)));
 
-        LinearLayout lessonField = new LinearLayout(this);
-        lessonField.setOrientation(LinearLayout.VERTICAL);
-        lessonField.addView(text("Lezione specifica", 12, MUTED, Typeface.BOLD));
-        lessonSpinner = new Spinner(this);
+        lessonDropdown = exposedDropdown();
         lessons.add(TeoModels.LessonItem.automaticNew());
-        lessonAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, lessons);
-        lessonAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        lessonSpinner.setAdapter(lessonAdapter);
-        lessonField.addView(lessonSpinner, matchTop(dp(6)));
-        card.addView(lessonField, matchTop(dp(10)));
+        lessonAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, lessons);
+        lessonDropdown.setAdapter(lessonAdapter);
+        lessonDropdown.setText(lessons.get(0).displayLabel(), false);
+        lessonDropdown.setOnItemClickListener((parent, view, position, id) -> {
+            selectedLessonPos = position;
+        });
+        card.addView(dropdownContainer("Lezione specifica", lessonDropdown), matchTop(dp(10)));
+
+        uploadModelDropdown = exposedDropdown();
+        uploadModelAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, uploadModels);
+        uploadModelDropdown.setAdapter(uploadModelAdapter);
+        uploadModelDropdown.setOnItemClickListener((parent, view, position, id) -> {
+            if (position >= 0 && position < uploadModels.size()) {
+                selectedUploadModelId = uploadModels.get(position).id;
+                prefs.edit().putString(KEY_UPLOAD_MODEL_OVERRIDE, selectedUploadModelId).apply();
+            }
+        });
+        card.addView(dropdownContainer("Modello AI per questo caricamento", uploadModelDropdown), matchTop(dp(10)));
 
         dateInput = editText("AAAA-MM-GG (facoltativa)", InputType.TYPE_CLASS_DATETIME);
         dateInput.setFocusable(false);
@@ -599,16 +686,12 @@ public class MainActivity extends Activity {
         notesInput.setGravity(Gravity.TOP);
         card.addView(field("Istruzioni per l'AI", notesInput), matchTop(dp(10)));
 
-        LinearLayout actionRow = new LinearLayout(this);
-        actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        uploadProgress = linearProgress();
+        card.addView(uploadProgress, matchTop(dp(12)));
+
         uploadButton = primaryButton("Metti in coda");
         uploadButton.setOnClickListener(view -> uploadNotes());
-        actionRow.addView(uploadButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        uploadProgress = new ProgressBar(this);
-        uploadProgress.setVisibility(View.GONE);
-        actionRow.addView(uploadProgress, new LinearLayout.LayoutParams(dp(34), dp(34)));
-        card.addView(actionRow, matchTop(dp(16)));
+        card.addView(uploadButton, matchTop(dp(10)));
 
         uploadStatus = text("Foto e PDF vengono salvati nella coda locale. I PDF vengono divisi automaticamente in parti prima dell'analisi AI.", 12, MUTED, Typeface.NORMAL);
         card.addView(uploadStatus, matchTop(dp(6)));
@@ -622,6 +705,9 @@ public class MainActivity extends Activity {
 
     private void renderSelectedFiles() {
         if (selectedContainer == null) return;
+        if (selectedCountBadge != null) {
+            selectedCountBadge.setText(selectedFiles.size() + (selectedFiles.size() == 1 ? " file selezionato" : " file selezionati"));
+        }
         selectedContainer.removeAllViews();
         if (selectedFiles.isEmpty()) {
             TextView empty = text("Nessun file selezionato.", 12, MUTED, Typeface.NORMAL);
@@ -632,44 +718,89 @@ public class MainActivity extends Activity {
 
         for (int index = 0; index < selectedFiles.size(); index++) {
             UploadPart part = selectedFiles.get(index);
-            FrameLayout frame = new FrameLayout(this);
-            LinearLayout.LayoutParams frameParams = new LinearLayout.LayoutParams(dp(88), dp(88));
-            if (index > 0) frameParams.setMarginStart(dp(8));
-            frame.setLayoutParams(frameParams);
+            final int pos = index;
+            MaterialCardView cardWrap = new MaterialCardView(this);
+            cardWrap.setRadius(dp(14));
+            cardWrap.setStrokeWidth(dp(1));
+            cardWrap.setStrokeColor(BORDER);
+            cardWrap.setCardBackgroundColor(SURFACE_ALT);
+            cardWrap.setCardElevation(0);
+            LinearLayout.LayoutParams wrapParams = new LinearLayout.LayoutParams(dp(100), ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (index > 0) wrapParams.setMarginStart(dp(8));
+            cardWrap.setLayoutParams(wrapParams);
 
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+
+            FrameLayout frame = new FrameLayout(this);
             if (isPdf(part)) {
                 TextView pdf = text("PDF", 13, DANGER, Typeface.BOLD);
                 pdf.setGravity(Gravity.CENTER);
                 pdf.setBackgroundColor(SURFACE_ALT);
                 pdf.setContentDescription("PDF " + (index + 1));
                 pdf.setOnClickListener(view -> showReviewImagesDialog());
-                frame.addView(pdf, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                frame.addView(pdf, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(88)));
             } else {
                 ImageView image = new ImageView(this);
                 image.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 image.setBackgroundColor(SURFACE_ALT);
                 image.setContentDescription("Anteprima " + (index + 1));
                 image.setOnClickListener(view -> showReviewImagesDialog());
-                ThumbnailLoader.load(this, part.uri, dp(88), image);
-                frame.addView(image, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ThumbnailLoader.load(this, part.uri, dp(100), image);
+                frame.addView(image, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(88)));
             }
 
-            TextView remove = text("×", 18, ON_PRIMARY, Typeface.BOLD);
+            TextView idxBadge = badge(String.valueOf(index + 1), ON_PRIMARY, withAlpha(PRIMARY, 220));
+            FrameLayout.LayoutParams idxParams = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+            idxParams.setMargins(dp(4), dp(4), 0, 0);
+            frame.addView(idxBadge, idxParams);
+
+            TextView remove = text("×", 16, ON_PRIMARY, Typeface.BOLD);
             remove.setGravity(Gravity.CENTER);
             GradientDrawable removeBg = new GradientDrawable();
-            removeBg.setColor(Color.argb(190, 20, 16, 45));
+            removeBg.setColor(Color.argb(200, 20, 16, 45));
             removeBg.setCornerRadius(dp(12));
             remove.setBackground(removeBg);
             FrameLayout.LayoutParams removeParams = new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.TOP | Gravity.END);
             removeParams.setMargins(0, dp(4), dp(4), 0);
-            final int removeIndex = index;
             remove.setContentDescription("Rimuovi file " + (index + 1));
             remove.setOnClickListener(view -> {
-                selectedFiles.remove(removeIndex);
+                selectedFiles.remove(pos);
                 renderSelectedFiles();
             });
             frame.addView(remove, removeParams);
-            selectedContainer.addView(frame);
+            col.addView(frame);
+
+            LinearLayout moveRow = new LinearLayout(this);
+            moveRow.setOrientation(LinearLayout.HORIZONTAL);
+            moveRow.setGravity(Gravity.CENTER);
+            moveRow.setPadding(dp(2), dp(2), dp(2), dp(2));
+            TextView leftBtn = text("◀", 12, index > 0 ? PRIMARY : MUTED, Typeface.BOLD);
+            leftBtn.setGravity(Gravity.CENTER);
+            leftBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+            leftBtn.setEnabled(index > 0);
+            leftBtn.setOnClickListener(v -> {
+                if (pos > 0) {
+                    Collections.swap(selectedFiles, pos, pos - 1);
+                    renderSelectedFiles();
+                }
+            });
+            TextView rightBtn = text("▶", 12, index < selectedFiles.size() - 1 ? PRIMARY : MUTED, Typeface.BOLD);
+            rightBtn.setGravity(Gravity.CENTER);
+            rightBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+            rightBtn.setEnabled(index < selectedFiles.size() - 1);
+            rightBtn.setOnClickListener(v -> {
+                if (pos < selectedFiles.size() - 1) {
+                    Collections.swap(selectedFiles, pos, pos + 1);
+                    renderSelectedFiles();
+                }
+            });
+            moveRow.addView(leftBtn, weighted());
+            moveRow.addView(rightBtn, weighted());
+            col.addView(moveRow);
+
+            cardWrap.addView(col);
+            selectedContainer.addView(cardWrap);
         }
     }
 
@@ -686,12 +817,27 @@ public class MainActivity extends Activity {
         String selectedId = prefs.getString(KEY_SELECTED_COURSE_ID, "");
         String selectedName = prefs.getString(KEY_SELECTED_COURSE_NAME, "");
         int index = findCourseIndex(selectedId, selectedName);
-        if (index > 0 && courseSpinner != null) {
-            courseSpinner.setSelection(index);
-            onCourseChanged(courses.get(index));
+        if (index > 0) {
+            setCourseSelection(index);
         } else {
-            resetLessonsList(Collections.emptyList());
+            setCourseSelection(0);
         }
+    }
+
+    private void setCourseSelection(int position) {
+        if (position < 0 || position >= courses.size()) position = 0;
+        selectedCoursePos = position;
+        TeoModels.CourseItem selected = courses.get(position);
+        if (courseDropdown != null) {
+            courseDropdown.setText(selected.name, false);
+        }
+        String selectedId = selected.isPlaceholder() ? "" : selected.id;
+        String selectedName = selected.isPlaceholder() ? "" : selected.name;
+        prefs.edit()
+            .putString(KEY_SELECTED_COURSE_ID, selectedId)
+            .putString(KEY_SELECTED_COURSE_NAME, selectedName)
+            .apply();
+        onCourseChanged(selected.isPlaceholder() ? null : selected);
     }
 
     private void saveCourses() {
@@ -714,19 +860,23 @@ public class MainActivity extends Activity {
     }
 
     private TeoModels.CourseItem getSelectedCourseItem() {
-        if (courseSpinner == null) return null;
-        Object selected = courseSpinner.getSelectedItem();
-        if (!(selected instanceof TeoModels.CourseItem)) return null;
-        TeoModels.CourseItem item = (TeoModels.CourseItem) selected;
+        if (selectedCoursePos < 0 || selectedCoursePos >= courses.size()) return null;
+        TeoModels.CourseItem item = courses.get(selectedCoursePos);
         return item.isPlaceholder() ? null : item;
     }
 
     private TeoModels.LessonItem getSelectedLessonItem() {
-        if (lessonSpinner == null) return null;
-        Object selected = lessonSpinner.getSelectedItem();
-        if (!(selected instanceof TeoModels.LessonItem)) return null;
-        TeoModels.LessonItem item = (TeoModels.LessonItem) selected;
+        if (selectedLessonPos < 0 || selectedLessonPos >= lessons.size()) return null;
+        TeoModels.LessonItem item = lessons.get(selectedLessonPos);
         return item.isAutomaticNew() ? null : item;
+    }
+
+    private void setLessonSelection(int position) {
+        if (position < 0 || position >= lessons.size()) position = 0;
+        selectedLessonPos = position;
+        if (lessonDropdown != null && !lessons.isEmpty()) {
+            lessonDropdown.setText(lessons.get(position).displayLabel(), false);
+        }
     }
 
     private void onCourseChanged(TeoModels.CourseItem selected) {
@@ -757,7 +907,7 @@ public class MainActivity extends Activity {
             }
         }
         if (lessonAdapter != null) lessonAdapter.notifyDataSetChanged();
-        if (lessonSpinner != null) lessonSpinner.setSelection(0);
+        setLessonSelection(0);
     }
 
     private void fetchCourseLessons(String courseId) {
@@ -775,10 +925,10 @@ public class MainActivity extends Activity {
                         TeoModels.LessonItem currentLesson = getSelectedLessonItem();
                         if (currentLesson != null) previouslySelectedLessonId = currentLesson.id;
                         resetLessonsList(fetched);
-                        if (!previouslySelectedLessonId.isEmpty() && lessonSpinner != null) {
+                        if (!previouslySelectedLessonId.isEmpty()) {
                             for (int i = 0; i < lessons.size(); i += 1) {
                                 if (previouslySelectedLessonId.equals(lessons.get(i).id)) {
-                                    lessonSpinner.setSelection(i);
+                                    setLessonSelection(i);
                                     break;
                                 }
                             }
@@ -798,7 +948,7 @@ public class MainActivity extends Activity {
         }
         int existing = findCourseIndex("", clean);
         if (existing > 0) {
-            courseSpinner.setSelection(existing);
+            setCourseSelection(existing);
             toast("Corso selezionato: " + courses.get(existing).name);
             return;
         }
@@ -837,19 +987,14 @@ public class MainActivity extends Activity {
         }
         courseAdapter.notifyDataSetChanged();
         saveCourses();
-        courseSpinner.setSelection(idx);
-        prefs.edit()
-            .putString(KEY_SELECTED_COURSE_ID, course.id)
-            .putString(KEY_SELECTED_COURSE_NAME, course.name)
-            .apply();
-        onCourseChanged(course);
+        setCourseSelection(idx);
         toast(message);
     }
 
     private void showCreateCourseDialog() {
         EditText input = editText("Es. Meccanica del volo", InputType.TYPE_CLASS_TEXT);
         input.setPadding(dp(14), dp(10), dp(14), dp(10));
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Nuovo corso")
             .setMessage("Se sei connesso a Teo il corso verrà creato sul server; altrimenti resterà salvato localmente sul telefono.")
             .setView(input)
@@ -897,9 +1042,9 @@ public class MainActivity extends Activity {
             saveCourses();
         }
         int index = findCourseIndex(selectedId, selectedName);
-        if (index > 0 && courseSpinner != null) {
-            if (courseSpinner.getSelectedItemPosition() != index) {
-                courseSpinner.setSelection(index);
+        if (index > 0) {
+            if (selectedCoursePos != index) {
+                setCourseSelection(index);
             }
             TeoModels.CourseItem current = courses.get(index);
             if (!current.id.isEmpty()) {
@@ -958,15 +1103,20 @@ public class MainActivity extends Activity {
         boolean localNetwork = TrustedNetworkManager.hasLocalNetworkPermission(this);
         boolean locationEnabled = TrustedNetworkManager.isLocationEnabled(this);
         String label = TrustedNetworkManager.currentNetworkLabel(this);
-        if (topStatusView != null) {
-            boolean trusted = TrustedNetworkManager.isOnVpn(this) || TrustedNetworkManager.isCurrentNetworkTrusted(this);
-            if (TrustedNetworkManager.isCompatibilityMode(this)) {
-                topStatusView.setText("Compatibilità rete attiva");
-                topStatusView.setTextColor(WARNING);
+        boolean trusted = TrustedNetworkManager.isOnVpn(this) || TrustedNetworkManager.isCurrentNetworkTrusted(this);
+        boolean compat = TrustedNetworkManager.isCompatibilityMode(this);
+        if (topNetworkChip != null) {
+            if (compat) {
+                topNetworkChip.setText("Compatibilità rete");
+                topNetworkChip.setTextColor(WARNING);
             } else {
-                topStatusView.setText(trusted ? "Rete sicura" : "Rete non autorizzata");
-                topStatusView.setTextColor(trusted ? SUCCESS : WARNING);
+                topNetworkChip.setText(trusted ? "Rete sicura" : "Rete non autorizzata");
+                topNetworkChip.setTextColor(trusted ? SUCCESS : WARNING);
             }
+        }
+        if (topStatusView != null) {
+            topStatusView.setText(api != null ? api.getBaseUrl() : "");
+            topStatusView.setTextColor(MUTED);
         }
         networkStatusView.setText("Rete attuale: " + label
             + "\nPermesso posizione precisa: " + (fineLocation ? "sì" : "no")
@@ -1070,9 +1220,9 @@ public class MainActivity extends Activity {
             return;
         }
         String[] items = labels.toArray(new String[0]);
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Reti fidate")
-            .setItems(items, (dialog, which) -> new AlertDialog.Builder(this)
+            .setItems(items, (dialog, which) -> new MaterialAlertDialogBuilder(this)
                 .setTitle("Rimuovere questa fiducia?")
                 .setMessage(items[which])
                 .setNegativeButton("Annulla", null)
@@ -1147,15 +1297,10 @@ public class MainActivity extends Activity {
         queuePanel.addView(text("Coda di caricamento", 20, TEXT, Typeface.BOLD));
         queuePanel.addView(text("Le foto restano sul telefono e vengono inviate automaticamente quando la rete e il server sono disponibili.", 12, MUTED, Typeface.NORMAL), matchTop(dp(4)));
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
         queueStatusView = text("Nessun caricamento in sospeso.", 13, MUTED, Typeface.NORMAL);
-        row.addView(queueStatusView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        queueProgress = new ProgressBar(this);
-        queueProgress.setVisibility(View.GONE);
-        row.addView(queueProgress, new LinearLayout.LayoutParams(dp(32), dp(32)));
-        queuePanel.addView(row, matchTop(dp(10)));
+        queuePanel.addView(queueStatusView, matchTop(dp(10)));
+        queueProgress = linearProgress();
+        queuePanel.addView(queueProgress, matchTop(dp(8)));
         queueItemsContainer = new LinearLayout(this);
         queueItemsContainer.setOrientation(LinearLayout.VERTICAL);
         queuePanel.addView(queueItemsContainer);
@@ -1176,7 +1321,12 @@ public class MainActivity extends Activity {
         if (queueStatusView == null) return;
         int pending = UploadQueueStore.pendingCount(this);
         int failed = UploadQueueStore.failedCount(this);
-        if (queueTabLabel != null) queueTabLabel.setText(pending + failed > 0 ? "Coda (" + (pending + failed) + ")" : "Coda");
+        if (bottomNav != null) {
+            BadgeDrawable badge = bottomNav.getOrCreateBadge(R.id.nav_queue);
+            int total = pending + failed;
+            badge.setVisible(total > 0);
+            badge.setNumber(total);
+        }
         if (pending == 0 && failed == 0) {
             queueStatusView.setText("Nessun caricamento in sospeso.");
             queueProgress.setVisibility(View.GONE);
@@ -1254,7 +1404,7 @@ public class MainActivity extends Activity {
         content.setPadding(dp(16), dp(8), dp(16), dp(8));
         content.addView(text("L'ordine dei file sarà l'ordine delle pagine inviate all'AI. Per i PDF il server mantiene l'ordine delle pagine.", 12, MUTED, Typeface.NORMAL));
 
-        AlertDialog dialog = new AlertDialog.Builder(this)
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
             .setTitle("Rivedi file")
             .setView(new ScrollView(this) {{ addView(content); }})
             .setNegativeButton("Chiudi", null)
@@ -1362,7 +1512,7 @@ public class MainActivity extends Activity {
             TeoModels.CourseItem c = available.get(i);
             items[i] = c.id.isEmpty() ? c.name + " (locale)" : c.name;
         }
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Gestisci corsi")
             .setItems(items, (dialog, which) -> showCourseOptions(available.get(which)))
             .setNegativeButton("Chiudi", null)
@@ -1376,13 +1526,13 @@ public class MainActivity extends Activity {
         actionsList.add("Rimuovi dall'elenco");
         String[] actions = actionsList.toArray(new String[0]);
 
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle(course.name)
             .setItems(actions, (dialog, which) -> {
                 String action = actions[which];
                 if ("Seleziona".equals(action)) {
                     int index = findCourseIndex(course.id, course.name);
-                    if (index > 0) courseSpinner.setSelection(index);
+                    if (index > 0) setCourseSelection(index);
                 } else if ("Rinomina".equals(action)) {
                     renameLocalCourse(course);
                 } else {
@@ -1397,7 +1547,7 @@ public class MainActivity extends Activity {
         EditText input = editText("Nuovo nome corso", InputType.TYPE_CLASS_TEXT);
         input.setText(course.name);
         input.setPadding(dp(14), dp(10), dp(14), dp(10));
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Rinomina corso locale")
             .setView(input)
             .setNegativeButton("Annulla", null)
@@ -1422,14 +1572,14 @@ public class MainActivity extends Activity {
                 saveCourses();
                 courseAdapter.notifyDataSetChanged();
                 int newIndex = findCourseIndex(renamed.id, renamed.name);
-                if (newIndex > 0) courseSpinner.setSelection(newIndex);
+                if (newIndex > 0) setCourseSelection(newIndex);
                 toast("Corso rinominato.");
             })
             .show();
     }
 
     private void deleteCourse(TeoModels.CourseItem course) {
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Rimuovere il corso dall'elenco?")
             .setMessage(course.name + "\n\nLe lezioni e le note sul server Teo non verranno eliminate.")
             .setNegativeButton("Annulla", null)
@@ -1438,7 +1588,7 @@ public class MainActivity extends Activity {
                 if (index > 0) courses.remove(index);
                 if (course.name.equals(prefs.getString(KEY_SELECTED_COURSE_NAME, ""))
                     || (!course.id.isEmpty() && course.id.equals(prefs.getString(KEY_SELECTED_COURSE_ID, "")))) {
-                    courseSpinner.setSelection(0);
+                    setCourseSelection(0);
                     prefs.edit()
                         .remove(KEY_SELECTED_COURSE_ID)
                         .remove(KEY_SELECTED_COURSE_NAME)
@@ -1581,6 +1731,8 @@ public class MainActivity extends Activity {
                     if (authenticated) {
                         loadJobs(true);
                         fetchServerCourses();
+                        fetchModelsAndSettings(false);
+                        loadQuota();
                         if (UploadQueueStore.pendingCount(MainActivity.this) > 0) UploadScheduler.schedule(MainActivity.this);
                         refreshQueueStatus();
                     }
@@ -1794,6 +1946,7 @@ public class MainActivity extends Activity {
                 item.title = title;
                 item.tags = tags;
                 item.userNotes = userNotes;
+                item.model = selectedUploadModelId;
                 for (PreparedImage image : prepared) {
                     item.files.add(new TeoModels.UploadQueueFile(
                         image.file.getAbsolutePath(),
@@ -1807,7 +1960,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     selectedFiles.clear();
                     renderSelectedFiles();
-                    if (lessonSpinner != null) lessonSpinner.setSelection(0);
+                    setLessonSelection(0);
                     dateInput.setText("");
                     titleInput.setText("");
                     tagsInput.setText("");
@@ -2030,7 +2183,7 @@ public class MainActivity extends Activity {
         ScrollView dialogScroll = new ScrollView(this);
         dialogScroll.addView(content);
 
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
             .setTitle(title)
             .setView(dialogScroll)
             .setNegativeButton("Chiudi", null);
@@ -2128,7 +2281,7 @@ public class MainActivity extends Activity {
     }
 
     private void confirmDeleteActivity(String jobId) {
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Rimuovere l'attività dalla cronologia?")
             .setMessage("Se l'attività non è ancora stata salvata, verranno eliminati dal server anche i file caricati, la nota temporanea e i dati di elaborazione. Le note e le figure già presenti nel vault Obsidian NON verranno cancellate.")
             .setNegativeButton("Annulla", null)
@@ -2186,25 +2339,56 @@ public class MainActivity extends Activity {
         return layout;
     }
 
-    private LinearLayout field(String label, EditText input) {
-        LinearLayout field = new LinearLayout(this);
-        field.setOrientation(LinearLayout.VERTICAL);
-        TextView labelView = text(label, 12, MUTED, Typeface.BOLD);
-        field.addView(labelView);
-        field.addView(input, matchTop(dp(6)));
-        return field;
+    private LinearProgressIndicator linearProgress() {
+        LinearProgressIndicator indicator = new LinearProgressIndicator(this);
+        indicator.setIndeterminate(true);
+        indicator.setVisibility(View.GONE);
+        indicator.setTrackCornerRadius(dp(4));
+        return indicator;
+    }
+
+    private MaterialAutoCompleteTextView exposedDropdown() {
+        MaterialAutoCompleteTextView dropdown = new MaterialAutoCompleteTextView(this);
+        dropdown.setInputType(InputType.TYPE_NULL);
+        dropdown.setKeyListener(null);
+        dropdown.setTextColor(TEXT);
+        dropdown.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        dropdown.setPadding(dp(12), dp(12), dp(12), dp(12));
+        return dropdown;
+    }
+
+    private TextInputLayout dropdownContainer(String hint, MaterialAutoCompleteTextView dropdown) {
+        TextInputLayout til = new TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedExposedDropdownMenuStyle);
+        til.setHint(hint);
+        til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        til.setBoxCornerRadii(dp(12), dp(12), dp(12), dp(12));
+        til.setEndIconMode(TextInputLayout.END_ICON_DROPDOWN_MENU);
+        til.addView(dropdown, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return til;
+    }
+
+    private View field(String label, EditText input) {
+        if (input instanceof TextInputEditText && input.getParent() instanceof TextInputLayout) {
+            ((TextInputLayout) input.getParent()).setHint(label);
+            return (View) input.getParent();
+        }
+        TextInputLayout til = new TextInputLayout(this);
+        til.setHint(label);
+        til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        til.setBoxCornerRadii(dp(12), dp(12), dp(12), dp(12));
+        til.addView(input, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return til;
     }
 
     private EditText editText(String hint, int inputType) {
-        EditText input = new EditText(this);
+        TextInputEditText input = new TextInputEditText(this);
         input.setHint(hint);
         input.setTextColor(TEXT);
         input.setHintTextColor(MUTED);
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         input.setInputType(inputType);
         input.setSingleLine(!((inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0));
-        input.setBackgroundColor(INPUT_BG);
-        input.setPadding(dp(11), dp(10), dp(11), dp(10));
+        input.setPadding(dp(12), dp(12), dp(12), dp(12));
         return input;
     }
 
@@ -2229,35 +2413,179 @@ public class MainActivity extends Activity {
     }
 
     private Button primaryButton(String label) {
-        Button button = new Button(this);
+        MaterialButton button = new MaterialButton(this);
         button.setText(label);
         button.setAllCaps(false);
         button.setTextColor(ON_PRIMARY);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setBackgroundTintList(ColorStateList.valueOf(PRIMARY));
+        button.setCornerRadius(dp(14));
         button.setMinHeight(dp(48));
         return button;
     }
 
     private Button secondaryButton(String label) {
-        Button button = new Button(this);
+        MaterialButton button = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
         button.setText(label);
         button.setAllCaps(false);
-        button.setTextColor(PRIMARY_DARK);
+        button.setTextColor(PRIMARY);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        button.setTypeface(Typeface.DEFAULT_BOLD);
-        button.setBackgroundTintList(ColorStateList.valueOf(withAlpha(PRIMARY, 36)));
+        button.setStrokeColor(ColorStateList.valueOf(BORDER));
+        button.setStrokeWidth(dp(1));
+        button.setBackgroundTintList(ColorStateList.valueOf(withAlpha(PRIMARY, 24)));
+        button.setCornerRadius(dp(14));
         button.setMinHeight(dp(46));
         return button;
     }
 
     private Button smallButton(String label) {
-        Button button = secondaryButton(label);
+        MaterialButton button = (MaterialButton) secondaryButton(label);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         button.setMinHeight(dp(38));
         button.setPadding(dp(12), dp(4), dp(12), dp(4));
         return button;
+    }
+
+    private void loadCachedModels() {
+        List<TeoModels.AiModelItem> cached = TeoJsonParser.deserializeModels(prefs.getString(KEY_MODELS_CACHE, "[]"));
+        serverDefaultVisionModel = prefs.getString(KEY_SERVER_VISION_MODEL, "");
+        selectedUploadModelId = prefs.getString(KEY_UPLOAD_MODEL_OVERRIDE, "");
+        refreshModelDropdowns(cached);
+    }
+
+    private void refreshModelDropdowns(List<TeoModels.AiModelItem> fetched) {
+        List<TeoModels.AiModelItem> base = fetched == null ? Collections.emptyList() : fetched;
+        String defLabel = serverDefaultVisionModel;
+        for (TeoModels.AiModelItem m : base) {
+            if (m.id.equals(serverDefaultVisionModel)) {
+                defLabel = m.label;
+                break;
+            }
+        }
+        uploadModels.clear();
+        uploadModels.add(TeoModels.AiModelItem.serverDefault(defLabel));
+        uploadModels.addAll(base);
+        if (uploadModelAdapter != null) uploadModelAdapter.notifyDataSetChanged();
+        if (uploadModelDropdown != null) {
+            TeoModels.AiModelItem selectedItem = uploadModels.get(0);
+            for (TeoModels.AiModelItem m : uploadModels) {
+                if (m.id.equals(selectedUploadModelId)) {
+                    selectedItem = m;
+                    break;
+                }
+            }
+            selectedUploadModelId = selectedItem.id;
+            uploadModelDropdown.setText(selectedItem.label, false);
+        }
+
+        settingsModels.clear();
+        settingsModels.addAll(base);
+        if (settingsModelAdapter != null) settingsModelAdapter.notifyDataSetChanged();
+        if (settingsModelDropdown != null && !settingsModels.isEmpty()) {
+            TeoModels.AiModelItem chosen = settingsModels.get(0);
+            for (TeoModels.AiModelItem m : settingsModels) {
+                if (m.id.equals(serverDefaultVisionModel)) {
+                    chosen = m;
+                    break;
+                }
+            }
+            settingsModelDropdown.setText(chosen.label, false);
+        }
+    }
+
+    private void fetchModelsAndSettings(boolean showToast) {
+        if (!serverNetworkAllowed(false)) return;
+        executor.execute(() -> {
+            try {
+                ApiResponse modelsResp = api.get("/api/models");
+                ApiResponse settingsResp = api.get("/api/settings");
+                List<TeoModels.AiModelItem> fetched = modelsResp.isOk()
+                    ? TeoJsonParser.parseModelsResponse(modelsResp.body)
+                    : Collections.emptyList();
+                String visionModel = settingsResp.isOk()
+                    ? TeoJsonParser.parseVisionModelSetting(settingsResp.body)
+                    : "";
+                if (!fetched.isEmpty()) {
+                    prefs.edit().putString(KEY_MODELS_CACHE, TeoJsonParser.serializeModels(fetched)).apply();
+                }
+                if (!visionModel.isEmpty()) {
+                    prefs.edit().putString(KEY_SERVER_VISION_MODEL, visionModel).apply();
+                }
+                runOnUiThread(() -> {
+                    if (!visionModel.isEmpty()) serverDefaultVisionModel = visionModel;
+                    refreshModelDropdowns(fetched.isEmpty()
+                        ? TeoJsonParser.deserializeModels(prefs.getString(KEY_MODELS_CACHE, "[]"))
+                        : fetched);
+                    if (showToast) toast("Elenco modelli aggiornato.");
+                });
+            } catch (Exception error) {
+                if (showToast) runOnUiThread(() -> toast(safeMessage(error)));
+            }
+        });
+    }
+
+    private void saveDefaultVisionModel(String modelId) {
+        if (!serverNetworkAllowed(true)) return;
+        executor.execute(() -> {
+            try {
+                ApiResponse resp = api.putJson("/api/settings", TeoJsonParser.buildVisionModelSettingPayload(modelId));
+                if (!resp.isOk()) throw new IOException(resp.errorMessage());
+                prefs.edit().putString(KEY_SERVER_VISION_MODEL, modelId).apply();
+                runOnUiThread(() -> {
+                    serverDefaultVisionModel = modelId;
+                    refreshModelDropdowns(TeoJsonParser.deserializeModels(prefs.getString(KEY_MODELS_CACHE, "[]")));
+                    toast("Modello Vision predefinito salvato su Teo.");
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> toast(safeMessage(error)));
+            }
+        });
+    }
+
+    private void loadQuota() {
+        if (quotaStatusView == null || !serverNetworkAllowed(false)) return;
+        executor.execute(() -> {
+            try {
+                ApiResponse resp = api.get("/api/quota");
+                if (!resp.isOk()) return;
+                TeoModels.QuotaSummary summary = TeoJsonParser.parseQuotaResponse(resp.body);
+                runOnUiThread(() -> renderQuota(summary));
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void renderQuota(TeoModels.QuotaSummary summary) {
+        if (quotaStatusView == null || quotaContainer == null) return;
+        quotaContainer.removeAllViews();
+        if (summary == null || !summary.available || summary.pools.isEmpty()) {
+            quotaStatusView.setText(summary != null && !summary.error.isEmpty()
+                ? summary.error
+                : "Quota non ancora disponibile sul server.");
+            return;
+        }
+        String tier = summary.planTier.isEmpty() ? "Google AI" : summary.planTier;
+        quotaStatusView.setText("Piano attivo: " + tier);
+        for (TeoModels.QuotaPoolItem pool : summary.pools) {
+            quotaContainer.addView(text(pool.label, 13, TEXT, Typeface.BOLD), matchTop(dp(6)));
+            for (TeoModels.QuotaWindowItem win : pool.windows) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                LinearLayout lblRow = new LinearLayout(this);
+                lblRow.setOrientation(LinearLayout.HORIZONTAL);
+                lblRow.addView(text(win.label, 11, MUTED, Typeface.NORMAL), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                lblRow.addView(text(String.format(Locale.ITALY, "%.0f%%", win.remainingPct), 11, TEXT, Typeface.BOLD));
+                row.addView(lblRow);
+
+                LinearProgressIndicator bar = new LinearProgressIndicator(this);
+                bar.setIndeterminate(false);
+                bar.setMax(100);
+                bar.setProgress(Math.round(win.remainingPct));
+                bar.setTrackCornerRadius(dp(4));
+                row.addView(bar, matchTop(dp(3)));
+                quotaContainer.addView(row, matchTop(dp(4)));
+            }
+        }
     }
 
     private String statusLabel(String status) {
