@@ -83,7 +83,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String KEY_MODELS_CACHE = "teo_models_cache_json";
     private static final String KEY_SERVER_VISION_MODEL = "server_vision_model";
     private static final String KEY_UPLOAD_MODEL_OVERRIDE = "upload_model_override";
-    private static final String KEY_DYNAMIC_COLORS = "dynamic_colors";
+    private static final String KEY_DYNAMIC_COLORS = "dynamic_colors_v2";
 
     private static final int REQUEST_PICK_IMAGES = 4001;
     private static final int REQUEST_PICK_PDF = 4002;
@@ -108,6 +108,8 @@ public class MainActivity extends AppCompatActivity {
     private int INPUT_BG;
     private int BORDER;
     private int ON_PRIMARY;
+    private int ACCENT_CYAN;
+    private int ACCENT_CORAL;
 
     private final List<UploadPart> selectedFiles = new ArrayList<>();
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -202,7 +204,7 @@ public class MainActivity extends AppCompatActivity {
             AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM);
         }
         setTheme(R.style.Theme_Teo);
-        if (prefs.getBoolean(KEY_DYNAMIC_COLORS, true)) {
+        if (prefs.getBoolean(KEY_DYNAMIC_COLORS, false)) {
             DynamicColors.applyToActivityIfAvailable(this);
         }
         super.onCreate(savedInstanceState);
@@ -318,10 +320,29 @@ public class MainActivity extends AppCompatActivity {
 
         topToolbar = new MaterialToolbar(this);
         topToolbar.setBackgroundColor(SURFACE);
-        topToolbar.setTitle("Teo");
-        topToolbar.setTitleTextColor(TEXT);
-        topToolbar.setSubtitle("Material 3 · Studio & Appunti");
-        topToolbar.setSubtitleTextColor(MUTED);
+        topToolbar.setTitle("");
+
+        LinearLayout brandRow = new LinearLayout(this);
+        brandRow.setOrientation(LinearLayout.HORIZONTAL);
+        brandRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView mark = text("T", 18, Color.WHITE, Typeface.BOLD);
+        mark.setGravity(Gravity.CENTER);
+        GradientDrawable markBg = new GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            new int[] {PRIMARY, ACCENT_CYAN}
+        );
+        markBg.setCornerRadius(dp(11));
+        mark.setBackground(markBg);
+        brandRow.addView(mark, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        LinearLayout brandTitles = new LinearLayout(this);
+        brandTitles.setOrientation(LinearLayout.VERTICAL);
+        brandTitles.setPadding(dp(10), 0, 0, 0);
+        brandTitles.addView(text("Teo", 19, TEXT, Typeface.BOLD));
+        brandTitles.addView(text("Deep-Space Observatory", 11, ACCENT_CYAN, Typeface.BOLD));
+        brandRow.addView(brandTitles);
+        topToolbar.addView(brandRow);
 
         MenuItem settingsItem = topToolbar.getMenu().add(0, 1001, 0, "Impostazioni");
         settingsItem.setIcon(R.drawable.ic_settings);
@@ -382,6 +403,15 @@ public class MainActivity extends AppCompatActivity {
         bottomNav.setBackgroundColor(SURFACE);
         bottomNav.inflateMenu(R.menu.bottom_nav_menu);
         bottomNav.setLabelVisibilityMode(BottomNavigationView.LABEL_VISIBILITY_LABELED);
+        bottomNav.setItemActiveIndicatorColor(ColorStateList.valueOf(withAlpha(PRIMARY, 75)));
+        int[][] states = new int[][] {
+            new int[] {android.R.attr.state_checked},
+            new int[] {}
+        };
+        int[] colors = new int[] {PRIMARY, MUTED};
+        ColorStateList navColors = new ColorStateList(states, colors);
+        bottomNav.setItemIconTintList(navColors);
+        bottomNav.setItemTextColor(navColors);
         bottomNav.setOnItemSelectedListener(item -> {
             if (updatingBottomNav) return true;
             int id = item.getItemId();
@@ -438,24 +468,53 @@ public class MainActivity extends AppCompatActivity {
 
     private void applyPalette() {
         boolean dark = isDarkMode();
-        BG = MaterialColors.getColor(this, android.R.attr.colorBackground, dark ? Color.rgb(18, 17, 25) : Color.rgb(247, 245, 252));
-        SURFACE = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurface, dark ? Color.rgb(29, 26, 39) : Color.WHITE);
-        SURFACE_ALT = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceContainer, dark ? Color.rgb(39, 35, 52) : Color.rgb(238, 235, 248));
-        INPUT_BG = SURFACE_ALT;
-        TEXT = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface, dark ? Color.rgb(244, 241, 255) : Color.rgb(23, 21, 42));
-        MUTED = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, dark ? Color.rgb(181, 175, 201) : Color.rgb(104, 100, 126));
-        PRIMARY = MaterialColors.getColor(this, com.google.android.material.R.attr.colorPrimary, dark ? Color.rgb(155, 140, 255) : Color.rgb(91, 75, 219));
-        PRIMARY_DARK = PRIMARY;
-        ON_PRIMARY = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnPrimary, dark ? Color.rgb(20, 16, 32) : Color.WHITE);
-        BORDER = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOutline, dark ? Color.argb(60, 255, 255, 255) : Color.argb(40, 36, 30, 80));
-        if (dark) {
-            SUCCESS = Color.rgb(94, 212, 168);
-            WARNING = Color.rgb(255, 199, 102);
-            DANGER = Color.rgb(255, 143, 163);
+        boolean useDynamic = prefs.getBoolean(KEY_DYNAMIC_COLORS, false);
+        if (useDynamic) {
+            BG = MaterialColors.getColor(this, android.R.attr.colorBackground, dark ? Color.rgb(20, 22, 37) : Color.rgb(244, 243, 252));
+            SURFACE = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurface, dark ? Color.rgb(32, 36, 58) : Color.WHITE);
+            SURFACE_ALT = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceContainer, dark ? Color.rgb(42, 47, 76) : Color.rgb(236, 234, 249));
+            INPUT_BG = SURFACE_ALT;
+            TEXT = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface, dark ? Color.rgb(248, 250, 252) : Color.rgb(24, 26, 42));
+            MUTED = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, dark ? Color.rgb(180, 188, 214) : Color.rgb(75, 82, 112));
+            PRIMARY = MaterialColors.getColor(this, com.google.android.material.R.attr.colorPrimary, dark ? Color.rgb(139, 123, 255) : Color.rgb(91, 75, 219));
+            PRIMARY_DARK = PRIMARY;
+            ON_PRIMARY = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnPrimary, Color.WHITE);
+            BORDER = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOutline, dark ? Color.rgb(70, 80, 122) : Color.rgb(156, 163, 199));
+        } else if (dark) {
+            BG = Color.rgb(20, 22, 37);
+            SURFACE = Color.rgb(32, 36, 58);
+            SURFACE_ALT = Color.rgb(42, 47, 76);
+            INPUT_BG = SURFACE_ALT;
+            TEXT = Color.rgb(248, 250, 252);
+            MUTED = Color.rgb(180, 188, 214);
+            PRIMARY = Color.rgb(139, 123, 255);
+            PRIMARY_DARK = PRIMARY;
+            ON_PRIMARY = Color.WHITE;
+            BORDER = Color.rgb(70, 80, 122);
         } else {
-            SUCCESS = Color.rgb(17, 122, 85);
-            WARNING = Color.rgb(162, 100, 0);
-            DANGER = Color.rgb(179, 52, 79);
+            BG = Color.rgb(244, 243, 252);
+            SURFACE = Color.WHITE;
+            SURFACE_ALT = Color.rgb(236, 234, 249);
+            INPUT_BG = SURFACE_ALT;
+            TEXT = Color.rgb(24, 26, 42);
+            MUTED = Color.rgb(75, 82, 112);
+            PRIMARY = Color.rgb(91, 75, 219);
+            PRIMARY_DARK = PRIMARY;
+            ON_PRIMARY = Color.WHITE;
+            BORDER = Color.rgb(156, 163, 199);
+        }
+        if (dark) {
+            ACCENT_CYAN = Color.rgb(56, 189, 248);
+            ACCENT_CORAL = Color.rgb(244, 114, 182);
+            SUCCESS = Color.rgb(52, 211, 153);
+            WARNING = Color.rgb(251, 191, 36);
+            DANGER = Color.rgb(251, 113, 133);
+        } else {
+            ACCENT_CYAN = Color.rgb(2, 132, 199);
+            ACCENT_CORAL = Color.rgb(219, 39, 119);
+            SUCCESS = Color.rgb(16, 185, 129);
+            WARNING = Color.rgb(217, 119, 6);
+            DANGER = Color.rgb(225, 29, 72);
         }
     }
 
@@ -509,7 +568,7 @@ public class MainActivity extends AppCompatActivity {
             MaterialSwitch dynamicSwitch = new MaterialSwitch(this);
             dynamicSwitch.setText("Colori dinamici Material You");
             dynamicSwitch.setTextColor(TEXT);
-            dynamicSwitch.setChecked(prefs.getBoolean(KEY_DYNAMIC_COLORS, true));
+            dynamicSwitch.setChecked(prefs.getBoolean(KEY_DYNAMIC_COLORS, false));
             dynamicSwitch.setOnCheckedChangeListener((btn, checked) -> {
                 prefs.edit().putBoolean(KEY_DYNAMIC_COLORS, checked).apply();
                 recreate();
@@ -608,13 +667,13 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout sourceButtons = new LinearLayout(this);
         sourceButtons.setOrientation(LinearLayout.HORIZONTAL);
         sourceButtons.setPadding(0, dp(12), 0, 0);
-        Button gallery = secondaryButton("Foto");
+        Button gallery = tintedButton("Foto", PRIMARY);
         gallery.setOnClickListener(view -> pickImages());
         sourceButtons.addView(gallery, weighted());
-        Button pdf = secondaryButton("PDF");
+        Button pdf = tintedButton("PDF", ACCENT_CORAL);
         pdf.setOnClickListener(view -> pickPdf());
         sourceButtons.addView(pdf, weightedWithStart(dp(8)));
-        Button camera = secondaryButton("Scatta foto");
+        Button camera = tintedButton("Scatta foto", ACCENT_CYAN);
         camera.setOnClickListener(view -> takePhoto());
         sourceButtons.addView(camera, weightedWithStart(dp(8)));
         card.addView(sourceButtons);
@@ -1123,9 +1182,14 @@ public class MainActivity extends AppCompatActivity {
             if (compat) {
                 topNetworkChip.setText("Compatibilità rete");
                 topNetworkChip.setTextColor(WARNING);
+                topNetworkChip.setChipBackgroundColor(ColorStateList.valueOf(withAlpha(WARNING, 38)));
+                topNetworkChip.setChipStrokeColor(ColorStateList.valueOf(withAlpha(WARNING, 130)));
             } else {
-                topNetworkChip.setText(trusted ? "Rete sicura" : "Rete non autorizzata");
-                topNetworkChip.setTextColor(trusted ? SUCCESS : WARNING);
+                int chipColor = trusted ? SUCCESS : WARNING;
+                topNetworkChip.setText(trusted ? "● Rete sicura" : "Rete non autorizzata");
+                topNetworkChip.setTextColor(chipColor);
+                topNetworkChip.setChipBackgroundColor(ColorStateList.valueOf(withAlpha(chipColor, 38)));
+                topNetworkChip.setChipStrokeColor(ColorStateList.valueOf(withAlpha(chipColor, 130)));
             }
         }
         if (topStatusView != null) {
@@ -2375,8 +2439,12 @@ public class MainActivity extends AppCompatActivity {
         TextInputLayout til = new TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedExposedDropdownMenuStyle);
         til.setHint(hint);
         til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        til.setBoxBackgroundColor(INPUT_BG);
+        til.setBoxStrokeColor(PRIMARY);
+        til.setDefaultHintTextColor(ColorStateList.valueOf(MUTED));
         til.setBoxCornerRadii(dp(12), dp(12), dp(12), dp(12));
         til.setEndIconMode(TextInputLayout.END_ICON_DROPDOWN_MENU);
+        til.setEndIconTintList(ColorStateList.valueOf(ACCENT_CYAN));
         til.addView(dropdown, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return til;
     }
@@ -2397,6 +2465,9 @@ public class MainActivity extends AppCompatActivity {
         til.setHint(label);
         if (!placeholder.isEmpty()) til.setPlaceholderText(placeholder);
         til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        til.setBoxBackgroundColor(INPUT_BG);
+        til.setBoxStrokeColor(PRIMARY);
+        til.setDefaultHintTextColor(ColorStateList.valueOf(MUTED));
         til.setBoxCornerRadii(dp(12), dp(12), dp(12), dp(12));
         til.addView(input, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return til;
@@ -2447,14 +2518,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private Button secondaryButton(String label) {
+        return tintedButton(label, PRIMARY);
+    }
+
+    private Button tintedButton(String label, int accentColor) {
         MaterialButton button = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
         button.setText(label);
         button.setAllCaps(false);
-        button.setTextColor(PRIMARY);
+        button.setTextColor(isDarkMode() ? TEXT : accentColor);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        button.setStrokeColor(ColorStateList.valueOf(BORDER));
+        button.setStrokeColor(ColorStateList.valueOf(withAlpha(accentColor, 145)));
         button.setStrokeWidth(dp(1));
-        button.setBackgroundTintList(ColorStateList.valueOf(withAlpha(PRIMARY, 24)));
+        button.setBackgroundTintList(ColorStateList.valueOf(withAlpha(accentColor, 46)));
         button.setCornerRadius(dp(14));
         button.setMinHeight(dp(46));
         return button;
@@ -2589,20 +2664,23 @@ public class MainActivity extends AppCompatActivity {
         String tier = summary.planTier.isEmpty() ? "Google AI" : summary.planTier;
         quotaStatusView.setText("Piano attivo: " + tier);
         for (TeoModels.QuotaPoolItem pool : summary.pools) {
-            quotaContainer.addView(text(pool.label, 13, TEXT, Typeface.BOLD), matchTop(dp(6)));
+            quotaContainer.addView(text(pool.label, 13, ACCENT_CYAN, Typeface.BOLD), matchTop(dp(6)));
             for (TeoModels.QuotaWindowItem win : pool.windows) {
+                int barColor = win.remainingPct > 50f ? SUCCESS : (win.remainingPct >= 20f ? WARNING : DANGER);
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.VERTICAL);
                 LinearLayout lblRow = new LinearLayout(this);
                 lblRow.setOrientation(LinearLayout.HORIZONTAL);
                 lblRow.addView(text(win.label, 11, MUTED, Typeface.NORMAL), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                lblRow.addView(text(String.format(Locale.ITALY, "%.0f%%", win.remainingPct), 11, TEXT, Typeface.BOLD));
+                lblRow.addView(text(String.format(Locale.ITALY, "%.0f%%", win.remainingPct), 11, barColor, Typeface.BOLD));
                 row.addView(lblRow);
 
                 LinearProgressIndicator bar = new LinearProgressIndicator(this);
                 bar.setIndeterminate(false);
                 bar.setMax(100);
                 bar.setProgress(Math.round(win.remainingPct));
+                bar.setIndicatorColor(barColor);
+                bar.setTrackColor(withAlpha(BORDER, 140));
                 bar.setTrackCornerRadius(dp(4));
                 row.addView(bar, matchTop(dp(3)));
                 quotaContainer.addView(row, matchTop(dp(4)));
