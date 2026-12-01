@@ -327,6 +327,16 @@ def save_lesson_to_vault(
         final_text = serialize_frontmatter(meta, body_clean)
         existing_path.write_text(final_text, encoding="utf-8")
         rel_out = str(existing_path.relative_to(root))
+        try:
+            from . import vault_maintenance
+
+            eff_folder = course_folder.strip() or (
+                str(existing_path.parent.relative_to(root)) if existing_path.parent != root else ""
+            )
+            if eff_folder:
+                vault_maintenance.rebuild_subject_index(root, eff_folder, course_name)
+        except Exception:
+            pass
         return {
             "rel_path": rel_out,
             "abs_path": str(existing_path),
@@ -358,6 +368,12 @@ def save_lesson_to_vault(
     final_text = serialize_frontmatter(meta, body_clean)
     new_path.write_text(final_text, encoding="utf-8")
     rel_out = str(new_path.relative_to(root))
+    try:
+        from . import vault_maintenance
+
+        vault_maintenance.rebuild_subject_index(root, folder_rel, course_name)
+    except Exception:
+        pass
     return {
         "rel_path": rel_out,
         "abs_path": str(new_path),

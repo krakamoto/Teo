@@ -1,0 +1,428 @@
+"""Unit tests for Milestone M2 (Vision pipeline, image optimization, hybrid PDF, figures, capture jobs)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image, ImageDraw
+
+TEO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(TEO_ROOT) not in sys.path:
+    sys.path.insert(0, str(TEO_ROOT))
+
+_BOOT_TMP_DIR = Path(tempfile.mkdtemp(dir="/tmp", prefix="teo_m2_boot_"))
+os.environ["TEO_DB_PATH"] = str(_BOOT_TMP_DIR / "boot.db")
+
+import app.config as app_config  # noqa: E402
+import app.db as app_db  # noqa: E402
+import app.figures as figures  # noqa: E402
+import app.image_optimizer as image_optimizer  # noqa: E402
+import app.main as app_main  # noqa: E402
+import app.pdf_utils as pdf_utils  # noqa: E402
+import app.vision_pipeline as vision_pipeline  # noqa: E402
+from test_m1_foundation import ASGITestClient  # noqa: E402
+
+
+def _build_multipart_body(
+    fields: dict[str, str],
+    files: list[tuple[str, str, bytes, str]],
+) -> tuple[bytes, str]:
+    boundary = "----TeoTestBoundary7d9f2a"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n"
+            ).encode("utf-8")
+        )
+    for field_name, filename, data, content_type in files:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("utf-8")
+            + data
+            + b"\r\n"
+        )
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+async def _raw_asgi_request(
+    asgi_app,
+    method: str,
+    path: str,
+    *,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("latin-1"),
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8765),
+    }
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    status_code = 500
+    parts: list[bytes] = []
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+        elif message["type"] == "http.response.body":
+            parts.append(message.get("body", b""))
+
+    await asgi_app(scope, receive, send)
+    return status_code, b"".join(parts)
+
+
+class M2VisionCaptureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(dir="/tmp", prefix="teo_m2_test_"))
+        self.db_path = self.tmp / "study.db"
+        self.vault_dir = self.tmp / "vault"
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        self.capture_dir = self.tmp / "capture"
+        self.uploads_dir = self.tmp / "uploads"
+        self.backups_dir = self.tmp / "backups"
+
+        self._orig_paths = (
+            app_config.DB_PATH,
+            app_db.DB_PATH,
+            app_config.CAPTURE_DIR,
+            app_config.UPLOADS_DIR,
+            app_main.UPLOADS_DIR,
+            app_config.BACKUPS_DIR,
+        )
+        app_config.DB_PATH = self.db_path
+        app_db.DB_PATH = self.db_path
+        app_config.CAPTURE_DIR = self.capture_dir
+        app_config.UPLOADS_DIR = self.uploads_dir
+        app_main.UPLOADS_DIR = self.uploads_dir
+        app_config.BACKUPS_DIR = self.backups_dir
+
+        app_db.init_db()
+        with app_db.get_db() as conn:
+            app_db.set_setting(conn, "vault_path", str(self.vault_dir))
+            app_db.set_setting(conn, "auto_save_capture", "false")
+
+        self.client = ASGITestClient(app_main.app)
+
+    def tearDown(self) -> None:
+        (
+            app_config.DB_PATH,
+            app_db.DB_PATH,
+            app_config.CAPTURE_DIR,
+            app_config.UPLOADS_DIR,
+            app_main.UPLOADS_DIR,
+            app_config.BACKUPS_DIR,
+        ) = self._orig_paths
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_sample_note_image(self, path: Path, size=(800, 600)) -> Path:
+        w, h = size
+        img = Image.new("RGB", size, (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        # Draw content in the center leaving generous white margins
+        x0, y0 = int(w * 0.22), int(h * 0.22)
+        x1, y1 = int(w * 0.78), int(h * 0.78)
+        draw.rectangle([x0, y0, x1, y1], outline=(20, 20, 20), width=max(4, w // 150))
+        draw.line([x0 + 20, y0 + 20, x1 - 20, y1 - 20], fill=(0, 80, 180), width=max(5, w // 120))
+        img.save(path, format="PNG")
+        return path
+
+    def test_image_optimizer_exif_crop_and_resize(self) -> None:
+        src = self.tmp / "note.png"
+        out = self.tmp / "opt.jpg"
+        self._make_sample_note_image(src, size=(2400, 1800))
+
+        meta = image_optimizer.prepare_image_for_vision(src, out, max_side=1200)
+        self.assertTrue(out.is_file())
+        self.assertTrue(meta["cropApplied"])
+        self.assertLessEqual(max(meta["finalWidth"], meta["finalHeight"]), 1200)
+        self.assertEqual(meta["originalWidth"], 2400)
+
+    def test_pdf_hybrid_scanned_pdf_rasterization(self) -> None:
+        img_path = self._make_sample_note_image(self.tmp / "page1.png", size=(900, 700))
+        pdf_path = self.tmp / "scanned.pdf"
+        with Image.open(img_path) as im:
+            im.convert("RGB").save(pdf_path, "PDF")
+
+        res = pdf_utils.prepare_pdf_hybrid(pdf_path, self.tmp / "pdf_work")
+        self.assertEqual(res["stats"]["totalPages"], 1)
+        self.assertEqual(res["stats"]["renderedPages"], 1)
+        self.assertEqual(len(res["images"]), 1)
+        self.assertTrue(Path(res["images"][0]["path"]).is_file())
+
+    def test_figures_crop_and_markdown_injection(self) -> None:
+        img_path = self._make_sample_note_image(self.tmp / "src.png", size=(800, 600))
+        subj_dir = self.vault_dir / "Uni" / "Meccanica"
+        subj_dir.mkdir(parents=True, exist_ok=True)
+
+        saved = figures.extract_and_save_figures(
+            [
+                {
+                    "imageIndex": 0,
+                    "caption": "Diagramma delle forze",
+                    "type": "diagramma",
+                    "bbox": {"x": 0.2, "y": 0.2, "width": 0.5, "height": 0.5},
+                }
+            ],
+            [img_path],
+            subj_dir,
+            "job12345",
+            note_index=1,
+        )
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(Path(saved[0]["absPath"]).is_file())
+        md = figures.inject_figures_into_markdown("Testo iniziale.\n\n[FIGURA 1]", saved)
+        self.assertIn("![Diagramma delle forze](Allegati/fig-job12345-n1-f1-diagramma.png)", md)
+
+    def test_full_capture_flow_multinote_notation_and_cleanup(self) -> None:
+        course_dir = self.vault_dir / "Uni" / "Analisi"
+        course_dir.mkdir(parents=True, exist_ok=True)
+        (course_dir / "_notazione.md").write_text(
+            "# Notazione — Analisi\n\n| Simbolo | Significato | Note / Convenzione | Lezione |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| $\\varepsilon$ | Errore | Positivo | globale |\n",
+            encoding="utf-8",
+        )
+        (course_dir / "001 Limiti.md").write_text("---\ntitle: Limiti\n---\nContenuto.", encoding="utf-8")
+
+        with app_db.get_db() as conn:
+            cid = app_db.new_id()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, notation_md, created_at) "
+                "VALUES (?, ?, ?, '', ?, ?)",
+                (cid, "Analisi", "Uni/Analisi", "$\\varepsilon$ positivo", app_db.now_iso()),
+            )
+
+        img_path = self._make_sample_note_image(self.tmp / "appunti.png", size=(800, 600))
+        body, ctype = _build_multipart_body(
+            {
+                "course_id": cid,
+                "lesson_date": "2026-12-01",
+                "title": "Derivate e Integrali",
+                "tags": "analisi, lezione",
+                "user_notes": "Evidenziare i teoremi",
+            },
+            [("files", "appunti.png", img_path.read_bytes(), "image/png")],
+        )
+        status, resp_bytes = asyncio.run(
+            _raw_asgi_request(
+                app_main.app,
+                "POST",
+                "/api/uploads",
+                body=body,
+                headers={"content-type": ctype},
+            )
+        )
+        self.assertEqual(status, 200)
+        job_id = json.loads(resp_bytes)["job"]["id"]
+
+        captured_prompts: list[str] = []
+
+        async def fake_run_prompt_json(prompt, schema, model, cwd=None, purpose="", add_dirs=None, timeout=None):
+            captured_prompts.append(prompt)
+            return (
+                {
+                    "title": "Derivate e Integrali",
+                    "summary": "Due argomenti distinti",
+                    "subject": "Analisi",
+                    "confidence": 0.92,
+                    "warnings": [],
+                    "analyzedImageIndexes": [0],
+                    "notes": [
+                        {
+                            "title": "Derivate",
+                            "summary": "Definizione di derivata",
+                            "markdown": "Vedi [[001 Limiti]].\n\n[FIGURA 1]",
+                            "tags": ["derivate"],
+                            "aliases": ["Derivate"],
+                            "figures": [
+                                {
+                                    "imageIndex": 0,
+                                    "caption": "Tangente al grafico",
+                                    "type": "grafico",
+                                    "bbox": {"x": 0.2, "y": 0.2, "width": 0.4, "height": 0.4},
+                                }
+                            ],
+                        },
+                        {
+                            "title": "Integrali",
+                            "summary": "Integrale definito",
+                            "markdown": "Area sotto la curva con $\\varepsilon > 0$.",
+                            "tags": ["integrali"],
+                            "aliases": ["Integrali"],
+                            "figures": [],
+                        },
+                    ],
+                },
+                {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 0},
+            )
+
+        with mock.patch("app.agy_client.run_prompt_json", side_effect=fake_run_prompt_json):
+            asyncio.run(vision_pipeline.capture_worker.process_job(job_id))
+
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("$\\varepsilon$ positivo", captured_prompts[0])
+
+        detail = self.client.request("GET", f"/api/jobs/{job_id}")
+        self.assertEqual(detail.status_code, 200)
+        jdata = detail.json()["job"]
+        self.assertEqual(jdata["status"], "completed")
+        self.assertEqual(jdata["note_count"], 2)
+        self.assertTrue(any(lk["target"] == "001 Limiti" and lk["exists"] for lk in jdata["links"]))
+
+        # Edit markdown before saving
+        upd = self.client.request(
+            "PUT",
+            f"/api/jobs/{job_id}/markdown",
+            json_body={
+                "notes": [
+                    {"title": "Derivate", "markdown": "Testo modificato derivata.\n\n[FIGURA 1]"},
+                    {"title": "Integrali", "markdown": "Testo modificato integrale."},
+                ]
+            },
+        )
+        self.assertEqual(upd.status_code, 200)
+
+        # Save to vault
+        save_resp = self.client.request("POST", f"/api/jobs/{job_id}/save-to-vault", json_body={})
+        self.assertEqual(save_resp.status_code, 200)
+        sdata = save_resp.json()
+        self.assertEqual(len(sdata["vault_paths"]), 2)
+        self.assertTrue((course_dir / "002 Derivate.md").is_file())
+        self.assertTrue((course_dir / "003 Integrali.md").is_file())
+        self.assertIn("Testo modificato derivata.", (course_dir / "002 Derivate.md").read_text(encoding="utf-8"))
+        self.assertTrue(any(p.name.endswith("-grafico.png") for p in (course_dir / "Allegati").iterdir()))
+        self.assertFalse((self.capture_dir / job_id).exists())
+
+    def test_attach_to_target_lesson_and_auto_save(self) -> None:
+        course_dir = self.vault_dir / "Uni" / "Fisica"
+        course_dir.mkdir(parents=True, exist_ok=True)
+        with app_db.get_db() as conn:
+            cid = app_db.new_id()
+            lid = app_db.new_id()
+            ts = app_db.now_iso()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, '', ?)",
+                (cid, "Fisica", "Uni/Fisica", ts),
+            )
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, created_at, updated_at) "
+                "VALUES (?, ?, 1, '001', 'Cinematica', 'da_fare', ?, ?)",
+                (lid, cid, ts, ts),
+            )
+            app_db.set_setting(conn, "auto_save_capture", "true")
+
+        img_path = self._make_sample_note_image(self.tmp / "cinematica.png")
+        body, ctype = _build_multipart_body(
+            {"course_id": cid, "lesson_id": lid, "title": "Moto rettilineo"},
+            [("files", "cinematica.png", img_path.read_bytes(), "image/png")],
+        )
+        status, resp_bytes = asyncio.run(
+            _raw_asgi_request(app_main.app, "POST", "/api/uploads", body=body, headers={"content-type": ctype})
+        )
+        self.assertEqual(status, 200)
+        job_id = json.loads(resp_bytes)["job"]["id"]
+
+        async def fake_run(*args, **kwargs):
+            return (
+                {
+                    "title": "Moto rettilineo",
+                    "analyzedImageIndexes": [0],
+                    "notes": [{"title": "Moto rettilineo", "markdown": "Equazione $x(t) = x_0 + v t$."}],
+                },
+                {"input_tokens": 10, "output_tokens": 10},
+            )
+
+        with mock.patch("app.agy_client.run_prompt_json", side_effect=fake_run):
+            asyncio.run(vision_pipeline.capture_worker.process_job(job_id))
+
+        detail = self.client.request("GET", f"/api/jobs/{job_id}").json()["job"]
+        self.assertEqual(detail["status"], "saved")
+        self.assertEqual(detail["saved_lesson_ids"], [lid])
+        with app_db.get_db() as conn:
+            src = conn.execute("SELECT * FROM lesson_sources WHERE lesson_id = ?", (lid,)).fetchone()
+            self.assertIsNotNone(src)
+            self.assertEqual(src["source_type"], "capture_note")
+            self.assertIn("x(t) = x_0 + v t", src["extracted_md"])
+
+    def test_lesson_source_image_upload_and_vision_extract(self) -> None:
+        with app_db.get_db() as conn:
+            cid = app_db.new_id()
+            lid = app_db.new_id()
+            ts = app_db.now_iso()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, '', ?)",
+                (cid, "Chimica", "Uni/Chimica", ts),
+            )
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, created_at, updated_at) "
+                "VALUES (?, ?, 1, '001', 'Stechiometria', 'da_fare', ?, ?)",
+                (lid, cid, ts, ts),
+            )
+
+        img_path = self._make_sample_note_image(self.tmp / "lavagna.png")
+        body, ctype = _build_multipart_body(
+            {},
+            [("file", "lavagna.png", img_path.read_bytes(), "image/png")],
+        )
+        status, resp_bytes = asyncio.run(
+            _raw_asgi_request(
+                app_main.app,
+                "POST",
+                f"/api/lessons/{lid}/sources/upload",
+                body=body,
+                headers={"content-type": ctype},
+            )
+        )
+        self.assertEqual(status, 200)
+        src_id = json.loads(resp_bytes)["source"]["id"]
+
+        async def fake_run(*args, **kwargs):
+            return (
+                {
+                    "title": "Lavagna",
+                    "analyzedImageIndexes": [0],
+                    "notes": [{"title": "Lavagna", "markdown": "Bilanciamento $2H_2 + O_2 \\to 2H_2O$."}],
+                },
+                {"input_tokens": 5, "output_tokens": 5},
+            )
+
+        with mock.patch("app.agy_client.run_prompt_json", side_effect=fake_run):
+            ext_resp = self.client.request("POST", f"/api/lessons/{lid}/sources/{src_id}/extract")
+
+        self.assertEqual(ext_resp.status_code, 200)
+        with app_db.get_db() as conn:
+            collected = app_main._collect_sources_text(conn, lid, self.vault_dir)
+        self.assertIn("2H_2 + O_2", collected)

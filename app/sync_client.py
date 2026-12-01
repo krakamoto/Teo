@@ -195,16 +195,17 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                     ),
                 )
 
-        # Lesson sources (insert-only)
+        # Lesson sources (insert-only + backfill extracted_md)
         for row in remote.get("lesson_sources") or []:
             rid = str(row["id"])
             lid = str(row["lesson_id"])
             if ("lesson_sources", rid) in deleted or ("lessons", lid) in deleted:
                 continue
+            extracted_md = row.get("extracted_md") or ""
             conn.execute(
                 "INSERT OR IGNORE INTO lesson_sources "
-                "(id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
+                "(id, lesson_id, source_type, label, path, page_start, page_end, extracted_md, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     rid,
                     lid,
@@ -213,9 +214,15 @@ def _apply_remote_data(remote: dict[str, Any]) -> None:
                     row["path"],
                     row.get("page_start"),
                     row.get("page_end"),
+                    extracted_md,
                     row.get("created_at", now_iso()),
                 ),
             )
+            if extracted_md:
+                conn.execute(
+                    "UPDATE lesson_sources SET extracted_md = ? WHERE id = ? AND extracted_md = ''",
+                    (extracted_md, rid),
+                )
 
         # Chat messages (insert-only, aggiorna is_doubt)
         for row in remote.get("chat_messages") or []:

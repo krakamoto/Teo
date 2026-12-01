@@ -39,6 +39,8 @@
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           <span>Nuovo Corso</span>
         </button>
+        <button id="btn-open-capture" class="btn btn-secondary btn-sm">Acquisisci &amp; Coda</button>
+        <button id="btn-open-vault-tools" class="btn btn-secondary btn-sm">Strumenti Vault</button>
       </div>
 
       <div class="sidebar-section-label">I MIEI CORSI</div>
@@ -300,14 +302,14 @@
               </div>
 
               <div class="subform">
-                <div class="subform-title">2. Carica un file PDF</div>
+                <div class="subform-title">2. Carica un PDF o una foto di appunti</div>
                 <div class="row-gap">
-                  <input id="upload-pdf-file" type="file" accept=".pdf" class="input input-full" />
+                  <input id="upload-pdf-file" type="file" accept=".pdf,image/*" class="input input-full" />
                 </div>
                 <div class="row-gap">
                   <input id="upload-pdf-start" type="number" min="1" class="input input-sm" placeholder="Da pag." />
                   <input id="upload-pdf-end" type="number" min="1" class="input input-sm" placeholder="A pag." />
-                  <button id="btn-upload-pdf" class="btn btn-primary btn-sm">Carica PDF</button>
+                  <button id="btn-upload-pdf" class="btn btn-primary btn-sm">Carica file</button>
                 </div>
               </div>
 
@@ -404,6 +406,108 @@
             <div id="quiz-runner" class="card quiz-runner">
               <div class="muted">Seleziona un quiz o generane uno nuovo per iniziare.</div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Capture & Queue View -->
+      <section id="view-capture" class="view">
+        <header class="course-header">
+          <div>
+            <h1>Acquisisci &amp; Coda</h1>
+            <p class="muted">Carica foto di appunti o PDF scansionati/ibridi, rivedi le note generate e salvale nel vault Obsidian e in Teo.</p>
+          </div>
+          <div class="course-header-actions">
+            <button id="btn-refresh-jobs" class="btn btn-secondary btn-sm">Aggiorna coda</button>
+          </div>
+        </header>
+
+        <div class="capture-layout">
+          <div class="card">
+            <h3>Carica foto o PDF</h3>
+            <div class="subform">
+              <label class="small">File (foto JPG/PNG/WebP/HEIC o PDF)</label>
+              <input id="capture-files" type="file" multiple accept=".pdf,image/*" class="input input-full" />
+            </div>
+            <div class="subform">
+              <label class="small">Corso di destinazione</label>
+              <select id="capture-course-select" class="input input-full"></select>
+              <input id="capture-course-name" type="text" class="input input-full" placeholder="Oppure nome nuovo corso (opzionale)" />
+            </div>
+            <div class="subform">
+              <label class="small">Lezione di destinazione</label>
+              <select id="capture-lesson-select" class="input input-full">
+                <option value="">Crea nuove lezioni automaticamente</option>
+              </select>
+            </div>
+            <div class="row-gap">
+              <div style="flex:1">
+                <label class="small">Data lezione</label>
+                <input id="capture-date" type="date" class="input input-full" />
+              </div>
+              <div style="flex:2">
+                <label class="small">Titolo richiesto (opzionale)</label>
+                <input id="capture-title" type="text" class="input input-full" placeholder="Es. Dinamica del volo" />
+              </div>
+            </div>
+            <div class="subform">
+              <label class="small">Tag (separati da virgola)</label>
+              <input id="capture-tags" type="text" class="input input-full" placeholder="es. controlli, lezione" />
+            </div>
+            <div class="subform">
+              <label class="small">Istruzioni / note per l'AI (opzionale)</label>
+              <textarea id="capture-notes" class="input input-full" rows="2" placeholder="Es. Evidenzia le ipotesi dei teoremi..."></textarea>
+            </div>
+            <button id="btn-capture-upload" class="btn btn-primary" style="margin-top:.8rem">Carica e analizza</button>
+          </div>
+
+          <div class="card">
+            <h3>Coda elaborazioni</h3>
+            <div id="capture-jobs-list" class="capture-jobs-list"></div>
+            <hr style="margin:1rem 0;opacity:.2" />
+            <div id="capture-job-detail" class="capture-job-detail">
+              <div class="muted small">Seleziona un job dalla coda per visualizzare e modificare l'anteprima Markdown.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Vault Tools & WebDAV View -->
+      <section id="view-vault-tools" class="view">
+        <header class="course-header">
+          <div>
+            <h1>Strumenti Vault &amp; WebDAV</h1>
+            <p class="muted">Manutenzione indici, wikilink, rinumerazione note e stato server WebDAV per Obsidian Mobile.</p>
+          </div>
+          <div class="course-header-actions">
+            <button id="btn-refresh-vault-tools" class="btn btn-secondary btn-sm">Aggiorna</button>
+          </div>
+        </header>
+
+        <div class="vault-tools-grid">
+          <div class="card">
+            <h3>Manutenzione Vault</h3>
+            <div class="subform">
+              <label class="small">Ambito (cartella materia o intero vault)</label>
+              <select id="vault-tools-folder" class="input input-full">
+                <option value="">Tutto il vault</option>
+              </select>
+            </div>
+            <div class="vault-tools-actions">
+              <button id="btn-vt-rebuild" class="btn btn-primary btn-sm">Rigenera _Indice.md</button>
+              <button id="btn-vt-norm-dry" class="btn btn-secondary btn-sm">Normalizza wikilink (Anteprima)</button>
+              <button id="btn-vt-norm-apply" class="btn btn-secondary btn-sm">Applica normalizzazione</button>
+              <button id="btn-vt-clean-dry" class="btn btn-secondary btn-sm">Pulisci link orfani (Anteprima)</button>
+              <button id="btn-vt-clean-apply" class="btn btn-secondary btn-sm">Applica pulizia link</button>
+              <button id="btn-vt-renum-dry" class="btn btn-secondary btn-sm">Rinumera note (Anteprima)</button>
+              <button id="btn-vt-renum-apply" class="btn btn-danger-ghost btn-sm">Applica rinumerazione</button>
+            </div>
+            <div id="vault-tools-output" class="vault-preview-box muted small">Seleziona un'operazione o esegui un'anteprima dry-run.</div>
+          </div>
+
+          <div class="card">
+            <h3>Server WebDAV (Remotely Save)</h3>
+            <div id="vault-webdav-status" class="small muted">Caricamento stato WebDAV...</div>
           </div>
         </div>
       </section>

@@ -30,3 +30,13 @@ sync.env
 
 # Archivi di distribuzione generati
 dist/
+
+# Android build & local config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/**/*.apk
+android/**/*.aab
+*.jks
+*.keystore

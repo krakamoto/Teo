@@ -333,6 +333,9 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
 // ---------------------------------------------------------------------------
 
 function showView(name) {
+  if (name !== "capture" && typeof stopCapturePolling === "function") {
+    stopCapturePolling();
+  }
   document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
   $(`view-${name}`).classList.add("active");
 }
@@ -402,6 +405,7 @@ function getSavedModel(key) {
   if (key === "chat_model") return s.chat_model || s.theory_model || "gemini-4-neon-medium";
   if (key === "quiz_model") return s.quiz_model || s.fast_model || "gemini-3.8-flash-medium";
   if (key === "quiz_ask_model") return s.quiz_ask_model || s.chat_model || s.theory_model || "gemini-4-neon-medium";
+  if (key === "vision_model") return s.vision_model || "gemini-4-carbon-medium";
   return s[key] || "gemini-4-neon-medium";
 }
 
@@ -776,23 +780,46 @@ function renderLessonWorkspace() {
   const sl = $("sources-list");
   sl.innerHTML = "";
   if (d.sources.length === 0) {
-    sl.innerHTML = '<div class="muted small">Nessuna fonte collegata. Aggiungi un PDF o una nota Obsidian.</div>';
+    sl.innerHTML = '<div class="muted small">Nessuna fonte collegata. Aggiungi un PDF, una foto o una nota Obsidian.</div>';
   } else {
     for (const src of d.sources) {
       const pageTxt =
         src.page_start || src.page_end
           ? ` · pag. ${src.page_start || 1}-${src.page_end || "fine"}`
           : "";
+      const hasExtracted = Boolean((src.extracted_md || "").trim());
+      const canExtract = ["image_upload", "pdf_upload", "pdf_local"].includes(src.source_type);
+      const badgeHtml = hasExtracted
+        ? '<span class="badge badge-accent" style="margin-left:.4rem">✓ Vision estratta</span>'
+        : "";
       const item = document.createElement("div");
       item.className = "source-item";
       item.innerHTML = `
         <div>
-          <div class="source-item-title">${escapeHtml(src.label)}</div>
+          <div class="source-item-title">${escapeHtml(src.label)}${badgeHtml}</div>
           <div class="source-item-meta">${escapeHtml(src.source_type)}${pageTxt} · ${escapeHtml(src.path)}</div>
         </div>
-        <button class="btn btn-danger-ghost btn-sm">Rimuovi</button>
+        <div class="row-gap">
+          ${canExtract ? '<button class="btn btn-secondary btn-sm btn-extract-src">Estrai con Vision</button>' : ""}
+          <button class="btn btn-danger-ghost btn-sm btn-del-src">Rimuovi</button>
+        </div>
       `;
-      item.querySelector("button").onclick = async () => {
+      const extractBtn = item.querySelector(".btn-extract-src");
+      if (extractBtn) {
+        extractBtn.onclick = async () => {
+          setButtonLoading(extractBtn, true, "Estrazione...");
+          try {
+            await api(`/api/lessons/${l.id}/sources/${src.id}/extract`, { method: "POST" });
+            await openLesson(l.id, "sources");
+            toast("Testo e figure estratti con Vision");
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            setButtonLoading(extractBtn, false);
+          }
+        };
+      }
+      item.querySelector(".btn-del-src").onclick = async () => {
         await api(`/api/sources/${src.id}`, { method: "DELETE" });
         await openLesson(l.id, "sources");
         toast("Fonte rimossa");
@@ -2337,6 +2364,8 @@ async function openSettingsModal() {
     <select id="set-quiz-model" class="input input-full">${opts(getSavedModel("quiz_model"))}</select>
     <label class="small">Modello per Spiegazioni Post-Quiz</label>
     <select id="set-quiz-ask-model" class="input input-full">${opts(getSavedModel("quiz_ask_model"))}</select>
+    <label class="small">Modello per Vision &amp; Acquisizione Foto/PDF</label>
+    <select id="set-vision-model" class="input input-full">${opts(getSavedModel("vision_model"))}</select>
     <label class="small">Livello di espansione predefinito (Teoria)</label>
     <select id="set-theory-expansion" class="input input-full">
       <option value="fedele" ${getSavedExpansion() === "fedele" ? "selected" : ""}>Fedele alla nota / fonti (solo chiarimenti essenziali)</option>
@@ -2346,6 +2375,10 @@ async function openSettingsModal() {
     <label class="checkbox-label">
       <input id="set-autosave" type="checkbox" ${s.auto_save_obsidian === "true" ? "checked" : ""} />
       Salva/aggiorna automaticamente su Obsidian al termine della generazione
+    </label>
+    <label class="checkbox-label">
+      <input id="set-autosave-capture" type="checkbox" ${s.auto_save_capture === "true" ? "checked" : ""} />
+      Salva automaticamente nel vault al termine dell'acquisizione foto/PDF
     </label>
 
     <hr style="margin:1rem 0;opacity:.2" />
@@ -2414,8 +2447,10 @@ async function openSettingsModal() {
       quiz_model: quizModel,
       fast_model: quizModel,
       quiz_ask_model: $("set-quiz-ask-model").value,
+      vision_model: $("set-vision-model").value,
       theory_expansion: $("set-theory-expansion").value,
       auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
+      auto_save_capture: $("set-autosave-capture").checked ? "true" : "false",
       sync_enabled: $("set-sync-enabled").checked ? "true" : "false",
       sync_server_url: $("set-sync-url").value.trim(),
     };
@@ -2742,7 +2777,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btn-upload-pdf").onclick = async () => {
     const lid = state.currentLessonDetail.lesson.id;
     const file = $("upload-pdf-file").files[0];
-    if (!file) return toast("Seleziona un file PDF", "err");
+    if (!file) return toast("Seleziona un file PDF o un'immagine", "err");
     const btn = $("btn-upload-pdf");
     setButtonLoading(btn, true, "Caricamento...");
     const fd = new FormData();
@@ -2752,7 +2787,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       await api(`/api/lessons/${lid}/sources/upload`, { method: "POST", body: fd });
       await openLesson(lid, "sources");
-      toast("PDF caricato");
+      toast("File caricato");
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -2803,5 +2838,389 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Quiz
   $("btn-generate-quiz").onclick = generateQuiz;
 
+  // Capture & Queue + Vault Tools
+  if ($("btn-open-capture")) $("btn-open-capture").onclick = openCaptureView;
+  if ($("btn-refresh-jobs")) $("btn-refresh-jobs").onclick = loadCaptureJobs;
+  if ($("capture-course-select")) {
+    $("capture-course-select").onchange = () => loadCaptureLessonsForCourse($("capture-course-select").value);
+  }
+  if ($("btn-capture-upload")) $("btn-capture-upload").onclick = submitCaptureUpload;
+
+  if ($("btn-open-vault-tools")) $("btn-open-vault-tools").onclick = openVaultToolsView;
+  if ($("btn-refresh-vault-tools")) $("btn-refresh-vault-tools").onclick = loadVaultToolsData;
+  if ($("btn-vt-rebuild")) {
+    $("btn-vt-rebuild").onclick = () =>
+      runVaultTool("/api/vault/rebuild-artifacts", { folder: $("vault-tools-folder").value }, "Rigenerazione _Indice.md");
+  }
+  if ($("btn-vt-norm-dry")) {
+    $("btn-vt-norm-dry").onclick = () =>
+      runVaultTool("/api/vault/normalize-links", { folder: $("vault-tools-folder").value, dry_run: true }, "Anteprima normalizzazione wikilink");
+  }
+  if ($("btn-vt-norm-apply")) {
+    $("btn-vt-norm-apply").onclick = () =>
+      runVaultTool("/api/vault/normalize-links", { folder: $("vault-tools-folder").value, dry_run: false, rebuild_indexes: true }, "Normalizzazione wikilink applicata");
+  }
+  if ($("btn-vt-clean-dry")) {
+    $("btn-vt-clean-dry").onclick = () =>
+      runVaultTool("/api/vault/clean-links", { folder: $("vault-tools-folder").value, dry_run: true }, "Anteprima pulizia wikilink orfani");
+  }
+  if ($("btn-vt-clean-apply")) {
+    $("btn-vt-clean-apply").onclick = () =>
+      runVaultTool("/api/vault/clean-links", { folder: $("vault-tools-folder").value, dry_run: false, rebuild_indexes: true }, "Pulizia wikilink orfani applicata");
+  }
+  if ($("btn-vt-renum-dry")) {
+    $("btn-vt-renum-dry").onclick = () => {
+      const folder = $("vault-tools-folder").value;
+      if (!folder) return toast("Seleziona una cartella materia specifica per rinumerare", "err");
+      runVaultTool("/api/vault/renumber", { folder, dry_run: true }, "Anteprima rinumerazione note");
+    };
+  }
+  if ($("btn-vt-renum-apply")) {
+    $("btn-vt-renum-apply").onclick = async () => {
+      const folder = $("vault-tools-folder").value;
+      if (!folder) return toast("Seleziona una cartella materia specifica per rinumerare", "err");
+      await runVaultTool("/api/vault/renumber", { folder, dry_run: false }, "Rinumerazione applicata");
+      await loadBootstrap();
+    };
+  }
+
   await loadBootstrap();
 });
+
+// ---------------------------------------------------------------------------
+// Acquisisci & Coda (Capture Jobs)
+// ---------------------------------------------------------------------------
+
+let _capturePollTimer = null;
+let _selectedCaptureJobId = null;
+
+function stopCapturePolling() {
+  if (_capturePollTimer) {
+    clearInterval(_capturePollTimer);
+    _capturePollTimer = null;
+  }
+}
+
+function startCapturePolling() {
+  if (_capturePollTimer) return;
+  _capturePollTimer = setInterval(() => {
+    const view = $("view-capture");
+    if (!view || !view.classList.contains("active")) {
+      stopCapturePolling();
+      return;
+    }
+    loadCaptureJobs(true);
+  }, 4000);
+}
+
+async function openCaptureView() {
+  showView("capture");
+  populateCaptureCourseSelect();
+  await loadCaptureJobs();
+}
+
+function populateCaptureCourseSelect() {
+  const sel = $("capture-course-select");
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">Nuovo corso / usa nome sotto</option>';
+  for (const c of state.courses || []) {
+    const opt = document.createElement("option");
+    opt.value = c.id;
+    opt.textContent = c.name;
+    if (c.id === prev) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  loadCaptureLessonsForCourse(sel.value);
+}
+
+async function loadCaptureLessonsForCourse(courseId) {
+  const sel = $("capture-lesson-select");
+  if (!sel) return;
+  sel.innerHTML = '<option value="">Crea nuove lezioni automaticamente</option>';
+  if (!courseId) return;
+  try {
+    const data = await api(`/api/courses/${courseId}/lessons`);
+    for (const l of data.lessons || []) {
+      const opt = document.createElement("option");
+      opt.value = l.id;
+      opt.textContent = `${l.number_prefix ? l.number_prefix + " " : ""}${l.title}`;
+      sel.appendChild(opt);
+    }
+  } catch {
+    // Ignore transient errors
+  }
+}
+
+function _jobStatusBadge(status) {
+  const map = {
+    uploaded: ["In coda", "badge-muted"],
+    processing: ["Elaborazione...", "badge-accent"],
+    completed: ["Pronto (da salvare)", "badge-accent"],
+    saved: ["Salvato", "badge-accent"],
+    failed: ["Errore", "badge-danger"],
+    cancelled: ["Annullato", "badge-muted"],
+  };
+  const [label, cls] = map[status] || [status, "badge-muted"];
+  return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+}
+
+async function loadCaptureJobs(silent = false) {
+  const listEl = $("capture-jobs-list");
+  if (!listEl) return;
+  try {
+    const data = await api("/api/jobs?limit=30");
+    const jobs = data.jobs || [];
+    const hasActive = jobs.some((j) => j.status === "uploaded" || j.status === "processing");
+    if (hasActive) startCapturePolling();
+    else stopCapturePolling();
+
+    listEl.innerHTML = "";
+    if (jobs.length === 0) {
+      listEl.innerHTML = '<div class="muted small">Nessuna elaborazione in coda.</div>';
+      return;
+    }
+    for (const j of jobs) {
+      const el = document.createElement("div");
+      el.className = `capture-job-item${j.id === _selectedCaptureJobId ? " active" : ""}`;
+      el.innerHTML = `
+        <div class="row-between">
+          <strong>${escapeHtml(j.title || "Senza titolo")}</strong>
+          ${_jobStatusBadge(j.status)}
+        </div>
+        <div class="muted small">${escapeHtml(j.course_name || "Corso non specificato")} · ${j.note_count || 0} note</div>
+        ${j.error ? `<div class="small" style="color:var(--err, #ff6b6b)">${escapeHtml(j.error)}</div>` : ""}
+      `;
+      el.onclick = () => openCaptureJobDetail(j.id);
+      listEl.appendChild(el);
+    }
+    if (_selectedCaptureJobId && jobs.some((j) => j.id === _selectedCaptureJobId)) {
+      const selJob = jobs.find((j) => j.id === _selectedCaptureJobId);
+      if (selJob && (selJob.status === "completed" || selJob.status === "saved")) {
+        // Keep user edits untouched if already open
+      } else if (selJob) {
+        await openCaptureJobDetail(_selectedCaptureJobId);
+      }
+    }
+  } catch (err) {
+    if (!silent) toast(err.message, "err");
+  }
+}
+
+async function openCaptureJobDetail(jobId) {
+  _selectedCaptureJobId = jobId;
+  const wrap = $("capture-job-detail");
+  if (!wrap) return;
+  try {
+    const data = await api(`/api/jobs/${jobId}`);
+    const j = data.job;
+    const notes = j.notes && j.notes.length > 0 ? j.notes : [{ title: j.title || "Nota", markdown: j.markdown || "" }];
+    const warningsHtml = (j.warnings || []).length
+      ? `<div class="info-callout" style="margin:.5rem 0"><strong>Avvisi:</strong><ul>${j.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div>`
+      : "";
+    const linksHtml = (j.links || []).length
+      ? `<div class="small muted" style="margin:.4rem 0">Wikilink: ${j.links.map((lk) => `<span class="badge ${lk.exists ? "badge-accent" : "badge-muted"}" style="margin-right:.25rem">${escapeHtml(lk.target)}</span>`).join("")}</div>`
+      : "";
+    const vaultHtml = (j.vault_paths || []).length
+      ? `<div class="small" style="margin:.4rem 0;color:var(--accent)">Salvate: ${j.vault_paths.map((p) => `<code>${escapeHtml(p)}</code>`).join(", ")}</div>`
+      : "";
+
+    const editorsHtml = notes
+      .map(
+        (n, idx) => `
+        <div class="capture-note-editor">
+          <label class="small">Titolo nota ${notes.length > 1 ? idx + 1 : ""}</label>
+          <input type="text" class="input input-full cap-note-title" data-idx="${idx}" value="${escapeHtml(n.title || "")}" />
+          <label class="small">Markdown</label>
+          <textarea class="raw-editor cap-note-md" data-idx="${idx}" rows="8">${escapeHtml(n.markdown || "")}</textarea>
+        </div>`
+      )
+      .join("");
+
+    wrap.innerHTML = `
+      <div class="row-between">
+        <h4>${escapeHtml(j.title || "Dettaglio job")}</h4>
+        ${_jobStatusBadge(j.status)}
+      </div>
+      ${warningsHtml}
+      ${linksHtml}
+      ${vaultHtml}
+      ${j.status === "completed" || j.status === "saved" ? editorsHtml : `<div class="muted small" style="margin:.6rem 0">Stato attuale: ${escapeHtml(j.status)}</div>`}
+      <div class="row-gap wrap" style="margin-top:.8rem">
+        ${j.status === "completed" ? '<button id="btn-cap-save-md" class="btn btn-secondary btn-sm">Salva modifiche</button>' : ""}
+        ${j.status === "completed" ? '<button id="btn-cap-save-vault" class="btn btn-primary btn-sm">Salva nel vault e in Teo</button>' : ""}
+        ${j.status === "failed" || j.status === "completed" ? '<button id="btn-cap-retry" class="btn btn-secondary btn-sm">Riprova</button>' : ""}
+        <button id="btn-cap-delete" class="btn btn-danger-ghost btn-sm">Elimina</button>
+      </div>
+    `;
+
+    const collectNotes = () => {
+      const titles = [...wrap.querySelectorAll(".cap-note-title")];
+      const mds = [...wrap.querySelectorAll(".cap-note-md")];
+      return titles.map((tEl, i) => ({
+        title: tEl.value.trim(),
+        markdown: mds[i] ? mds[i].value : "",
+      }));
+    };
+
+    if ($("btn-cap-save-md")) {
+      $("btn-cap-save-md").onclick = async () => {
+        const btn = $("btn-cap-save-md");
+        setButtonLoading(btn, true, "Salvataggio...");
+        try {
+          await api(`/api/jobs/${jobId}/markdown`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ notes: collectNotes() }),
+          });
+          toast("Modifiche Markdown salvate");
+          await openCaptureJobDetail(jobId);
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          setButtonLoading(btn, false);
+        }
+      };
+    }
+
+    if ($("btn-cap-save-vault")) {
+      $("btn-cap-save-vault").onclick = async () => {
+        const btn = $("btn-cap-save-vault");
+        setButtonLoading(btn, true, "Salvataggio nel vault...");
+        try {
+          await api(`/api/jobs/${jobId}/markdown`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ notes: collectNotes() }),
+          });
+          const res = await api(`/api/jobs/${jobId}/save-to-vault`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          toast(res.message || "Note salvate nel vault");
+          await loadBootstrap();
+          populateCaptureCourseSelect();
+          await loadCaptureJobs();
+          await openCaptureJobDetail(jobId);
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          setButtonLoading(btn, false);
+        }
+      };
+    }
+
+    if ($("btn-cap-retry")) {
+      $("btn-cap-retry").onclick = async () => {
+        await api(`/api/jobs/${jobId}/retry`, { method: "POST" });
+        toast("Job rimesso in coda");
+        await loadCaptureJobs();
+      };
+    }
+
+    if ($("btn-cap-delete")) {
+      $("btn-cap-delete").onclick = async () => {
+        await api(`/api/jobs/${jobId}`, { method: "DELETE" });
+        _selectedCaptureJobId = null;
+        wrap.innerHTML = '<div class="muted small">Job eliminato.</div>';
+        await loadCaptureJobs();
+        toast("Job eliminato");
+      };
+    }
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+async function submitCaptureUpload() {
+  const input = $("capture-files");
+  const files = input?.files;
+  if (!files || files.length === 0) return toast("Seleziona almeno una foto o un PDF", "err");
+
+  const btn = $("btn-capture-upload");
+  setButtonLoading(btn, true, "Caricamento...");
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  const courseId = $("capture-course-select")?.value || "";
+  const courseName = $("capture-course-name")?.value.trim() || "";
+  const lessonId = $("capture-lesson-select")?.value || "";
+  if (courseId) fd.append("course_id", courseId);
+  if (courseName) fd.append("course", courseName);
+  if (lessonId) fd.append("lesson_id", lessonId);
+  if ($("capture-date")?.value) fd.append("lesson_date", $("capture-date").value);
+  if ($("capture-title")?.value.trim()) fd.append("title", $("capture-title").value.trim());
+  if ($("capture-tags")?.value.trim()) fd.append("tags", $("capture-tags").value.trim());
+  if ($("capture-notes")?.value.trim()) fd.append("user_notes", $("capture-notes").value.trim());
+
+  try {
+    const res = await api("/api/uploads", { method: "POST", body: fd });
+    input.value = "";
+    _selectedCaptureJobId = res.job?.id || null;
+    toast("File caricati: analisi Vision avviata");
+    await loadCaptureJobs();
+    if (_selectedCaptureJobId) await openCaptureJobDetail(_selectedCaptureJobId);
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    setButtonLoading(btn, false);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strumenti Vault & WebDAV
+// ---------------------------------------------------------------------------
+
+async function openVaultToolsView() {
+  showView("vault-tools");
+  await loadVaultToolsData();
+}
+
+async function loadVaultToolsData() {
+  const folderSel = $("vault-tools-folder");
+  const davEl = $("vault-webdav-status");
+  try {
+    const [fData, wData] = await Promise.all([api("/api/vault/folders"), api("/api/vault/webdav-status")]);
+    if (folderSel) {
+      const prev = folderSel.value;
+      folderSel.innerHTML = '<option value="">Tutto il vault</option>';
+      for (const f of fData.folders || []) {
+        if (!f.rel_path) continue;
+        const opt = document.createElement("option");
+        opt.value = f.rel_path;
+        opt.textContent = `${f.rel_path} (${f.note_count} note)`;
+        if (f.rel_path === prev) opt.selected = true;
+        folderSel.appendChild(opt);
+      }
+    }
+    if (davEl) {
+      davEl.innerHTML = `
+        <div><strong>Stato:</strong> ${wData.enabled ? '<span class="badge badge-accent">Attivo</span>' : '<span class="badge badge-muted">Disabilitato</span>'}</div>
+        <div style="margin-top:.4rem"><strong>Percorso HTTP:</strong> <code>${escapeHtml(wData.path || "/webdav")}</code></div>
+        <div><strong>Utente:</strong> <code>${escapeHtml(wData.username || "teo")}</code> · <strong>Password:</strong> ${wData.password_configured ? "configurata" : "non configurata (.env)"}</div>
+        <div><strong>Pulizia automatica wikilink orfani:</strong> ${wData.auto_clean_links ? "attiva" : "disattivata"}</div>
+      `;
+    }
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+async function runVaultTool(endpoint, payload, label) {
+  const out = $("vault-tools-output");
+  if (out) out.textContent = "Esecuzione in corso...";
+  try {
+    const res = await api(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+    if (out) {
+      out.innerHTML = `<strong>${escapeHtml(label)}</strong><pre style="white-space:pre-wrap;margin-top:.4rem">${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
+    }
+    toast(label);
+  } catch (err) {
+    if (out) out.textContent = `Errore: ${err.message}`;
+    toast(err.message, "err");
+  }
+}

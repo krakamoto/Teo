@@ -7,14 +7,39 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import asyncio
 
-from . import agy_client, notation, obsidian, pdf_utils, prompts, quota, usage, sync_client
-from .config import DEFAULT_FAST_MODEL, DEFAULT_THEORY_MODEL, STATIC_DIR, UPLOADS_DIR, ensure_dirs
+from . import (
+    agy_client,
+    auth,
+    capture_routes,
+    notation,
+    obsidian,
+    pdf_utils,
+    prompts,
+    quota,
+    sync_client,
+    sync_routes,
+    usage,
+    vault_routes,
+    vision_pipeline,
+    webdav,
+)
+from .config import (
+    DEFAULT_FAST_MODEL,
+    DEFAULT_THEORY_MODEL,
+    DEFAULT_VISION_MODEL,
+    STATIC_DIR,
+    UPLOADS_DIR,
+    ensure_dirs,
+    get_webdav_path,
+    is_webdav_enabled,
+)
 from .db import (
     get_all_settings,
     get_db,
@@ -36,7 +61,9 @@ async def lifespan(_: FastAPI):
     quota_task = asyncio.create_task(quota.background_loop())
     sync_task = asyncio.create_task(_startup_sync())
     sync_loop_task = asyncio.create_task(sync_client.background_sync_loop())
+    vision_pipeline.capture_worker.start()
     yield
+    await vision_pipeline.capture_worker.stop()
     quota_task.cancel()
     sync_task.cancel()
     sync_loop_task.cancel()
@@ -104,6 +131,20 @@ STARTUP_CODE_VERSION = _compute_code_version()
 
 app = FastAPI(title="Teo", lifespan=lifespan)
 ensure_dirs()
+app.add_middleware(auth.AuthMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.add_middleware(auth.SecurityHeadersMiddleware)
+
+app.include_router(auth.router)
+app.include_router(sync_routes.router)
+app.include_router(capture_routes.router)
+app.include_router(vault_routes.router)
+app.include_router(webdav.router)
 app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -119,8 +160,10 @@ class SettingsUpdate(BaseModel):
     quiz_model: str | None = None
     quiz_ask_model: str | None = None
     fast_model: str | None = None
+    vision_model: str | None = None
     theory_expansion: str | None = None
     auto_save_obsidian: str | None = None
+    auto_save_capture: str | None = None
     # Sync settings
     sync_enabled: str | None = None
     sync_server_url: str | None = None
@@ -377,8 +420,11 @@ def _collect_sources_text(conn, lesson_id: str, vault_root: Path, max_total_char
         cap = min(remaining, per_source_cap)
         stype = src["source_type"]
         label = src["label"]
+        extracted_md = (src["extracted_md"] if "extracted_md" in src.keys() else "") or ""
         try:
-            if stype in ("pdf_upload", "pdf_local"):
+            if extracted_md.strip():
+                block = f"--- FONTE ACQUISITA ({stype}): {label} ---\n{extracted_md[:cap]}"
+            elif stype in ("pdf_upload", "pdf_local"):
                 txt = pdf_utils.extract_pdf_text(
                     src["path"],
                     page_start=src["page_start"],
@@ -393,6 +439,8 @@ def _collect_sources_text(conn, lesson_id: str, vault_root: Path, max_total_char
                 note = obsidian.read_vault_note(vault_root, src["path"])
                 body = note["body"][:cap]
                 block = f"--- FONTE OBSIDIAN: {label} ({src['path']}) ---\n{body}"
+            elif stype == "image_upload":
+                block = f"--- FONTE IMMAGINE NON ANCORA ESTRATTA: {label} (esegui estrazione Vision) ---"
             else:
                 continue
             parts.append(block)
@@ -455,12 +503,25 @@ def serve_index():
 @app.get("/api/health")
 def health():
     disk_ver = _compute_code_version()
+    vision_model = DEFAULT_VISION_MODEL
+    try:
+        with get_db() as conn:
+            vision_model = (
+                get_setting(conn, "vision_model", DEFAULT_VISION_MODEL)
+                or DEFAULT_VISION_MODEL
+            )
+    except Exception:
+        pass
     return {
         "status": "ok",
+        "ok": True,
         "pid": os.getpid(),
         "version": STARTUP_CODE_VERSION,
         "disk_version": disk_ver,
         "stale": STARTUP_CODE_VERSION != disk_ver,
+        "vision_model": vision_model,
+        "webdav_enabled": is_webdav_enabled(),
+        "webdav_path": get_webdav_path(),
     }
 
 
@@ -501,6 +562,8 @@ async def api_update_settings(payload: SettingsUpdate):
             updates.append(("quiz_ask_model", payload.quiz_ask_model.strip()))
         if payload.fast_model is not None:
             updates.append(("fast_model", payload.fast_model.strip()))
+        if payload.vision_model is not None:
+            updates.append(("vision_model", payload.vision_model.strip()))
         if payload.theory_expansion is not None:
             exp_val = payload.theory_expansion.strip().lower()
             if exp_val not in prompts.THEORY_EXPANSION_LEVELS:
@@ -511,6 +574,14 @@ async def api_update_settings(payload: SettingsUpdate):
             updates.append(("theory_expansion", exp_val))
         if payload.auto_save_obsidian is not None:
             updates.append(("auto_save_obsidian", payload.auto_save_obsidian.strip().lower()))
+        if payload.auto_save_capture is not None:
+            cap_val = payload.auto_save_capture.strip().lower()
+            if cap_val not in ("true", "false"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Valore non valido per auto_save_capture (usa: true, false)",
+                )
+            updates.append(("auto_save_capture", cap_val))
         if payload.sync_enabled is not None:
             updates.append(("sync_enabled", payload.sync_enabled.strip().lower()))
         if payload.sync_server_url is not None:
@@ -543,12 +614,14 @@ def api_quota():
         chat_model = get_setting(conn, "chat_model") or theory_model
         quiz_model = get_setting(conn, "quiz_model") or get_setting(conn, "fast_model", DEFAULT_FAST_MODEL)
         quiz_ask_model = get_setting(conn, "quiz_ask_model") or chat_model
+        vision_model = get_setting(conn, "vision_model", DEFAULT_VISION_MODEL) or DEFAULT_VISION_MODEL
     report = quota.build_quota_report()
     report["teo_pools"] = {
         "theory": quota.model_pool(theory_model),
         "chat": quota.model_pool(chat_model),
         "quiz": quota.model_pool(quiz_model),
         "quiz_ask": quota.model_pool(quiz_ask_model),
+        "vision": quota.model_pool(vision_model),
     }
     return report
 
@@ -1123,27 +1196,87 @@ async def api_upload_source_pdf(
     page_start: int | None = Form(default=None),
     page_end: int | None = Form(default=None),
 ):
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Carica un file PDF valido")
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Carica un file PDF o un'immagine valida")
+    ext = Path(file.filename).suffix.lower()
+    is_pdf = ext == ".pdf"
+    is_image = ext in vision_pipeline.IMAGE_EXTENSIONS
+    if not is_pdf and not is_image:
+        raise HTTPException(status_code=400, detail="Formato non supportato: carica un PDF o un'immagine")
     with get_db() as conn:
         _get_lesson_or_404(conn, lesson_id)
 
     ensure_dirs()
-    safe_name = obsidian.sanitize_filename(Path(file.filename).stem) + ".pdf"
+    safe_name = obsidian.sanitize_filename(Path(file.filename).stem) + ext
     dest = UPLOADS_DIR / f"lesson_{lesson_id[:8]}_{uuid.uuid4().hex[:8]}_{safe_name}"
     content = await file.read()
     dest.write_bytes(content)
 
+    source_type = "pdf_upload" if is_pdf else "image_upload"
     with get_db() as conn:
         sid = new_id()
         conn.execute(
             "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
-            "VALUES (?, ?, 'pdf_upload', ?, ?, ?, ?, ?)",
-            (sid, lesson_id, file.filename, str(dest), page_start, page_end, now_iso()),
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (sid, lesson_id, source_type, file.filename, str(dest), page_start if is_pdf else None, page_end if is_pdf else None, now_iso()),
         )
         src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
-    pages = pdf_utils.get_pdf_page_count(str(dest))
+    pages = pdf_utils.get_pdf_page_count(str(dest)) if is_pdf else None
     return {"source": src, "pages": pages}
+
+
+@app.post("/api/lessons/{lesson_id}/sources/{source_id}/extract")
+async def api_extract_lesson_source(lesson_id: str, source_id: str):
+    """Run Vision extraction via agy on an image or scanned PDF source and store extracted_md."""
+    with get_db() as conn:
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        course = _get_course_or_404(conn, lesson["course_id"])
+        row = conn.execute(
+            "SELECT * FROM lesson_sources WHERE id = ? AND lesson_id = ?",
+            (source_id, lesson_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Fonte non trovata")
+        src = dict(row)
+        vision_model = (
+            get_setting(conn, "vision_model", DEFAULT_VISION_MODEL) or DEFAULT_VISION_MODEL
+        )
+        vault_root = _vault_root(conn)
+        folder_rel = course.get("obsidian_folder") or ""
+        att_dir = None
+        if vault_root.is_dir() and folder_rel:
+            try:
+                att_dir = obsidian.safe_vault_path(vault_root, folder_rel) / "Allegati"
+            except ValueError:
+                att_dir = None
+        notation_md = course.get("notation_md") or ""
+
+    if src["source_type"] not in ("image_upload", "pdf_upload", "pdf_local"):
+        raise HTTPException(status_code=400, detail="Estrazione Vision disponibile solo per immagini o PDF")
+
+    src_path = Path(src["path"]).expanduser()
+    if not src_path.is_file():
+        raise HTTPException(status_code=404, detail=f"File fonte non trovato: {src_path}")
+
+    extracted_md, saved_figs = await vision_pipeline.extract_source_vision_markdown(
+        src_path,
+        src["source_type"],
+        model=vision_model,
+        page_start=src.get("page_start"),
+        page_end=src.get("page_end"),
+        course_name=course["name"],
+        notation_md=notation_md,
+        attachments_dir=att_dir,
+        source_id=source_id,
+    )
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE lesson_sources SET extracted_md = ? WHERE id = ?",
+            (extracted_md, source_id),
+        )
+        updated = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (source_id,)).fetchone())
+    return {"ok": True, "source": updated, "figures": saved_figs}
 
 
 @app.post("/api/lessons/{lesson_id}/sources/link")
@@ -1184,7 +1317,7 @@ def api_delete_source(source_id: str):
         row = conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (source_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Fonte non trovata")
-        if row["source_type"] == "pdf_upload":
+        if row["source_type"] in ("pdf_upload", "image_upload"):
             p = Path(row["path"])
             if p.is_file() and p.is_relative_to(UPLOADS_DIR):
                 p.unlink(missing_ok=True)

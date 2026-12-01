@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="Theme.Teo.Base" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#5B4BDB</item>
+        <item name="android:windowBackground">#F7F5FC</item>
+        <item name="android:statusBarColor">#F7F5FC</item>
+        <item name="android:navigationBarColor">#F7F5FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">true</item>
+    </style>
+
+    <style name="Theme.Teo" parent="Theme.Teo.Base" />
+
+    <style name="Theme.Teo.Light" parent="Theme.Teo.Base" />
+
+    <style name="Theme.Teo.Dark" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#9B8CFF</item>
+        <item name="android:windowBackground">#121119</item>
+        <item name="android:statusBarColor">#121119</item>
+        <item name="android:navigationBarColor">#121119</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">false</item>
+    </style>
+</resources>

@@ -13,6 +13,7 @@ from .config import (
     DEFAULT_FAST_MODEL,
     DEFAULT_THEORY_MODEL,
     DEFAULT_VAULT_PATH,
+    DEFAULT_VISION_MODEL,
     ensure_dirs,
 )
 
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS lesson_sources (
     path TEXT NOT NULL,
     page_start INTEGER,
     page_end INTEGER,
+    extracted_md TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -145,6 +147,34 @@ CREATE TABLE IF NOT EXISTS sync_deletions (
     PRIMARY KEY (table_name, record_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sync_deletions_ts ON sync_deletions(deleted_at);
+
+CREATE TABLE IF NOT EXISTS capture_jobs (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'uploaded',
+    course_id TEXT DEFAULT NULL,
+    target_lesson_id TEXT DEFAULT NULL,
+    course_name TEXT DEFAULT '',
+    lesson_date TEXT DEFAULT '',
+    requested_title TEXT DEFAULT '',
+    user_notes TEXT DEFAULT '',
+    user_tags_json TEXT NOT NULL DEFAULT '[]',
+    original_names_json TEXT NOT NULL DEFAULT '[]',
+    source_files_json TEXT NOT NULL DEFAULT '[]',
+    extracted_text TEXT DEFAULT '',
+    markdown TEXT DEFAULT '',
+    result_json TEXT DEFAULT NULL,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    confidence REAL DEFAULT NULL,
+    error TEXT DEFAULT NULL,
+    saved_lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+    vault_paths_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    processed_at TEXT DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_capture_jobs_status ON capture_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_capture_jobs_course ON capture_jobs(course_id);
+CREATE INDEX IF NOT EXISTS idx_capture_jobs_created ON capture_jobs(created_at DESC);
 """
 
 DELETABLE_TABLES = frozenset({
@@ -310,7 +340,7 @@ def _migrate_integer_ids_to_uuid(conn: sqlite3.Connection) -> None:
             continue
         conn.execute(
             "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, "
-            "page_start, page_end, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "page_start, page_end, extracted_md, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 new_id(),
                 lid,
@@ -319,6 +349,7 @@ def _migrate_integer_ids_to_uuid(conn: sqlite3.Connection) -> None:
                 r["path"],
                 r.get("page_start"),
                 r.get("page_end"),
+                r.get("extracted_md", "") or "",
                 r["created_at"],
             ),
         )
@@ -415,6 +446,8 @@ def _migrate_integer_ids_to_uuid(conn: sqlite3.Connection) -> None:
             ),
         )
 
+    # Ensure settings.updated_at exists before set_setting (legacy DBs may lack it)
+    _ensure_settings_updated_at_column(conn)
     # Reset sync cursor so migrated UUID rows are pushed to the server on next sync
     set_setting(conn, "sync_last_at", "2000-01-01T00:00:00Z")
     conn.execute("PRAGMA foreign_keys = ON")
@@ -423,17 +456,24 @@ def _migrate_integer_ids_to_uuid(conn: sqlite3.Connection) -> None:
 def _ensure_course_notation_columns(conn: sqlite3.Connection) -> None:
     """Safely add notation_md and notation_updated_at columns to existing courses tables."""
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(courses)").fetchall()}
-    if "notation_md" not in cols:
+    if cols and "notation_md" not in cols:
         conn.execute("ALTER TABLE courses ADD COLUMN notation_md TEXT DEFAULT ''")
-    if "notation_updated_at" not in cols:
+    if cols and "notation_updated_at" not in cols:
         conn.execute("ALTER TABLE courses ADD COLUMN notation_updated_at TEXT DEFAULT ''")
 
 
 def _ensure_settings_updated_at_column(conn: sqlite3.Connection) -> None:
     """Safely add updated_at column to existing settings tables."""
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
-    if "updated_at" not in cols:
+    if cols and "updated_at" not in cols:
         conn.execute("ALTER TABLE settings ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+
+
+def _ensure_lesson_sources_extracted_md_column(conn: sqlite3.Connection) -> None:
+    """Safely add extracted_md column to existing lesson_sources tables."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(lesson_sources)").fetchall()}
+    if cols and "extracted_md" not in cols:
+        conn.execute("ALTER TABLE lesson_sources ADD COLUMN extracted_md TEXT NOT NULL DEFAULT ''")
 
 
 def init_db() -> None:
@@ -441,19 +481,23 @@ def init_db() -> None:
     with get_db() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
+        _ensure_settings_updated_at_column(conn)
         if _needs_uuid_migration(conn):
             _migrate_integer_ids_to_uuid(conn)
         else:
             conn.executescript(SCHEMA_SQL)
         _ensure_course_notation_columns(conn)
         _ensure_settings_updated_at_column(conn)
+        _ensure_lesson_sources_extracted_md_column(conn)
 
         defaults = {
             "vault_path": DEFAULT_VAULT_PATH,
             "theory_model": DEFAULT_THEORY_MODEL,
             "fast_model": DEFAULT_FAST_MODEL,
+            "vision_model": DEFAULT_VISION_MODEL,
             "theory_expansion": "bilanciato",
             "auto_save_obsidian": "true",
+            "auto_save_capture": "false",
             "token_budget_daily": "2000000",
             "token_budget_weekly": "10000000",
             "token_reset_hour": "0",
@@ -461,9 +505,18 @@ def init_db() -> None:
         }
         for key, value in defaults.items():
             conn.execute(
-                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, '')",
                 (key, value),
             )
+
+        # Safely upgrade unedited legacy defaults (gemini-3.8-flash-*) to DEFAULT_FAST_MODEL
+        conn.execute(
+            "UPDATE settings SET value = ? "
+            "WHERE key IN ('fast_model', 'quiz_model') "
+            "AND value IN ('gemini-3.8-flash-medium', 'gemini-3.8-flash-low') "
+            "AND (updated_at = '' OR updated_at IS NULL)",
+            (DEFAULT_FAST_MODEL,),
+        )
 
         current_theory = get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL) or DEFAULT_THEORY_MODEL
         current_fast = get_setting(conn, "fast_model", DEFAULT_FAST_MODEL) or DEFAULT_FAST_MODEL
@@ -474,7 +527,7 @@ def init_db() -> None:
         }
         for key, value in task_model_defaults.items():
             conn.execute(
-                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, '')",
                 (key, value),
             )
 

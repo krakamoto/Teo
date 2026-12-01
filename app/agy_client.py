@@ -1,10 +1,11 @@
 import asyncio
 import json
+import math
 import re
 import shutil
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Sequence
 
 from .config import BASE_DIR
 from .usage import record_usage
@@ -14,8 +15,8 @@ FALLBACK_MODELS = [
     {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
     {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)"},
     {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"},
-    {"id": "gemini-3.8-flash-medium", "label": "Gemini 3.8 Flash (Medium)"},
-    {"id": "gemini-3.8-flash-low", "label": "Gemini 3.8 Flash (Low)"},
+    {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)"},
+    {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
     {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
 ]
 
@@ -89,11 +90,47 @@ async def list_models(force: bool = False) -> list[dict[str, str]]:
     return FALLBACK_MODELS
 
 
+def _normalize_add_dirs(add_dirs: Sequence[Path | str] | None) -> list[str]:
+    """Normalize and deduplicate --add-dir paths while preserving order."""
+    if not add_dirs:
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in add_dirs:
+        if item is None:
+            continue
+        raw = str(item).strip()
+        if not raw:
+            continue
+        normalized = str(Path(raw))
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
+
+
+async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
+    """Ensure subprocess is terminated/killed cleanly."""
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            pass
+
+
 async def stream_prompt(
     prompt: str,
     model: str,
     cwd: str | None = None,
     purpose: str = "",
+    add_dirs: Sequence[Path | str] | None = None,
+    timeout: int | float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream text deltas and final metadata from `agy --output-format stream-json`."""
     cwd = cwd or str(BASE_DIR)
@@ -105,9 +142,13 @@ async def stream_prompt(
         "--model",
         model,
         "--disable-slash-commands",
-        "-p",
-        safe_prompt,
     ]
+    for d in _normalize_add_dirs(add_dirs):
+        cmd.extend(["--add-dir", d])
+    has_timeout = timeout is not None and float(timeout) > 0
+    if has_timeout:
+        cmd.extend(["--print-timeout", f"{max(1, int(math.ceil(float(timeout))))}s"])
+    cmd.extend(["-p", safe_prompt])
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -122,10 +163,21 @@ async def stream_prompt(
     final_response = ""
     duration_seconds = 0.0
     got_result = False
+    deadline = (time.monotonic() + float(timeout)) if has_timeout else None
 
     assert proc.stdout is not None
     try:
-        async for raw_line in proc.stdout:
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            else:
+                raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -159,11 +211,23 @@ async def stream_prompt(
                         "type": "error",
                         "message": res.get("error") or f"Esecuzione terminata con stato: {status}",
                     }
-                    await proc.wait()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
                     return
 
-        stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-        rc = await proc.wait()
+        if deadline is not None:
+            remaining = max(0.5, deadline - time.monotonic())
+            stderr_bytes = (
+                await asyncio.wait_for(proc.stderr.read(), timeout=remaining)
+                if proc.stderr
+                else b""
+            )
+            rc = await asyncio.wait_for(proc.wait(), timeout=remaining)
+        else:
+            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+            rc = await proc.wait()
 
         if rc != 0 and not got_result:
             err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() or f"agy exit code {rc}"
@@ -179,16 +243,13 @@ async def stream_prompt(
             "usage": final_usage,
             "duration_seconds": duration_seconds,
         }
+    except asyncio.TimeoutError:
+        yield {
+            "type": "error",
+            "message": f"Timeout esecuzione agy ({max(1, int(math.ceil(float(timeout or 0))))}s)",
+        }
     finally:
-        if proc.returncode is None:
-            try:
-                proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        await _terminate_proc(proc)
 
 
 def _extract_json_from_text(raw: str) -> Any:
@@ -220,6 +281,8 @@ async def run_prompt_json(
     model: str,
     cwd: str | None = None,
     purpose: str = "",
+    add_dirs: Sequence[Path | str] | None = None,
+    timeout: int | float | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Run agy in JSON output mode with schema enforcement and parse the structured payload."""
     cwd = cwd or str(BASE_DIR)
@@ -231,12 +294,20 @@ async def run_prompt_json(
         "--model",
         model,
         "--disable-slash-commands",
+    ]
+    for d in _normalize_add_dirs(add_dirs):
+        cmd.extend(["--add-dir", d])
+    has_timeout = timeout is not None and float(timeout) > 0
+    if has_timeout:
+        cmd.extend(["--print-timeout", f"{max(1, int(math.ceil(float(timeout))))}s"])
+    cmd.extend([
         "--json-schema",
         json.dumps(schema, ensure_ascii=False),
         "-p",
         safe_prompt,
-    ]
+    ])
 
+    effective_timeout = float(timeout) if has_timeout else 240.0
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=cwd,
@@ -244,7 +315,13 @@ async def run_prompt_json(
         stderr=asyncio.subprocess.PIPE,
         limit=16 * 1024 * 1024,
     )
-    stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=240.0)
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(), timeout=effective_timeout
+        )
+    finally:
+        await _terminate_proc(proc)
+
     stdout_str = stdout_bytes.decode("utf-8", errors="replace").strip()
     stderr_str = stderr_bytes.decode("utf-8", errors="replace").strip()
 
