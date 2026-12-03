@@ -2,6 +2,7 @@ import base64
 import re
 import shutil
 import unicodedata
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -498,18 +499,67 @@ def resolve_attachment(vault_root: Path, course_folder: str, filename: str) -> P
 
 _IMAGE_EXTS = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _ALLOWED_ATTACHMENT_EXTS = _IMAGE_EXTS | {".csv", ".txt", ".md", ".json", ".html"}
+_ATTACHMENT_CHECK_EXTS = _IMAGE_EXTS | {".csv", ".txt", ".json", ".html"}
 _TEO_FILE_RE = re.compile(
-    r"<teo-file\s+([^>]*?)>(.*?)</teo-file>",
+    r"(?:```[a-zA-Z0-9_-]*[ \t]*\r?\n)?[ \t]*<teo-file\s+([^>]*?)>(.*?)</teo-file>[ \t]*(?:\r?\n```)?",
     re.IGNORECASE | re.DOTALL,
 )
-_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*"([^"]*)"')
+_ATTR_RE = re.compile(r"""([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_INNER_FENCE_RE = re.compile(
+    r"^\s*```[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$"
+)
+_SVG_EXTRACT_RE = re.compile(r"<svg\b[^>]*>[\s\S]*?</svg>", re.IGNORECASE)
+_SVG_OPEN_TAG_RE = re.compile(r"<svg\b([^>]*)>", re.IGNORECASE)
+_UNESCAPED_AMP_RE = re.compile(
+    r"&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)"
+)
+_FENCED_CODE_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_EMBED_WIKILINK_RE = re.compile(r"!\[\[([^\]|]+?)(?:\|[^\]]*)?\]\]")
+
+
+def _strip_inner_code_fence(body: str) -> str:
+    """Remove an optional Markdown fenced code block wrapping `<teo-file>` content."""
+    stripped = (body or "").strip()
+    m = _INNER_FENCE_RE.match(stripped)
+    return m.group(1).strip() if m else stripped
+
+
+def normalize_and_validate_svg(raw_svg: str) -> str | None:
+    """Normalize an SVG payload (xmlns, bare `&`, code fences) and validate its XML."""
+    cleaned = _strip_inner_code_fence(raw_svg)
+    m = _SVG_EXTRACT_RE.search(cleaned)
+    if not m:
+        return None
+    svg = m.group(0).strip()
+
+    open_m = _SVG_OPEN_TAG_RE.search(svg)
+    if not open_m:
+        return None
+    if "xmlns=" not in open_m.group(1).lower():
+        svg = _SVG_OPEN_TAG_RE.sub(
+            lambda om: f'<svg xmlns="http://www.w3.org/2000/svg"{om.group(1)}>',
+            svg,
+            count=1,
+        )
+
+    svg = _UNESCAPED_AMP_RE.sub("&amp;", svg)
+    try:
+        el = ET.fromstring(svg)
+    except ET.ParseError:
+        return None
+
+    tag = el.tag.lower()
+    if not (tag == "svg" or tag.endswith("}svg")):
+        return None
+    return svg
 
 
 def _sanitize_attachment_filename(raw_name: str, content: str) -> str:
     base = Path(raw_name or "allegato").name
     stem = sanitize_filename(Path(base).stem)
     ext = Path(base).suffix.lower()
-    if not ext and content.lstrip().startswith("<svg"):
+    if not ext and content.lstrip().lower().startswith("<svg"):
         ext = ".svg"
     if ext not in _ALLOWED_ATTACHMENT_EXTS:
         ext = ".txt"
@@ -538,10 +588,15 @@ def extract_and_save_vault_attachments(
     saved_paths: list[str] = []
 
     def _replace(match: re.Match[str]) -> str:
-        attrs = {k.lower(): v for k, v in _ATTR_RE.findall(match.group(1))}
+        attrs = {
+            m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3))
+            for m in _ATTR_RE.finditer(match.group(1))
+        }
         raw_name = attrs.get("name", "").strip()
         encoding = attrs.get("encoding", "").strip().lower()
         body = match.group(2).strip()
+        if encoding != "base64":
+            body = _strip_inner_code_fence(body)
         if not raw_name or not body:
             return match.group(0)
 
@@ -553,6 +608,11 @@ def extract_and_save_vault_attachments(
             if encoding == "base64":
                 target_path.write_bytes(base64.b64decode(body))
             else:
+                if ext == ".svg":
+                    normalized_svg = normalize_and_validate_svg(body)
+                    if normalized_svg is None:
+                        return match.group(0)
+                    body = normalized_svg
                 target_path.write_text(body + "\n", encoding="utf-8")
         except Exception:
             return match.group(0)
@@ -562,3 +622,38 @@ def extract_and_save_vault_attachments(
 
     cleaned_md = _TEO_FILE_RE.sub(_replace, markdown_text)
     return cleaned_md, saved_paths
+
+
+def find_missing_attachments(
+    vault_root: Path,
+    course_folder: str,
+    markdown_text: str,
+    *,
+    only_exts: set[str] | None = None,
+) -> list[str]:
+    """Return deduplicated `![[filename]]` embeds whose attachment file cannot be resolved in the vault."""
+    if not markdown_text:
+        return []
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        return []
+
+    allowed_exts = {e.lower() for e in only_exts} if only_exts is not None else _ATTACHMENT_CHECK_EXTS
+    stripped = _FENCED_CODE_RE.sub("", markdown_text)
+    stripped = _INLINE_CODE_RE.sub("", stripped)
+
+    missing: list[str] = []
+    seen: set[str] = set()
+    for m in _EMBED_WIKILINK_RE.finditer(stripped):
+        clean_name = Path(m.group(1).strip()).name
+        if not clean_name:
+            continue
+        ext = Path(clean_name).suffix.lower()
+        if ext not in allowed_exts:
+            continue
+        if clean_name in seen:
+            continue
+        seen.add(clean_name)
+        if resolve_attachment(root, course_folder, clean_name) is None:
+            missing.append(clean_name)
+    return missing

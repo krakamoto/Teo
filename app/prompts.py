@@ -122,6 +122,7 @@ def build_theory_prompt(
     mode: str = "generate",
     course_notation: str = "",
     expansion_level: str = DEFAULT_THEORY_EXPANSION,
+    missing_svgs: list[str] | None = None,
 ) -> str:
     prior_block = _format_prior_lessons(prior_lessons)
     notation_block = _format_notation_block(course_notation)
@@ -134,6 +135,16 @@ def build_theory_prompt(
         existing_block = (
             "\n### CONTENUTO ATTUALE DELLA NOTA (da aggiornare/migliorare, NON duplicare file)\n"
             f"```markdown\n{existing_md[:24000]}\n```\n"
+        )
+
+    missing_svg_block = ""
+    if missing_svgs:
+        missing_list = ", ".join(f"`{name}`" for name in missing_svgs)
+        missing_svg_block = (
+            "\n### FIGURE SVG ATTUALMENTE MANCANTI NEL VAULT\n"
+            f"Nella nota attuale compaiono link a file `.svg` non presenti in `Allegati/`: {missing_list}.\n"
+            "Se mantieni questi riferimenti nella nota, DEVI rigenerare ciascun file mancante emettendo il "
+            "corrispondente blocco `<teo-file name=\"...\">...</teo-file>` con codice SVG valido.\n"
         )
 
     extra_block = f"\n### ISTRUZIONI SPECIFICHE DELLO STUDENTE\n{user_instructions.strip()}\n" if user_instructions.strip() else ""
@@ -164,14 +175,15 @@ Compito: {mode_desc}
    - Restituisci SOLO il corpo Markdown della nota (SENZA frontmatter YAML `---`, perché lo gestisce l'app).
    - Inizia con `# {lesson_title}` e organizza in sezioni chiare (`## ...`).
    - Usa LaTeX standard (`$...$` inline e `$$...$$` in blocco su riga separata).
-   - Se nella nota esistente è presente la sezione `## Chiarimenti e punti critici` (o link `![[...]]` ad immagini/allegati), PRESERVALI fedelmente.
+   - Se nella nota esistente è presente la sezione `## Chiarimenti e punti critici` o link `![[...]]` ad allegati già esistenti, PRESERVALI fedelmente.
    - **GRAFICI, FIGURE E ALLEGATI NEL VAULT**:
      - NON usare MAI blocchi ```` ```tikz ```` o `\begin{{tikzpicture}}` (non vengono compilati in Obsidian/Teo).
-     - Quando un concetto geometrico, vettoriale, fisico, strutturale o un grafico beneficia di una figura chiara (es. vettori, proiezioni, sistemi di riferimento, corpi deformati, diagrammi), crea un file `.svg` nella cartella `Allegati/` del corso emettendo un blocco nel formato esatto:
+     - **NON scrivere MAI `![[fig-...svg]]` direttamente nel testo per una figura nuova o inesistente**: Obsidian mostrerebbe un allegato rotto! Ogni figura SVG nuova o mancante DEVE essere emessa nel punto esatto del testo come blocco completo:
        `<teo-file name="fig-nome-descrittivo.svg">`
        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 280" width="460" height="280">...</svg>`
        `</teo-file>`
-     - Per gli SVG usa uno sfondo bianco arrotondato (`<rect x="2" y="2" width="..." height="..." rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>`), frecce definite con `<marker>`, colori ad alto contrasto (`#2563eb`, `#dc2626`, `#0d9488`, `#ea580c`, `#0f172a`) e testo ben spaziato senza sovrapposizioni.
+     - Per gli SVG usa sempre `xmlns="http://www.w3.org/2000/svg"`, XML rigorosamente valido (`&amp;` al posto di `&`, evita `<` e `>` nudi dentro `<text>`), sfondo bianco arrotondato (`<rect x="2" y="2" width="..." height="..." rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>`), frecce definite con `<marker>`, colori ad alto contrasto (`#2563eb`, `#dc2626`, `#0d9488`, `#ea580c`, `#0f172a`) e testo ben spaziato senza sovrapposizioni.
+     - NON racchiudere `<teo-file>...</teo-file>` dentro blocchi di codice Markdown (```` ``` ````).
      - Puoi anche creare altri allegati utili (`.csv`, `.txt`, `.json`, `.html`) con `<teo-file name="nome.ext">...</teo-file>`. Teo salverà automaticamente il file in `Allegati/` e sostituirà il blocco con `![[nome.svg]]` (o `[[nome.ext]]`).
    - Se sono presenti fonti qui sotto, attieniti fedelmente al loro contenuto e al loro ordine.
 5. **AGGIORNAMENTO INCREMENTALE DELLA NOTAZIONE DEL CORSO**:
@@ -186,7 +198,7 @@ Compito: {mode_desc}
 {notation_block}
 ### FONTI AUTORIZZATE PER QUESTA LEZIONE
 {sources_text if sources_text.strip() else "(Nessuna fonte esterna allegata: sviluppa rigorosamente l'argomento indicato nel titolo rispettando i prerequisiti sopra.)"}
-{existing_block}{extra_block}"""
+{existing_block}{missing_svg_block}{extra_block}"""
 
 
 def build_chat_prompt(
@@ -268,7 +280,7 @@ Lezione: {lesson_title}
    > [!tip] Chiarimento passo-passo
    > <spiegazione estesa, intuitiva e rigorosa con formule LaTeX che risolve definitivamente il dubbio>
 4. Se esisteva già una sezione `## Chiarimenti e punti critici`, UNISCI i nuovi chiarimenti a quelli già presenti senza perderli ed evitando duplicati.
-5. Se un chiarimento beneficia di un diagramma o grafico esplicativo, NON usare ```` ```tikz ````: genera un file SVG tramite `<teo-file name="fig-chiarimento-breve.svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="...">...</svg></teo-file>` (sfondo bianco `#ffffff`, frecce e label ad alto contrasto); Teo lo salverà automaticamente in `Allegati/` collegandolo con `![[...]]`.
+5. Se un chiarimento beneficia di un diagramma o grafico esplicativo, NON usare ```` ```tikz ```` e **NON scrivere MAI `![[fig-...svg]]` senza codice**: genera sempre il file SVG completo tramite `<teo-file name="fig-chiarimento-breve.svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 280" width="460" height="280">...</svg></teo-file>` (sfondo bianco `#ffffff`, XML valido con `&amp;` al posto di `&`, frecce `<marker>` e label ad alto contrasto, non racchiuso in blocchi di codice ```` ``` ````); Teo lo salverà automaticamente in `Allegati/` collegandolo con `![[...]]`.
 6. Restituisci SOLO il corpo Markdown completo e aggiornato della nota (SENZA frontmatter YAML `---`).
 {notation_block}
 ### NOTA ATTUALE
@@ -281,6 +293,35 @@ Lezione: {lesson_title}
 
 ### ESTRATTO CHAT DELLA LEZIONE
 {chat_block[:24000]}"""
+
+
+def build_missing_svgs_prompt(
+    course_name: str,
+    lesson_title: str,
+    lesson_md: str,
+    missing_svgs: list[str],
+    course_notation: str = "",
+) -> str:
+    notation_block = _format_notation_block(course_notation)
+    files_list = "\n".join(f"- `{name}`" for name in missing_svgs)
+
+    return f"""Nella nota della lezione seguente sono presenti riferimenti `![[...]]` a file `.svg` mancanti nella cartella `Allegati/` del vault Obsidian.
+Corso: {course_name}
+Lezione: {lesson_title}
+
+### FILE SVG DA GENERARE (NOMI ESATTI)
+{files_list}
+
+### ISTRUZIONI RIGOROSE
+1. Genera **ESCLUSIVAMENTE** i blocchi `<teo-file name="NOME_ESATTO.svg">...</teo-file>` per ciascuno dei file elencati sopra, senza alcun testo introduttivo, commento o spiegazione fuori dai tag `<teo-file>`.
+2. Ogni blocco deve contenere un `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 320" width="540" height="320">...</svg>` completo, didattico, geometricamente coerente con il contesto della nota attorno al relativo `![[...]]` e con la notazione del corso.
+3. Usa sfondo bianco arrotondato (`<rect x="2" y="2" width="536" height="316" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>`), frecce definite con `<marker>`, colori ad alto contrasto (`#0f172a`, `#2563eb`, `#dc2626`, `#0d9488`, `#ea580c`, `#64748b`) e testo ben spaziato senza sovrapposizioni.
+4. Produci XML rigorosamente valido (`&amp;` invece di `&`, evita `<` e `>` nudi dentro `<text>`). NON racchiudere i tag `<teo-file>` in blocchi di codice Markdown ```` ``` ````.
+{notation_block}
+### CONTESTO DELLA NOTA
+```markdown
+{lesson_md[:28000]}
+```"""
 
 
 def build_quiz_prompt(

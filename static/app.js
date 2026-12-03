@@ -777,6 +777,67 @@ async function updateLessonStatus(lessonId, newStatus) {
   toast("Stato aggiornato");
 }
 
+function renderMissingAttachmentsBanner() {
+  const banner = $("theory-missing-attachments-banner");
+  if (!banner) return;
+  const detail = state.currentLessonDetail;
+  const missing = Array.isArray(detail?.missing_attachments) ? detail.missing_attachments : [];
+  if (!detail || missing.length === 0) {
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+
+  const lid = detail.lesson.id;
+  const hasMissingSvg = missing.some((name) => name.toLowerCase().endsWith(".svg"));
+  const filesHtml = missing.map((name) => `<code>${escapeHtml(name)}</code>`).join(", ");
+  banner.classList.remove("hidden");
+  banner.innerHTML = `
+    <span><strong>Allegati mancanti nel vault:</strong> ${filesHtml}</span>
+    ${hasMissingSvg ? '<button id="btn-repair-svgs" class="btn btn-primary btn-sm">Genera SVG mancanti</button>' : ""}
+  `;
+
+  const repairBtn = $("btn-repair-svgs");
+  if (repairBtn) {
+    const jobKey = `repair-svgs:${lid}`;
+    setButtonLoading(repairBtn, state.activeJobs.has(jobKey), "Generazione SVG...");
+    repairBtn.onclick = async () => {
+      if (state.activeJobs.has(jobKey)) {
+        toast("Generazione SVG già in corso per questa lezione.", "err");
+        return;
+      }
+      const model = $("theory-model-select")?.value || state.settings?.theory_model || "";
+      startJob(jobKey, `SVG: ${detail.lesson.title.slice(0, 24)}`);
+      setButtonLoading(repairBtn, true, "Generazione SVG...");
+      try {
+        const res = await api(`/api/lessons/${lid}/repair-svgs`, {
+          method: "POST",
+          body: JSON.stringify({ model }),
+        });
+        const savedCount = Array.isArray(res.saved) ? res.saved.length : 0;
+        const stillMissing = Array.isArray(res.missing_attachments) ? res.missing_attachments : [];
+        if (isCurrentLesson(lid)) {
+          await openLesson(lid, "theory");
+        }
+        if (savedCount > 0 && stillMissing.length === 0) {
+          toast(`Creati ${savedCount} file SVG in Allegati!`);
+        } else if (savedCount > 0) {
+          toast(`Creati ${savedCount} SVG, ne mancano ancora ${stillMissing.length}.`, "err");
+        } else {
+          toast("Impossibile generare gli SVG mancanti.", "err");
+        }
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        endJob(jobKey);
+        if (isCurrentLesson(lid) && $("btn-repair-svgs")) {
+          setButtonLoading($("btn-repair-svgs"), false);
+        }
+      }
+    };
+  }
+}
+
 function renderLessonWorkspace() {
   const d = state.currentLessonDetail;
   if (!d) return;
@@ -786,6 +847,7 @@ function renderLessonWorkspace() {
   $("lesson-prefix-badge").textContent = l.number_prefix || String(l.position).padStart(3, "0");
   $("lesson-title-heading").textContent = l.title;
   renderLessonStatusPills(l.status);
+  renderMissingAttachmentsBanner();
 
   const obsBadge = $("lesson-obsidian-badge");
   if (l.obsidian_rel_path) {
@@ -939,6 +1001,9 @@ async function generateTheory() {
             renderer.cancel();
             if (isCurrentLesson(lid)) {
               state.currentLessonDetail.lesson = ev.lesson;
+              state.currentLessonDetail.missing_attachments = Array.isArray(ev.missing_attachments)
+                ? ev.missing_attachments
+                : [];
               renderLessonWorkspace();
               const tok = ev.usage?.total_tokens ? ` · ${ev.usage.total_tokens} token` : "";
               let obsMsg = "";
@@ -1199,11 +1264,18 @@ async function integrateDoubtsIntoNote() {
       {
         signal: controller.signal,
         onEvent(ev) {
-          if (ev.type === "error") {
+          if (ev.type === "status") {
+            if (ev.message && ev.message.toLowerCase().includes("svg")) {
+              toast(ev.message);
+            }
+          } else if (ev.type === "error") {
             throw new Error(ev.message);
           } else if (ev.type === "done") {
             if (isCurrentLesson(lid)) {
               state.currentLessonDetail.lesson = ev.lesson;
+              state.currentLessonDetail.missing_attachments = Array.isArray(ev.missing_attachments)
+                ? ev.missing_attachments
+                : [];
             }
             const msg = ev.obsidian?.updated_existing
               ? `Punti critici integrati e aggiornati su ${ev.obsidian.rel_path}!`

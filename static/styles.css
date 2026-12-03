@@ -991,6 +991,17 @@ h1, h2, h3, h4 {
   margin-bottom: 14px;
 }
 
+.status-banner-warning {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--warning-soft);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
 .theory-content {
   background: #0b1221;
   border: 1px solid var(--border);

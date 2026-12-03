@@ -244,6 +244,10 @@ class GenerateTheoryRequest(BaseModel):
     save_to_obsidian: bool | None = None
 
 
+class RepairSvgsRequest(BaseModel):
+    model: str = ""
+
+
 class ChatSendRequest(BaseModel):
     message: str
     model: str = ""
@@ -696,7 +700,7 @@ def api_vault_asset(filename: str = Query(...), course_folder: str = ""):
     resolved = obsidian.resolve_attachment(root, course_folder, filename)
     if not resolved:
         raise HTTPException(status_code=404, detail="Allegato non trovato")
-    return FileResponse(resolved)
+    return FileResponse(resolved, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------------------
@@ -1128,12 +1132,17 @@ def api_get_lesson_detail(lesson_id: str):
         ]
         prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
         summary = _format_lesson_summary(conn, lesson)
+        root = _vault_root(conn)
+        missing_attachments = obsidian.find_missing_attachments(
+            root, course.get("obsidian_folder") or "", lesson.get("content_md") or ""
+        )
     return {
         "lesson": summary,
         "course": course,
         "sources": sources,
         "doubts": doubts,
         "prior_lessons": prior,
+        "missing_attachments": missing_attachments,
     }
 
 
@@ -1146,6 +1155,15 @@ def api_update_lesson(lesson_id: str, payload: LessonUpdate):
         status = payload.status if payload.status is not None else lesson["status"]
         content_md = payload.content_md if payload.content_md is not None else lesson["content_md"]
         rel_path = payload.obsidian_rel_path.strip() if payload.obsidian_rel_path is not None else lesson["obsidian_rel_path"]
+        if payload.content_md is not None and "<teo-file" in content_md.lower():
+            course = _get_course_or_404(conn, lesson["course_id"])
+            root = _vault_root(conn)
+            content_md, _ = obsidian.extract_and_save_vault_attachments(
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+                course_name=course["name"],
+                markdown_text=content_md,
+            )
 
         conn.execute(
             "UPDATE lessons SET title = ?, number_prefix = ?, status = ?, content_md = ?, obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
@@ -1337,6 +1355,19 @@ def _save_lesson_obsidian_sync(conn, lesson_id: str) -> dict[str, Any]:
     lesson = _get_lesson_or_404(conn, lesson_id)
     course = _get_course_or_404(conn, lesson["course_id"])
     root = _vault_root(conn)
+    content_md = lesson.get("content_md") or f"# {lesson['title']}\n"
+    if "<teo-file" in content_md.lower():
+        content_md, _ = obsidian.extract_and_save_vault_attachments(
+            vault_root=root,
+            course_folder=course.get("obsidian_folder") or "",
+            course_name=course["name"],
+            markdown_text=content_md,
+        )
+        if content_md != (lesson.get("content_md") or ""):
+            conn.execute(
+                "UPDATE lessons SET content_md = ?, updated_at = ? WHERE id = ?",
+                (content_md, now_iso(), lesson_id),
+            )
     res = obsidian.save_lesson_to_vault(
         vault_root=root,
         course_name=course["name"],
@@ -1345,7 +1376,7 @@ def _save_lesson_obsidian_sync(conn, lesson_id: str) -> dict[str, Any]:
         number_prefix=lesson.get("number_prefix") or "",
         title=lesson["title"],
         status=lesson["status"],
-        content_md=lesson.get("content_md") or f"# {lesson['title']}\n",
+        content_md=content_md,
     )
     conn.execute(
         "UPDATE lessons SET obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
@@ -1394,6 +1425,110 @@ def api_reload_lesson_obsidian(lesson_id: str):
 # ---------------------------------------------------------------------------
 
 
+async def _repair_missing_svgs(
+    root: Path,
+    course: dict[str, Any],
+    lesson_title: str,
+    body_md: str,
+    model: str,
+    course_notation: str = "",
+    missing_svgs: list[str] | None = None,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Ask the LLM to materialize missing SVG embeds referenced in `body_md` and save them to `Allegati/`."""
+    course_folder = course.get("obsidian_folder") or ""
+    if missing_svgs is None:
+        missing_svgs = await asyncio.to_thread(
+            obsidian.find_missing_attachments,
+            root,
+            course_folder,
+            body_md,
+            only_exts={".svg"},
+        )
+    if not missing_svgs:
+        return [], [], {}
+
+    prompt = prompts.build_missing_svgs_prompt(
+        course_name=course["name"],
+        lesson_title=lesson_title,
+        lesson_md=body_md,
+        missing_svgs=missing_svgs,
+        course_notation=course_notation,
+    )
+    chunks: list[str] = []
+    response_text = ""
+    usage: dict[str, Any] = {}
+    try:
+        async for ev in agy_client.stream_prompt(prompt, model=model, purpose="teoria"):
+            if ev["type"] == "delta":
+                chunks.append(ev.get("text") or "")
+            elif ev["type"] == "done":
+                response_text = ev.get("response") or "".join(chunks)
+                usage = ev.get("usage") or {}
+            elif ev["type"] == "error":
+                return [], list(missing_svgs), usage
+    except Exception:
+        return [], list(missing_svgs), {}
+
+    if not response_text.strip():
+        return [], list(missing_svgs), usage
+
+    _, newly_saved = await asyncio.to_thread(
+        obsidian.extract_and_save_vault_attachments,
+        vault_root=root,
+        course_folder=course_folder,
+        course_name=course["name"],
+        markdown_text=response_text,
+    )
+    still_missing = await asyncio.to_thread(
+        obsidian.find_missing_attachments,
+        root,
+        course_folder,
+        body_md,
+        only_exts={".svg"},
+    )
+    return newly_saved, still_missing, usage
+
+
+@app.post("/api/lessons/{lesson_id}/repair-svgs")
+async def api_repair_lesson_svgs(lesson_id: str, payload: RepairSvgsRequest):
+    def _prepare():
+        with get_db() as conn:
+            lesson = _get_lesson_or_404(conn, lesson_id)
+            course = _get_course_or_404(conn, lesson["course_id"])
+            root = _vault_root(conn)
+            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
+            model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
+            content_md = lesson.get("content_md") or ""
+            course_folder = course.get("obsidian_folder") or ""
+            missing_svgs = obsidian.find_missing_attachments(
+                root, course_folder, content_md, only_exts={".svg"}
+            )
+            all_missing = obsidian.find_missing_attachments(root, course_folder, content_md)
+        return lesson, course, root, course_notation, model, missing_svgs, all_missing
+
+    lesson, course, root, course_notation, model, missing_svgs, all_missing = await asyncio.to_thread(_prepare)
+    if not missing_svgs:
+        return {"saved": [], "missing_attachments": all_missing, "usage": {}}
+
+    saved, _, usage = await _repair_missing_svgs(
+        root=root,
+        course=course,
+        lesson_title=lesson["title"],
+        body_md=lesson.get("content_md") or "",
+        model=model,
+        course_notation=course_notation,
+        missing_svgs=missing_svgs,
+    )
+    remaining_all = await asyncio.to_thread(
+        obsidian.find_missing_attachments,
+        root,
+        course.get("obsidian_folder") or "",
+        lesson.get("content_md") or "",
+    )
+    return {"saved": saved, "missing_attachments": remaining_all, "usage": usage}
+
+
 @app.post("/api/lessons/{lesson_id}/generate")
 async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequest):
     def _prepare():
@@ -1414,9 +1549,34 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                 if payload.save_to_obsidian is not None
                 else get_setting(conn, "auto_save_obsidian", "true") == "true"
             )
-        return lesson, course, prior, sources_text, course_notation, model, expansion_level, auto_save, root
+            existing_missing_svgs = obsidian.find_missing_attachments(
+                root, course.get("obsidian_folder") or "", lesson.get("content_md") or "", only_exts={".svg"}
+            )
+        return (
+            lesson,
+            course,
+            prior,
+            sources_text,
+            course_notation,
+            model,
+            expansion_level,
+            auto_save,
+            root,
+            existing_missing_svgs,
+        )
 
-    lesson, course, prior, sources_text, course_notation, model, expansion_level, auto_save, root = await asyncio.to_thread(_prepare)
+    (
+        lesson,
+        course,
+        prior,
+        sources_text,
+        course_notation,
+        model,
+        expansion_level,
+        auto_save,
+        root,
+        existing_missing_svgs,
+    ) = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_theory_prompt(
         course_name=course["name"],
@@ -1429,6 +1589,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         mode=payload.mode,
         course_notation=course_notation,
         expansion_level=expansion_level,
+        missing_svgs=existing_missing_svgs,
     )
 
     def _save_result(new_md: str):
@@ -1511,6 +1672,36 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                     body_clean, obs_res, updated, saved_attachments, notation_update = await asyncio.to_thread(
                         _save_result, ev["response"].strip()
                     )
+                    missing_svgs = await asyncio.to_thread(
+                        obsidian.find_missing_attachments,
+                        root,
+                        course.get("obsidian_folder") or "",
+                        body_clean,
+                        only_exts={".svg"},
+                    )
+                    if missing_svgs:
+                        yield _sse(
+                            {
+                                "type": "status",
+                                "message": f"Generazione automatica di {len(missing_svgs)} SVG mancanti ({', '.join(missing_svgs)})...",
+                            }
+                        )
+                        repaired_svgs, _, _ = await _repair_missing_svgs(
+                            root=root,
+                            course=course,
+                            lesson_title=lesson["title"],
+                            body_md=body_clean,
+                            model=model,
+                            course_notation=course_notation,
+                            missing_svgs=missing_svgs,
+                        )
+                        saved_attachments.extend(repaired_svgs)
+                    remaining_missing = await asyncio.to_thread(
+                        obsidian.find_missing_attachments,
+                        root,
+                        course.get("obsidian_folder") or "",
+                        body_clean,
+                    )
                     yield _sse(
                         {
                             "type": "done",
@@ -1518,6 +1709,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                             "lesson": updated,
                             "obsidian": obs_res,
                             "attachments": saved_attachments,
+                            "missing_attachments": remaining_missing,
                             "notation_update": notation_update,
                             "usage": ev.get("usage") or {},
                             "duration_seconds": ev.get("duration_seconds") or 0,
@@ -1782,6 +1974,36 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                     body_clean, obs_res, updated, saved_attachments = await asyncio.to_thread(
                         _save_integrated, ev["response"].strip()
                     )
+                    missing_svgs = await asyncio.to_thread(
+                        obsidian.find_missing_attachments,
+                        root,
+                        course.get("obsidian_folder") or "",
+                        body_clean,
+                        only_exts={".svg"},
+                    )
+                    if missing_svgs:
+                        yield _sse(
+                            {
+                                "type": "status",
+                                "message": f"Generazione automatica di {len(missing_svgs)} SVG mancanti ({', '.join(missing_svgs)})...",
+                            }
+                        )
+                        repaired_svgs, _, _ = await _repair_missing_svgs(
+                            root=root,
+                            course=course,
+                            lesson_title=lesson["title"],
+                            body_md=body_clean,
+                            model=model,
+                            course_notation=course_notation,
+                            missing_svgs=missing_svgs,
+                        )
+                        saved_attachments.extend(repaired_svgs)
+                    remaining_missing = await asyncio.to_thread(
+                        obsidian.find_missing_attachments,
+                        root,
+                        course.get("obsidian_folder") or "",
+                        body_clean,
+                    )
                     yield _sse(
                         {
                             "type": "done",
@@ -1789,6 +2011,7 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                             "lesson": updated,
                             "obsidian": obs_res,
                             "attachments": saved_attachments,
+                            "missing_attachments": remaining_missing,
                             "usage": ev.get("usage") or {},
                         }
                     )
