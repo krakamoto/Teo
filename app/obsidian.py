@@ -1,7 +1,10 @@
 import base64
+import os
 import re
 import shutil
+import tempfile
 import unicodedata
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,8 +12,11 @@ from typing import Any
 
 import yaml
 
-from .config import BACKUPS_DIR
+from . import config
 from .notation import NOTATION_FILENAME
+
+BACKUPS_DIR = config.BACKUPS_DIR
+_ORIG_BACKUPS_DIR = BACKUPS_DIR
 
 SKIP_DIRS = {
     ".obsidian",
@@ -270,14 +276,47 @@ def find_existing_lesson_note(
     return None
 
 
-def backup_vault_file(vault_root: Path, file_path: Path) -> Path:
-    """Save a timestamped backup copy outside the vault before modifying an existing note."""
-    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Write bytes atomically via a temporary file in the same directory and os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".teo_tmp_", suffix=dest.suffix or ".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    """Write UTF-8 text atomically via temporary file and os.replace."""
+    _atomic_write_bytes(dest, content.encode("utf-8"))
+
+
+def backup_vault_file(vault_root: Path, file_path: Path, max_backups: int = 100) -> Path:
+    """Save a collision-safe timestamped backup copy outside the vault and prune old backups."""
+    backups_dir = BACKUPS_DIR if BACKUPS_DIR != _ORIG_BACKUPS_DIR else config.BACKUPS_DIR
+    backups_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    uniq = uuid.uuid4().hex[:6]
     rel = str(file_path.resolve().relative_to(vault_root.expanduser().resolve()))
     safe_name = rel.replace("/", "__")
-    backup_path = BACKUPS_DIR / f"{ts}__{safe_name}"
+    backup_path = backups_dir / f"{ts}_{uniq}__{safe_name}"
     shutil.copy2(file_path, backup_path)
+    try:
+        entries = sorted(
+            (p for p in backups_dir.iterdir() if p.is_file() and not p.name.endswith(".db")),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in entries[max_backups:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
     return backup_path
 
 
@@ -326,7 +365,7 @@ def save_lesson_to_vault(
             meta["created"] = now_str
 
         final_text = serialize_frontmatter(meta, body_clean)
-        existing_path.write_text(final_text, encoding="utf-8")
+        _atomic_write_text(existing_path, final_text)
         rel_out = str(existing_path.relative_to(root))
         try:
             from . import vault_maintenance
@@ -367,7 +406,7 @@ def save_lesson_to_vault(
         "status": status or "in_corso",
     }
     final_text = serialize_frontmatter(meta, body_clean)
-    new_path.write_text(final_text, encoding="utf-8")
+    _atomic_write_text(new_path, final_text)
     rel_out = str(new_path.relative_to(root))
     try:
         from . import vault_maintenance
@@ -445,7 +484,7 @@ def save_course_notation(
         meta["updated"] = now_str
         if "created" not in meta:
             meta["created"] = now_str
-        target_path.write_text(serialize_frontmatter(meta, body_clean), encoding="utf-8")
+        _atomic_write_text(target_path, serialize_frontmatter(meta, body_clean))
         return {
             "rel_path": rel_path,
             "abs_path": str(target_path),
@@ -464,7 +503,7 @@ def save_course_notation(
         "created": now_str,
         "updated": now_str,
     }
-    target_path.write_text(serialize_frontmatter(meta, body_clean), encoding="utf-8")
+    _atomic_write_text(target_path, serialize_frontmatter(meta, body_clean))
     return {
         "rel_path": rel_path,
         "abs_path": str(target_path),
@@ -498,8 +537,8 @@ def resolve_attachment(vault_root: Path, course_folder: str, filename: str) -> P
 
 
 _IMAGE_EXTS = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
-_ALLOWED_ATTACHMENT_EXTS = _IMAGE_EXTS | {".csv", ".txt", ".md", ".json", ".html"}
-_ATTACHMENT_CHECK_EXTS = _IMAGE_EXTS | {".csv", ".txt", ".json", ".html"}
+_ALLOWED_ATTACHMENT_EXTS = _IMAGE_EXTS | {".csv", ".txt", ".md", ".json"}
+_ATTACHMENT_CHECK_EXTS = _IMAGE_EXTS | {".csv", ".txt", ".json"}
 _TEO_FILE_RE = re.compile(
     r"(?:```[a-zA-Z0-9_-]*[ \t]*\r?\n)?[ \t]*<teo-file\s+([^>]*?)>(.*?)</teo-file>[ \t]*(?:\r?\n```)?",
     re.IGNORECASE | re.DOTALL,
@@ -606,14 +645,14 @@ def extract_and_save_vault_attachments(
 
         try:
             if encoding == "base64":
-                target_path.write_bytes(base64.b64decode(body))
+                _atomic_write_bytes(target_path, base64.b64decode(body))
             else:
                 if ext == ".svg":
                     normalized_svg = normalize_and_validate_svg(body)
                     if normalized_svg is None:
                         return match.group(0)
                     body = normalized_svg
-                target_path.write_text(body + "\n", encoding="utf-8")
+                _atomic_write_text(target_path, body + "\n")
         except Exception:
             return match.group(0)
 

@@ -20,10 +20,14 @@ public class UploadJobService extends JobService {
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private volatile boolean running;
+    private volatile boolean cancelled;
 
     @Override
     public boolean onStartJob(JobParameters params) {
-        if (running) return true;
+        if (running) {
+            jobFinished(params, false);
+            return false;
+        }
         SharedPreferences networkPrefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         String serverUrl = networkPrefs.getString("server_url", DEFAULT_SERVER_URL);
         if (!TrustedNetworkManager.canContactServer(getApplicationContext(), serverUrl)) {
@@ -32,12 +36,13 @@ public class UploadJobService extends JobService {
             return false;
         }
         running = true;
+        cancelled = false;
         UploadQueueStore.requeueUploading(getApplicationContext());
         executor.execute(() -> {
             boolean reschedule = false;
             boolean hardFailure = false;
             try {
-                while (true) {
+                while (!cancelled) {
                     TeoModels.UploadQueueItem item = UploadQueueStore.claimNext(getApplicationContext());
                     if (item == null) break;
                     try {
@@ -52,23 +57,35 @@ public class UploadJobService extends JobService {
                             if (response.code >= 500 || response.code == 429) {
                                 UploadQueueStore.markPending(getApplicationContext(), item.id, message);
                                 reschedule = true;
+                                break;
                             } else {
                                 UploadQueueStore.markFailed(getApplicationContext(), item.id, message);
-                                hardFailure = true;
+                                notifyQueueChanged();
+                                continue;
                             }
-                            break;
                         }
                         UploadQueueStore.remove(getApplicationContext(), item.id);
                         UploadQueueStore.deleteLocalFiles(item);
                         notifyQueueChanged();
+                    } catch (java.io.FileNotFoundException error) {
+                        UploadQueueStore.markFailed(getApplicationContext(), item.id, safeMessage(error));
+                        notifyQueueChanged();
                     } catch (Exception error) {
-                        UploadQueueStore.markPending(getApplicationContext(), item.id, safeMessage(error));
+                        String msg = safeMessage(error);
+                        if (msg.startsWith("File locale mancante:") || msg.startsWith("Nessun file")) {
+                            UploadQueueStore.markFailed(getApplicationContext(), item.id, msg);
+                            notifyQueueChanged();
+                            continue;
+                        }
+                        UploadQueueStore.markPending(getApplicationContext(), item.id, msg);
                         reschedule = true;
                         break;
                     }
                 }
             } finally {
-                if (!hardFailure && UploadQueueStore.pendingCount(getApplicationContext()) > 0 && !reschedule) reschedule = true;
+                if (cancelled || (!hardFailure && UploadQueueStore.pendingCount(getApplicationContext()) > 0 && !reschedule)) {
+                    reschedule = true;
+                }
                 notifyQueueChanged();
                 running = false;
                 jobFinished(params, reschedule);
@@ -79,6 +96,7 @@ public class UploadJobService extends JobService {
 
     @Override
     public boolean onStopJob(JobParameters params) {
+        cancelled = true;
         return true;
     }
 

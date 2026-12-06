@@ -63,9 +63,10 @@ final class UploadPart {
 final class ApiClient {
     static final String SESSION_COOKIE_NAME = "teo_session";
 
-    private String baseUrl;
-    private String cookie = "";
-    private String certificatePin = "";
+    private static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+    private volatile String baseUrl;
+    private volatile String cookie = "";
+    private volatile String certificatePin = "";
 
     ApiClient(String baseUrl) {
         setBaseUrl(baseUrl);
@@ -118,24 +119,28 @@ final class ApiClient {
     ApiResponse upload(String path, ContentResolver resolver, Map<String, String> fields, List<UploadPart> files) throws IOException {
         String boundary = "----TeoBoundary" + System.currentTimeMillis();
         HttpURLConnection connection = open("POST", path);
-        connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-        connection.setDoOutput(true);
-        connection.setChunkedStreamingMode(0);
+        try {
+            connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+            connection.setDoOutput(true);
+            connection.setChunkedStreamingMode(0);
 
-        List<HttpHeaderUtils.MultipartPartData> parts = new ArrayList<>();
-        for (UploadPart file : files) {
-            parts.add(new HttpHeaderUtils.MultipartPartData(
-                file.fileName,
-                file.mimeType,
-                () -> resolver.openInputStream(file.uri)
-            ));
+            List<HttpHeaderUtils.MultipartPartData> parts = new ArrayList<>();
+            for (UploadPart file : files) {
+                parts.add(new HttpHeaderUtils.MultipartPartData(
+                    file.fileName,
+                    file.mimeType,
+                    () -> resolver.openInputStream(file.uri)
+                ));
+            }
+
+            try (DataOutputStream output = new DataOutputStream(connection.getOutputStream())) {
+                HttpHeaderUtils.writeMultipartBody(output, boundary, fields, parts);
+            }
+
+            return readResponse(connection);
+        } finally {
+            connection.disconnect();
         }
-
-        try (DataOutputStream output = new DataOutputStream(connection.getOutputStream())) {
-            HttpHeaderUtils.writeMultipartBody(output, boundary, fields, parts);
-        }
-
-        return readResponse(connection);
     }
 
     private HttpURLConnection open(String method, String path) throws IOException {
@@ -208,32 +213,46 @@ final class ApiClient {
 
     private ApiResponse request(String method, String path, byte[] body, String contentType) throws IOException {
         HttpURLConnection connection = open(method, path);
-        if (body != null) {
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", contentType);
-            connection.setFixedLengthStreamingMode(body.length);
-            try (DataOutputStream output = new DataOutputStream(connection.getOutputStream())) {
-                output.write(body);
+        try {
+            if (body != null) {
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", contentType);
+                connection.setFixedLengthStreamingMode(body.length);
+                try (DataOutputStream output = new DataOutputStream(connection.getOutputStream())) {
+                    output.write(body);
+                }
             }
+            return readResponse(connection);
+        } finally {
+            connection.disconnect();
         }
-        return readResponse(connection);
     }
 
     private ApiResponse readResponse(HttpURLConnection connection) throws IOException {
-        int code = connection.getResponseCode();
-        InputStream stream = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
-        String body = stream == null ? "" : readAll(stream);
-        String setCookie = connection.getHeaderField("Set-Cookie");
-        cookie = HttpHeaderUtils.resolveSessionCookie(cookie, connection.getHeaderFields(), SESSION_COOKIE_NAME);
-        connection.disconnect();
-        return new ApiResponse(code, body, setCookie);
+        try {
+            int code = connection.getResponseCode();
+            InputStream stream = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+            String body = stream == null ? "" : readAll(stream);
+            String setCookie = connection.getHeaderField("Set-Cookie");
+            cookie = HttpHeaderUtils.resolveSessionCookie(cookie, connection.getHeaderFields(), SESSION_COOKIE_NAME);
+            return new ApiResponse(code, body, setCookie);
+        } finally {
+            connection.disconnect();
+        }
     }
 
     private static String readAll(InputStream input) throws IOException {
         try (InputStream stream = input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
+            int total = 0;
             int read;
-            while ((read = stream.read(buffer)) != -1) output.write(buffer, 0, read);
+            while ((read = stream.read(buffer)) != -1) {
+                total += read;
+                if (total > MAX_RESPONSE_BYTES) {
+                    throw new IOException("Risposta server troppo grande (>16 MB).");
+                }
+                output.write(buffer, 0, read);
+            }
             return output.toString(StandardCharsets.UTF_8.name());
         }
     }

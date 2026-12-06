@@ -71,6 +71,7 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 public class MainActivity extends AppCompatActivity {
     private static final String PREFS = "teo";
@@ -158,6 +159,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView selectedCountBadge;
     private LinearLayout quotaContainer;
     private TextView quotaStatusView;
+    private Button refreshQuotaBtn;
+    private volatile boolean destroyed;
     private LinearLayout historyContainer;
     private TextView historyStatus;
     private LinearProgressIndicator activityProgress;
@@ -187,10 +190,33 @@ public class MainActivity extends AppCompatActivity {
     private final Runnable pollRunnable = new Runnable() {
         @Override
         public void run() {
-            loadJobs(true);
-            handler.postDelayed(this, 6000);
+            if (!destroyed && currentTab == TAB_ACTIVITY) {
+                loadJobs(true);
+            }
+            if (!destroyed) {
+                handler.postDelayed(this, 6000);
+            }
         }
     };
+
+    private boolean isActivityAlive() {
+        return !destroyed && !isFinishing() && !isDestroyed();
+    }
+
+    private void runAsync(Runnable task) {
+        if (destroyed || executor.isShutdown()) return;
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private void runOnUiIfAlive(Runnable task) {
+        runOnUiThread(() -> {
+            if (!isActivityAlive()) return;
+            task.run();
+        });
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -244,6 +270,8 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
+        handler.removeCallbacks(pollRunnable);
         if (activeJobDialog != null && activeJobDialog.isShowing()) {
             activeJobDialog.dismiss();
         }
@@ -452,7 +480,7 @@ public class MainActivity extends AppCompatActivity {
         }
         if (index == TAB_ACTIVITY) {
             loadJobs(true);
-            loadQuota();
+            loadQuota(false);
         }
         if (index == TAB_SETTINGS) refreshNetworkStatus();
         if (index == TAB_QUEUE) refreshQueueStatus();
@@ -615,8 +643,8 @@ public class MainActivity extends AppCompatActivity {
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         hdr.addView(text("Quota Google AI", 17, TEXT, Typeface.BOLD), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button refreshQuotaBtn = smallButton("Aggiorna");
-        refreshQuotaBtn.setOnClickListener(v -> loadQuota());
+        refreshQuotaBtn = smallButton("Aggiorna");
+        refreshQuotaBtn.setOnClickListener(v -> loadQuota(true));
         hdr.addView(refreshQuotaBtn);
         card.addView(hdr);
 
@@ -1810,7 +1838,7 @@ public class MainActivity extends AppCompatActivity {
                         loadJobs(true);
                         fetchServerCourses();
                         fetchModelsAndSettings(false);
-                        loadQuota();
+                        loadQuota(false);
                         if (UploadQueueStore.pendingCount(MainActivity.this) > 0) UploadScheduler.schedule(MainActivity.this);
                         refreshQueueStatus();
                     }
@@ -2064,11 +2092,11 @@ public class MainActivity extends AppCompatActivity {
     private void loadJobs(boolean silent) {
         if (!authenticated && passwordRequired) return;
         if (!serverNetworkAllowed(!silent)) return;
-        executor.execute(() -> {
+        runAsync(() -> {
             try {
                 ApiResponse response = api.get("/api/jobs?limit=30");
                 if (response.code == 401) {
-                    runOnUiThread(() -> {
+                    runOnUiIfAlive(() -> {
                         authenticated = false;
                         loginCard.setVisibility(View.VISIBLE);
                     });
@@ -2076,10 +2104,10 @@ public class MainActivity extends AppCompatActivity {
                 }
                 if (!response.isOk()) throw new IOException(response.errorMessage());
                 List<TeoModels.JobSummary> jobs = TeoJsonParser.parseJobsListResponse(response.body);
-                runOnUiThread(() -> renderJobs(jobs));
+                runOnUiIfAlive(() -> renderJobs(jobs));
             } catch (Exception error) {
-                if (!silent) runOnUiThread(() -> toast(safeMessage(error)));
-                runOnUiThread(() -> historyStatus.setText("Storico non disponibile: " + safeMessage(error)));
+                if (!silent) runOnUiIfAlive(() -> toast(safeMessage(error)));
+                runOnUiIfAlive(() -> historyStatus.setText("Storico non disponibile: " + safeMessage(error)));
             }
         });
     }
@@ -2124,11 +2152,11 @@ public class MainActivity extends AppCompatActivity {
         if (jobId == null || jobId.isEmpty()) return;
         if (!serverNetworkAllowed(true)) return;
         toast("Caricamento dettaglio…");
-        executor.execute(() -> {
+        runAsync(() -> {
             try {
                 ApiResponse response = api.get("/api/jobs/" + jobId);
                 if (response.code == 401) {
-                    runOnUiThread(() -> {
+                    runOnUiIfAlive(() -> {
                         authenticated = false;
                         loginCard.setVisibility(View.VISIBLE);
                     });
@@ -2137,9 +2165,9 @@ public class MainActivity extends AppCompatActivity {
                 if (!response.isOk()) throw new IOException(response.errorMessage());
                 TeoModels.JobDetail job = TeoJsonParser.parseJobDetailResponse(response.body);
                 if (job == null) throw new IOException("Risposta dettaglio job non valida.");
-                runOnUiThread(() -> showJobDialog(job));
+                runOnUiIfAlive(() -> showJobDialog(job));
             } catch (Exception error) {
-                runOnUiThread(() -> toast(safeMessage(error)));
+                runOnUiIfAlive(() -> toast(safeMessage(error)));
             }
         });
     }
@@ -2639,15 +2667,36 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    private void loadQuota() {
-        if (quotaStatusView == null || !serverNetworkAllowed(false)) return;
-        executor.execute(() -> {
+    private void loadQuota(boolean forceRefresh) {
+        if (quotaStatusView == null || !serverNetworkAllowed(forceRefresh)) return;
+        if (forceRefresh) {
+            quotaStatusView.setText("Aggiornamento quota in corso…");
+            if (refreshQuotaBtn != null) refreshQuotaBtn.setEnabled(false);
+        }
+        runAsync(() -> {
             try {
-                ApiResponse resp = api.get("/api/quota");
-                if (!resp.isOk()) return;
+                ApiResponse resp = forceRefresh
+                    ? api.postJson("/api/quota/refresh", "{}")
+                    : api.get("/api/quota");
+                if (!resp.isOk()) {
+                    String err = resp.errorMessage();
+                    runOnUiIfAlive(() -> {
+                        if (refreshQuotaBtn != null) refreshQuotaBtn.setEnabled(true);
+                        quotaStatusView.setText("Errore quota: " + err);
+                    });
+                    return;
+                }
                 TeoModels.QuotaSummary summary = TeoJsonParser.parseQuotaResponse(resp.body);
-                runOnUiThread(() -> renderQuota(summary));
-            } catch (Exception ignored) {
+                runOnUiIfAlive(() -> {
+                    if (refreshQuotaBtn != null) refreshQuotaBtn.setEnabled(true);
+                    renderQuota(summary);
+                });
+            } catch (Exception error) {
+                String msg = safeMessage(error);
+                runOnUiIfAlive(() -> {
+                    if (refreshQuotaBtn != null) refreshQuotaBtn.setEnabled(true);
+                    quotaStatusView.setText("Errore rete quota: " + msg);
+                });
             }
         });
     }

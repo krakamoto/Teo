@@ -26,10 +26,13 @@ def get_sync_token() -> str:
 
 
 def require_token(request: Request) -> None:
-    """Validate X-Teo-Token header with constant-time comparison when TEO_SYNC_TOKEN is set."""
+    """Validate X-Teo-Token header with constant-time comparison (fail-closed if unset)."""
     expected = get_sync_token()
     if not expected:
-        return
+        raise HTTPException(
+            status_code=503,
+            detail="Sincronizzazione disabilitata: TEO_SYNC_TOKEN non configurato sul server.",
+        )
     token = request.headers.get("X-Teo-Token", "")
     if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Token non valido")

@@ -528,17 +528,21 @@ class M1FoundationTests(unittest.TestCase):
 
         # Protected endpoints require auth remotely (including /api/sync/*)
         for path in ("/api/settings", "/api/courses", "/api/sync/status", "/api/sync/check"):
-            r = self.client.get(path, client=remote, headers={"Origin": "http://example.local"})
+            r = self.client.get(path, client=remote, headers={"Origin": "http://192.168.1.50:8765"})
             self.assertEqual(r.status_code, 401, f"Expected 401 on {path}")
             body = r.json()
             self.assertEqual(body["detail"], body["error"])
             self.assertIn("Autenticazione", body["detail"])
-            # Security & CORS headers applied even on 401
+            # Security & CORS headers applied even on 401 for allowed LAN origin
             self.assertEqual(r.headers.get("x-content-type-options"), "nosniff")
             self.assertEqual(r.headers.get("x-frame-options"), "DENY")
             self.assertEqual(r.headers.get("referrer-policy"), "no-referrer")
             self.assertIn("content-security-policy", r.headers)
-            self.assertEqual(r.headers.get("access-control-allow-origin"), "*")
+            self.assertEqual(r.headers.get("access-control-allow-origin"), "http://192.168.1.50:8765")
+
+        r_ext = self.client.get("/api/settings", client=remote, headers={"Origin": "http://example.local"})
+        self.assertEqual(r_ext.status_code, 401)
+        self.assertNotIn("access-control-allow-origin", r_ext.headers)
 
         r_now = self.client.post("/api/sync/now", client=remote)
         self.assertEqual(r_now.status_code, 401)
@@ -549,11 +553,11 @@ class M1FoundationTests(unittest.TestCase):
             self.assertEqual(r.status_code, 200, f"Expected 200 on exempt path {path}")
             self.assertEqual(r.headers.get("x-content-type-options"), "nosniff")
 
-        # OPTIONS preflight passes
+        # OPTIONS preflight passes for LAN origin
         r_opt = self.client.options(
             "/api/settings",
             client=remote,
-            headers={"Origin": "http://example.local", "Access-Control-Request-Method": "GET"},
+            headers={"Origin": "http://192.168.1.50:8765", "Access-Control-Request-Method": "GET"},
         )
         self.assertEqual(r_opt.status_code, 200)
 

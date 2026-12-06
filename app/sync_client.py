@@ -35,8 +35,11 @@ from .db import (
 logger = logging.getLogger("teo.sync")
 
 SYNC_INTERVAL = 300  # 5 minuti
+MAX_SYNC_BACKOFF = 1800  # 30 minuti
 _sync_lock = asyncio.Lock()
 _pending_push_task: asyncio.Task | None = None
+_auth_paused_config: tuple[str, str] | None = None
+_consecutive_sync_failures = 0
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +93,21 @@ def check_server_reachable(url: str, token: str, timeout: float = 5.0) -> bool:
         return False
 
 
+def check_server_status(url: str, token: str, timeout: float = 5.0) -> tuple[bool, str | None]:
+    """Return (reachable, error_reason) distinguishing 401/503 auth/config errors from network errors."""
+    try:
+        resp = _http_get(f"{url}/sync/health", token, timeout=timeout)
+        if resp.get("status") == "ok":
+            return True, None
+        return False, "Risposta inattesa dal server di sync"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return False, "Token di sync non valido (HTTP 401 Unauthorized)"
+        return False, f"Errore HTTP {exc.code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
 # ---------------------------------------------------------------------------
 # Pull (scarica tutto dal server)
 # ---------------------------------------------------------------------------
@@ -115,55 +133,55 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
     with get_db() as conn:
         courses = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM courses WHERE created_at > ? OR notation_updated_at > ? ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM courses WHERE created_at >= ? OR notation_updated_at >= ? ORDER BY created_at ASC, id ASC",
                 (last_sync_at, last_sync_at),
             ).fetchall()
         ]
         lessons = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lessons WHERE updated_at > ? ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM lessons WHERE updated_at >= ? ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
         lesson_sources = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lesson_sources WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM lesson_sources WHERE created_at >= ? ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
         chat_messages = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM chat_messages WHERE created_at > ? OR is_doubt = 1 ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM chat_messages WHERE created_at >= ? OR is_doubt = 1 ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
         doubts = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lesson_doubts WHERE created_at > ? OR integrated = 1 ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM lesson_doubts WHERE created_at >= ? OR integrated = 1 ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
         quizzes = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM quizzes WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM quizzes WHERE created_at >= ? ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
         attempts = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM quiz_attempts WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM quiz_attempts WHERE created_at >= ? ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
         token_usage = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM token_usage WHERE created_at > ? ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM token_usage WHERE created_at >= ? ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
         deletions = [
             dict(r) for r in conn.execute(
-                "SELECT table_name, record_id, deleted_at FROM sync_deletions WHERE deleted_at > ? ORDER BY deleted_at ASC",
+                "SELECT table_name, record_id, deleted_at FROM sync_deletions WHERE deleted_at >= ? ORDER BY deleted_at ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
@@ -209,13 +227,14 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
     """
     Esegue una sync completa (pull + push).
     direction: 'pull' | 'push' | 'both'
-    Ritorna {"ok": bool, "error": str|None, "synced_at": str}
+    Ritorna {"ok": bool, "error": str|None, "auth_error": bool, "synced_at": str}
     """
+    global _auth_paused_config, _consecutive_sync_failures
     async with _sync_lock:
         url, token, enabled = _get_sync_config()
 
         if not enabled or not url:
-            return {"ok": False, "error": "Sync non configurata", "synced_at": None}
+            return {"ok": False, "error": "Sync non configurata", "auth_error": False, "synced_at": None}
 
         try:
             with get_db() as conn:
@@ -236,17 +255,31 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
                 with get_db() as conn:
                     set_setting(conn, "sync_last_at", started_at)
 
+            _auth_paused_config = None
+            _consecutive_sync_failures = 0
             logger.info(f"[sync] Completata ({direction}) @ {synced_at}")
-            return {"ok": True, "error": None, "synced_at": synced_at}
+            return {"ok": True, "error": None, "auth_error": False, "synced_at": synced_at}
+
+        except urllib.error.HTTPError as exc:
+            is_auth = exc.code == 401
+            if is_auth:
+                _auth_paused_config = (url, token)
+            _consecutive_sync_failures += 1
+            msg = f"HTTP Error {exc.code}: {exc.reason}"
+            logger.warning(f"[sync] Errore: {msg}")
+            return {"ok": False, "error": msg, "auth_error": is_auth, "synced_at": None}
 
         except Exception as exc:
+            _consecutive_sync_failures += 1
             logger.warning(f"[sync] Errore: {exc}")
-            return {"ok": False, "error": str(exc), "synced_at": None}
+            return {"ok": False, "error": str(exc), "auth_error": False, "synced_at": None}
 
 
 def schedule_push(delay: float = 0.5) -> None:
     """Schedule a debounced background push when sync is enabled."""
-    global _pending_push_task
+    global _pending_push_task, _auth_paused_config, _consecutive_sync_failures
+    _auth_paused_config = None
+    _consecutive_sync_failures = 0
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -270,13 +303,30 @@ def schedule_push(delay: float = 0.5) -> None:
 
 
 async def background_sync_loop() -> None:
-    """Loop in background che sincronizza ogni SYNC_INTERVAL secondi."""
+    """Loop in background con backoff su errori di rete e pausa su HTTP 401."""
+    global _auth_paused_config
     await asyncio.sleep(10)  # attendi avvio completo
     while True:
+        sleep_s = SYNC_INTERVAL
         try:
-            _, _, enabled = _get_sync_config()
-            if enabled:
-                await sync_now(direction="both")
+            url, token, enabled = _get_sync_config()
+            if enabled and url:
+                if _auth_paused_config == (url, token):
+                    # In pausa su 401 finché l'utente non cambia URL/token o esegue sync manuale
+                    sleep_s = SYNC_INTERVAL
+                else:
+                    if _auth_paused_config is not None:
+                        _auth_paused_config = None
+                    res = await sync_now(direction="both")
+                    if not res["ok"]:
+                        if res.get("auth_error"):
+                            logger.warning(
+                                "[sync-loop] Sync automatica in pausa per HTTP 401 Unauthorized; "
+                                "aggiorna il token di sync nelle impostazioni."
+                            )
+                        else:
+                            shift = min(max(0, _consecutive_sync_failures - 1), 3)
+                            sleep_s = min(MAX_SYNC_BACKOFF, SYNC_INTERVAL * (2 ** shift))
         except Exception as exc:
             logger.warning(f"[sync-loop] {exc}")
-        await asyncio.sleep(SYNC_INTERVAL)
+        await asyncio.sleep(sleep_s)

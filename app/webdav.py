@@ -52,7 +52,10 @@ def _require_basic_auth(request: Request) -> Response | None:
             decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
             if ":" in decoded:
                 u, p = decoded.split(":", 1)
-                if hmac.compare_digest(u, expected_user) and hmac.compare_digest(p, expected_pw):
+                if (
+                    hmac.compare_digest(u.encode("utf-8"), expected_user.encode("utf-8"))
+                    and hmac.compare_digest(p.encode("utf-8"), expected_pw.encode("utf-8"))
+                ):
                     return None
         except Exception:
             pass
@@ -242,7 +245,10 @@ async def _handle_webdav(request: Request, subpath: str = "") -> Response:
             content=target.read_bytes(),
             status_code=200,
             media_type=ctype,
-            headers={"Content-Length": str(st.st_size)},
+            headers={
+                "Content-Length": str(st.st_size),
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     if method == "MKCOL":

@@ -12,6 +12,12 @@ const state = {
   activeQuizResult: null,
   quizQaMessages: [],
   activeJobs: new Map(),
+  lastTheoryBackup: null,
+  courseLoadSeq: 0,
+  lessonLoadSeq: 0,
+  currentTab: "theory",
+  lastSettingsSyncAt: 0,
+  lessonsByCourseCache: new Map(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -183,10 +189,13 @@ async function streamSSE(url, bodyObj, handlers) {
       const lines = part.split("\n");
       for (const line of lines) {
         if (!line.startsWith("data: ")) continue;
+        let ev = null;
         try {
-          const ev = JSON.parse(line.slice(6));
-          handlers.onEvent?.(ev);
-        } catch {}
+          ev = JSON.parse(line.slice(6));
+        } catch {
+          continue;
+        }
+        handlers.onEvent?.(ev);
       }
     }
   }
@@ -229,6 +238,22 @@ function setButtonLoading(btn, loading, loadingText = "Elaborazione...") {
 // ---------------------------------------------------------------------------
 // Markdown + KaTeX + Obsidian Callouts & Wikilinks renderer
 // ---------------------------------------------------------------------------
+
+function sanitizeRenderedHtml(html) {
+  if (window.DOMPurify) {
+    return window.DOMPurify.sanitize(html, {
+      FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "input", "textarea", "select"],
+      FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "onblur"],
+      ALLOW_DATA_ATTR: false,
+    });
+  }
+  // Safe fallback if DOMPurify CDN fails to load offline
+  return String(html || "")
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\bhref\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'href="#"');
+}
 
 function renderMarkdownWithMath(rawMd, courseFolder = "") {
   const text = String(rawMd || "");
@@ -275,7 +300,7 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
 
   // Restore fenced code blocks before marked parses
   for (const c of codeTokens) {
-    safe = safe.replace(c.id, c.raw);
+    safe = safe.replace(c.id, () => c.raw);
   }
 
   let html = "";
@@ -285,6 +310,8 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
     html = `<pre>${escapeHtml(safe)}</pre>`;
   }
 
+  html = sanitizeRenderedHtml(html);
+
   // Transform Obsidian callouts inside blockquotes
   const temp = document.createElement("div");
   temp.innerHTML = html;
@@ -292,8 +319,8 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
   temp.querySelectorAll("blockquote").forEach((bq) => {
     const firstP = bq.querySelector("p");
     if (!firstP) return;
-    const rawHtml = firstP.innerHTML;
-    const m = rawHtml.match(/^\[!(info|tip|question|warning|note|important)\]\s*(.*)$/i);
+    const rawText = (firstP.textContent || "").trim();
+    const m = rawText.match(/^\[!(info|tip|question|warning|note|important)\]\s*(.*)$/i);
     if (!m) return;
     const kind = m[1].toLowerCase();
     const titleText = m[2] || kind.toUpperCase();
@@ -306,7 +333,7 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
         ? "callout callout-warning"
         : "callout";
     bq.className = cls;
-    firstP.innerHTML = `<div class="callout-title">${titleText}</div>`;
+    firstP.innerHTML = `<div class="callout-title">${escapeHtml(titleText)}</div>`;
   });
 
   let finalHtml = temp.innerHTML;
@@ -323,7 +350,7 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
         rendered = `<code>${escapeHtml(tok.tex)}</code>`;
       }
     }
-    finalHtml = finalHtml.replaceAll(tok.id, rendered);
+    finalHtml = finalHtml.replaceAll(tok.id, () => rendered);
   }
   return finalHtml;
 }
@@ -340,12 +367,40 @@ function showView(name) {
   $(`view-${name}`).classList.add("active");
 }
 
+function updateUrlHash(newHash) {
+  const target = newHash ? (newHash.startsWith("#") ? newHash : `#${newHash}`) : "";
+  if (window.location.hash !== target) {
+    history.replaceState(null, "", target || window.location.pathname + window.location.search);
+  }
+}
+
+function parseUrlHash() {
+  const raw = (window.location.hash || "").replace(/^#\/?/, "").trim();
+  if (!raw) return null;
+  const parts = raw.split("/").map(decodeURIComponent);
+  if (parts[0] === "course" && parts[1]) {
+    if (parts[2] === "lesson" && parts[3]) {
+      const validTabs = new Set(["theory", "sources", "chat", "quiz"]);
+      const tab = validTabs.has(parts[4]) ? parts[4] : "theory";
+      return { courseId: parts[1], lessonId: parts[3], tab };
+    }
+    return { courseId: parts[1], lessonId: null, tab: "theory" };
+  }
+  return null;
+}
+
 function showTab(tabName) {
+  const validTabs = new Set(["theory", "sources", "chat", "quiz"]);
+  const nextTab = validTabs.has(tabName) ? tabName : "theory";
+  state.currentTab = nextTab;
   document.querySelectorAll(".tab-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === tabName);
+    b.classList.toggle("active", b.dataset.tab === nextTab);
   });
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-  $(`tab-${tabName}`).classList.add("active");
+  $(`tab-${nextTab}`).classList.add("active");
+  if (state.currentLessonDetail?.lesson?.id && state.currentCourse?.id) {
+    updateUrlHash(`course/${encodeURIComponent(state.currentCourse.id)}/lesson/${encodeURIComponent(state.currentLessonDetail.lesson.id)}/${nextTab}`);
+  }
 }
 
 function openModal(title, htmlOrElement, opts = {}) {
@@ -370,15 +425,17 @@ function closeModal() {
 // Initialization & Data Loading
 // ---------------------------------------------------------------------------
 
-async function loadBootstrap() {
+async function loadBootstrap(opts = {}) {
   const [settingsRes, modelsRes, coursesRes] = await Promise.all([
     api("/api/settings"),
     api("/api/models"),
     api("/api/courses"),
   ]);
   state.settings = settingsRes.settings || {};
+  state.lastSettingsSyncAt = Date.now();
   state.models = modelsRes.models || [];
   state.courses = coursesRes.courses || [];
+  state.lessonsByCourseCache.clear();
 
   const pill = $("vault-status-pill");
   if (settingsRes.vault_exists) {
@@ -392,9 +449,34 @@ async function loadBootstrap() {
   populateModelSelects();
   renderCoursesSidebar();
 
-  if (state.courses.length > 0 && !state.currentCourse) {
+  if (opts.followHash) {
+    const route = parseUrlHash();
+    if (route && state.courses.some((c) => c.id === route.courseId)) {
+      await selectCourse(route.courseId, { updateHash: !route.lessonId });
+      if (route.lessonId && state.lessons.some((l) => l.id === route.lessonId)) {
+        await openLesson(route.lessonId, route.tab);
+      }
+      return;
+    }
+  }
+
+  if (state.currentCourse && state.courses.some((c) => c.id === state.currentCourse.id)) {
+    const activeLessonId = state.currentLessonDetail?.lesson?.id || null;
+    const inLessonView = $("view-lesson")?.classList.contains("active");
+    await selectCourse(state.currentCourse.id, { updateHash: !(inLessonView && activeLessonId) });
+    if (inLessonView && activeLessonId && state.lessons.some((l) => l.id === activeLessonId)) {
+      await openLesson(activeLessonId, state.currentTab || "theory");
+    }
+    return;
+  }
+
+  if (state.courses.length > 0) {
     await selectCourse(state.courses[0].id);
-  } else if (state.courses.length === 0) {
+  } else {
+    state.currentCourse = null;
+    state.lessons = [];
+    state.currentLessonDetail = null;
+    updateUrlHash("");
     showView("welcome");
   }
 }
@@ -612,14 +694,24 @@ function openDeleteCourseModal(course) {
   };
 }
 
-async function selectCourse(courseId) {
-  const data = await api(`/api/courses/${courseId}/lessons`);
-  state.currentCourse = data.course;
-  state.lessons = data.lessons || [];
-  state.currentLessonDetail = null;
-  renderCoursesSidebar();
-  renderCourseHome();
-  showView("course");
+async function selectCourse(courseId, opts = { updateHash: true }) {
+  const seq = ++state.courseLoadSeq;
+  try {
+    const data = await api(`/api/courses/${courseId}/lessons`);
+    if (seq !== state.courseLoadSeq) return;
+    state.currentCourse = data.course;
+    state.lessons = data.lessons || [];
+    state.lessonsByCourseCache.set(courseId, state.lessons);
+    state.currentLessonDetail = null;
+    if (opts.updateHash !== false) {
+      updateUrlHash(`course/${encodeURIComponent(courseId)}`);
+    }
+    renderCoursesSidebar();
+    renderCourseHome();
+    showView("course");
+  } catch (err) {
+    if (seq === state.courseLoadSeq) toast(err.message, "err");
+  }
 }
 
 function renderCourseHome() {
@@ -712,35 +804,79 @@ async function moveLesson(index, delta) {
   const arr = [...state.lessons];
   const [item] = arr.splice(index, 1);
   arr.splice(target, 0, item);
-  await api(`/api/courses/${state.currentCourse.id}/reorder`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ lesson_ids: arr.map((x) => x.id) }),
-  });
-  await selectCourse(state.currentCourse.id);
+  try {
+    await api(`/api/courses/${state.currentCourse.id}/reorder`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lesson_ids: arr.map((x) => x.id) }),
+    });
+    await selectCourse(state.currentCourse.id);
+  } catch (err) {
+    toast(err.message, "err");
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Lesson Workspace
 // ---------------------------------------------------------------------------
 
-async function openLesson(lessonId, tab = "theory") {
-  const [detail, chatRes, quizRes] = await Promise.all([
-    api(`/api/lessons/${lessonId}`),
-    api(`/api/lessons/${lessonId}/chat`),
-    api(`/api/lessons/${lessonId}/quizzes`),
-  ]);
-  state.currentLessonDetail = detail;
-  state.chatMessages = chatRes.messages || [];
-  state.doubts = detail.doubts || [];
-  state.quizzes = quizRes.quizzes || [];
-  state.activeQuizId = state.quizzes[0]?.id || null;
-  state.activeQuizResult = null;
-  state.quizQaMessages = [];
+function updatePrevNextButtons() {
+  const prevBtn = $("btn-prev-lesson");
+  const nextBtn = $("btn-next-lesson");
+  if (!prevBtn || !nextBtn) return;
+  const lid = state.currentLessonDetail?.lesson?.id;
+  const idx = lid ? state.lessons.findIndex((x) => x.id === lid) : -1;
+  const prevLesson = idx > 0 ? state.lessons[idx - 1] : null;
+  const nextLesson = idx >= 0 && idx < state.lessons.length - 1 ? state.lessons[idx + 1] : null;
 
-  renderLessonWorkspace();
-  showView("lesson");
-  showTab(tab);
+  prevBtn.disabled = !prevLesson;
+  prevBtn.title = prevLesson ? `Precedente: ${prevLesson.number_prefix || ""} ${prevLesson.title}`.trim() : "Nessuna lezione precedente";
+  prevBtn.onclick = prevLesson ? () => openLesson(prevLesson.id, state.currentTab || "theory") : null;
+
+  nextBtn.disabled = !nextLesson;
+  nextBtn.title = nextLesson ? `Successiva: ${nextLesson.number_prefix || ""} ${nextLesson.title}`.trim() : "Nessuna lezione successiva";
+  nextBtn.onclick = nextLesson ? () => openLesson(nextLesson.id, state.currentTab || "theory") : null;
+}
+
+function updateUndoTheoryButton() {
+  const undoBtn = $("btn-undo-theory");
+  if (!undoBtn) return;
+  const lid = state.currentLessonDetail?.lesson?.id;
+  const canUndo = Boolean(lid && state.lastTheoryBackup && state.lastTheoryBackup.lessonId === lid);
+  undoBtn.classList.toggle("hidden", !canUndo);
+}
+
+function renderTheoryLivePreview() {
+  const preview = $("theory-live-preview");
+  const editor = $("theory-raw-editor");
+  if (!preview || !editor) return;
+  const folder = state.currentLessonDetail?.course?.obsidian_folder || "";
+  preview.innerHTML = renderMarkdownWithMath(editor.value, folder);
+}
+
+async function openLesson(lessonId, tab = "theory") {
+  const seq = ++state.lessonLoadSeq;
+  try {
+    const [detail, chatRes, quizRes] = await Promise.all([
+      api(`/api/lessons/${lessonId}`),
+      api(`/api/lessons/${lessonId}/chat`),
+      api(`/api/lessons/${lessonId}/quizzes`),
+    ]);
+    if (seq !== state.lessonLoadSeq) return;
+    state.currentLessonDetail = detail;
+    state.chatMessages = chatRes.messages || [];
+    state.doubts = detail.doubts || [];
+    state.quizzes = quizRes.quizzes || [];
+    state.activeQuizId = state.quizzes[0]?.id || null;
+    state.activeQuizResult = null;
+    state.quizQaMessages = [];
+
+    renderLessonWorkspace();
+    showView("lesson");
+    showTab(tab);
+  } catch (err) {
+    if (seq === state.lessonLoadSeq) toast(err.message, "err");
+  }
 }
 
 function renderLessonStatusPills(status) {
@@ -753,28 +889,32 @@ function renderLessonStatusPills(status) {
 }
 
 async function updateLessonStatus(lessonId, newStatus) {
-  await api(`/api/lessons/${lessonId}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ status: newStatus }),
-  });
-  if (state.currentLessonDetail?.lesson?.id === lessonId) {
-    state.currentLessonDetail.lesson.status = newStatus;
-    renderLessonStatusPills(newStatus);
-  }
-  const idx = state.lessons.findIndex((x) => x.id === lessonId);
-  if (idx !== -1) {
-    state.lessons[idx].status = newStatus;
-  }
-  if (state.currentCourse) {
-    const courseSummary = state.courses.find((c) => c.id === state.currentCourse.id);
-    if (courseSummary) {
-      courseSummary.completed_lessons = state.lessons.filter((x) => x.status === "completata").length;
+  try {
+    await api(`/api/lessons/${lessonId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: newStatus }),
+    });
+    if (state.currentLessonDetail?.lesson?.id === lessonId) {
+      state.currentLessonDetail.lesson.status = newStatus;
+      renderLessonStatusPills(newStatus);
     }
-    renderCourseHome();
+    const idx = state.lessons.findIndex((x) => x.id === lessonId);
+    if (idx !== -1) {
+      state.lessons[idx].status = newStatus;
+    }
+    if (state.currentCourse) {
+      const courseSummary = state.courses.find((c) => c.id === state.currentCourse.id);
+      if (courseSummary) {
+        courseSummary.completed_lessons = state.lessons.filter((x) => x.status === "completata").length;
+      }
+      renderCourseHome();
+    }
+    renderCoursesSidebar();
+    toast("Stato aggiornato");
+  } catch (err) {
+    toast(err.message, "err");
   }
-  renderSidebar();
-  toast("Stato aggiornato");
 }
 
 function renderMissingAttachmentsBanner() {
@@ -848,6 +988,13 @@ function renderLessonWorkspace() {
   $("lesson-title-heading").textContent = l.title;
   renderLessonStatusPills(l.status);
   renderMissingAttachmentsBanner();
+  updatePrevNextButtons();
+  updateUndoTheoryButton();
+
+  const modeSel = $("theory-mode-select");
+  if (modeSel) {
+    modeSel.value = (l.content_md || "").trim() ? "improve" : "generate";
+  }
 
   const obsBadge = $("lesson-obsidian-badge");
   if (l.obsidian_rel_path) {
@@ -871,6 +1018,9 @@ function renderLessonWorkspace() {
   // Theory render
   $("theory-render-wrap").innerHTML = renderMarkdownWithMath(l.content_md, c.obsidian_folder);
   $("theory-raw-editor").value = l.content_md || "";
+  if (!$("theory-editor-wrap").classList.contains("hidden")) {
+    renderTheoryLivePreview();
+  }
 
   // Prior & Sources
   $("prior-lessons-count").textContent = d.prior_lessons.length;
@@ -924,9 +1074,13 @@ function renderLessonWorkspace() {
         };
       }
       item.querySelector(".btn-del-src").onclick = async () => {
-        await api(`/api/sources/${src.id}`, { method: "DELETE" });
-        await openLesson(l.id, "sources");
-        toast("Fonte rimossa");
+        try {
+          await api(`/api/sources/${src.id}`, { method: "DELETE" });
+          await openLesson(l.id, "sources");
+          toast("Fonte rimossa");
+        } catch (err) {
+          toast(err.message, "err");
+        }
       };
       sl.appendChild(item);
     }
@@ -955,6 +1109,11 @@ async function generateTheory() {
   const mode = $("theory-mode-select").value;
   const expansion_level = $("theory-expansion-select")?.value || getSavedExpansion();
   const instructions = $("theory-instructions-input").value;
+
+  const prevContent = String(l.content_md || "");
+  if (prevContent.trim()) {
+    state.lastTheoryBackup = { lessonId: lid, contentMd: prevContent };
+  }
 
   const controller = startJob(jobKey, `Teoria: ${l.title.slice(0, 28)}`);
   const genBtn = $("btn-generate-theory");
@@ -1058,7 +1217,41 @@ async function generateTheory() {
     }
   } finally {
     endJob(jobKey);
-    if (isCurrentLesson(lid)) setButtonLoading(genBtn, false);
+    if (isCurrentLesson(lid)) {
+      setButtonLoading(genBtn, false);
+      updateUndoTheoryButton();
+    }
+  }
+}
+
+async function undoLastTheoryGeneration() {
+  const detail = state.currentLessonDetail;
+  const backup = state.lastTheoryBackup;
+  if (!detail || !backup || backup.lessonId !== detail.lesson.id) return;
+  const lid = detail.lesson.id;
+  const btn = $("btn-undo-theory");
+  setButtonLoading(btn, true, "Ripristino...");
+  try {
+    await api(`/api/lessons/${lid}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content_md: backup.contentMd }),
+    });
+    if (state.settings?.auto_save_obsidian === "true") {
+      try {
+        await api(`/api/lessons/${lid}/save-obsidian`, { method: "POST" });
+      } catch {
+        // Ignore if vault isn't configured or offline
+      }
+    }
+    state.lastTheoryBackup = null;
+    await openLesson(lid, "theory");
+    toast("Nota ripristinata alla versione precedente");
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    setButtonLoading(btn, false);
+    updateUndoTheoryButton();
   }
 }
 
@@ -2504,7 +2697,7 @@ async function openSettingsModal() {
     <label class="small">URL server (es. http://192.168.1.100:8765)</label>
     <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="http://192.168.1.100:8765" />
     <label class="small">Token segreto</label>
-    <input id="set-sync-token" type="password" class="input input-full" value="${escapeHtml(s.sync_token || "")}" placeholder="Lascia vuoto per non cambiare" />
+    <input id="set-sync-token" type="password" class="input input-full" value="" placeholder="${s.sync_token_set ? escapeHtml(`Token configurato (${s.sync_token_hint || "***"}) — lascia vuoto per mantenerlo`) : "Inserisci token di sync..."}" />
     <div style="display:flex;gap:.5rem;margin-top:.4rem">
       <button id="set-sync-test" class="btn btn-secondary btn-sm">Testa connessione</button>
       <button id="set-sync-now" class="btn btn-secondary btn-sm">Sincronizza ora</button>
@@ -2517,22 +2710,25 @@ async function openSettingsModal() {
   );
 
   $("set-sync-test").onclick = async () => {
-    $("set-sync-status").textContent = "Verifica...";
+    const statusEl = $("set-sync-status");
+    statusEl.textContent = "Verifica...";
+    statusEl.style.color = "";
     const url = $("set-sync-url").value.trim();
-    const token = $("set-sync-token").value.trim() || s.sync_token || "";
-    // Salva prima, poi testa
-    await api("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sync_server_url: url, sync_token: token || undefined }),
-    });
+    const token = $("set-sync-token").value.trim();
     try {
+      await api("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sync_server_url: url, sync_token: token || undefined }),
+      });
       const r = await api("/api/sync/check", { method: "POST" });
-      $("set-sync-status").textContent = r.reachable ? "✓ Server raggiungibile" : "✗ Non raggiungibile";
-      $("set-sync-status").style.color = r.reachable ? "var(--accent)" : "var(--err, red)";
+      statusEl.textContent = r.reachable
+        ? "✓ Server raggiungibile"
+        : `✗ ${r.error || "Non raggiungibile"}`;
+      statusEl.style.color = r.reachable ? "var(--accent)" : "var(--err, red)";
     } catch (e) {
-      $("set-sync-status").textContent = "✗ Errore: " + (e.message || e);
-      $("set-sync-status").style.color = "var(--err, red)";
+      statusEl.textContent = "✗ Errore: " + (e.message || e);
+      statusEl.style.color = "var(--err, red)";
     }
   };
 
@@ -2552,6 +2748,8 @@ async function openSettingsModal() {
   };
 
   $("set-save").onclick = async () => {
+    const btn = $("set-save");
+    setButtonLoading(btn, true, "Salvataggio...");
     const tokenVal = $("set-sync-token").value.trim();
     const quizModel = $("set-quiz-model").value;
     const body = {
@@ -2569,14 +2767,20 @@ async function openSettingsModal() {
       sync_server_url: $("set-sync-url").value.trim(),
     };
     if (tokenVal) body.sync_token = tokenVal;
-    await api("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    closeModal();
-    await loadBootstrap();
-    toast("Impostazioni salvate");
+    try {
+      await api("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      closeModal();
+      await loadBootstrap();
+      toast("Impostazioni salvate");
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      setButtonLoading(btn, false);
+    }
   };
 }
 
@@ -2588,6 +2792,8 @@ async function openSettingsModal() {
 const GIORNI_IT = ["dom", "lun", "mar", "mer", "gio", "ven", "sab"];
 const GIORNI_SETT_IT = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato", "Domenica"];
 let usageRefreshTimer = null;
+let quotaRetryTimer = null;
+let quotaRetryCount = 0;
 
 function fmtTokens(n) {
   n = Number(n || 0);
@@ -2669,9 +2875,18 @@ async function refreshUsage(force = false) {
     state.usage = u;
     renderUsageWidget(q);
     if ($("usage-modal-root")) renderUsageModalBody();
-    // first load: backend may still be fetching the quota
-    if (!q.available && !q.error) setTimeout(refreshUsage, 5000);
-  } catch {}
+    clearTimeout(quotaRetryTimer);
+    if (q.available || q.error) {
+      quotaRetryCount = 0;
+    } else if (quotaRetryCount < 3) {
+      quotaRetryCount += 1;
+      quotaRetryTimer = setTimeout(() => {
+        if (!document.hidden) refreshUsage(false);
+      }, 5000);
+    }
+  } catch (err) {
+    if (force) throw err;
+  }
 }
 
 function renderUsageModalBody() {
@@ -2726,8 +2941,14 @@ function renderUsageModalBody() {
   $("usage-refresh").onclick = async () => {
     const btn = $("usage-refresh");
     setButtonLoading(btn, true, "Lettura quota...");
-    await refreshUsage(true);
-    toast(state.quota?.error && !state.quota?.available ? state.quota.error : "Quota aggiornata", state.quota?.available ? "ok" : "err");
+    try {
+      await refreshUsage(true);
+      toast(state.quota?.error && !state.quota?.available ? state.quota.error : "Quota aggiornata", state.quota?.available ? "ok" : "err");
+    } catch (err) {
+      toast(err.message || "Errore lettura quota", "err");
+    } finally {
+      if ($("usage-refresh")) setButtonLoading($("usage-refresh"), false);
+    }
   };
 }
 
@@ -2754,9 +2975,19 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("usage-widget").onclick = openUsageModal;
   refreshUsage();
   setInterval(() => {
-    refreshUsage();
-    syncSettingsFromBackend();
+    if (!document.hidden) {
+      refreshUsage();
+    }
   }, 60000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      refreshUsage();
+      if (Date.now() - state.lastSettingsSyncAt > 60000) {
+        state.lastSettingsSyncAt = Date.now();
+        syncSettingsFromBackend();
+      }
+    }
+  });
 
   $("btn-new-lesson").onclick = openNewLessonModal;
   $("btn-course-notation").onclick = openCourseNotationModal;
@@ -2795,9 +3026,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btn-delete-lesson").onclick = async () => {
     if (!state.currentLessonDetail || !confirm("Eliminare questa lezione dall'app? (Il file Obsidian non viene cancellato)"))
       return;
-    await api(`/api/lessons/${state.currentLessonDetail.lesson.id}`, { method: "DELETE" });
-    await selectCourse(state.currentCourse.id);
-    toast("Lezione eliminata");
+    try {
+      await api(`/api/lessons/${state.currentLessonDetail.lesson.id}`, { method: "DELETE" });
+      await selectCourse(state.currentCourse.id);
+      toast("Lezione eliminata");
+    } catch (err) {
+      toast(err.message, "err");
+    }
   };
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -2805,13 +3040,27 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   $("btn-generate-theory").onclick = generateTheory;
+  if ($("btn-undo-theory")) $("btn-undo-theory").onclick = undoLastTheoryGeneration;
   $("btn-save-obsidian").onclick = saveToObsidian;
   $("btn-reload-obsidian").onclick = reloadFromObsidian;
   $("btn-extract-lesson-notation").onclick = extractCurrentLessonNotation;
 
+  let editorPreviewTimer = null;
+  $("theory-raw-editor").addEventListener("input", () => {
+    clearTimeout(editorPreviewTimer);
+    editorPreviewTimer = setTimeout(renderTheoryLivePreview, 200);
+  });
+
   $("btn-toggle-editor").onclick = () => {
-    $("theory-editor-wrap").classList.toggle("hidden");
-    $("theory-render-wrap").classList.toggle("hidden");
+    const editorWrap = $("theory-editor-wrap");
+    const renderWrap = $("theory-render-wrap");
+    const willShow = editorWrap.classList.contains("hidden");
+    editorWrap.classList.toggle("hidden");
+    renderWrap.classList.toggle("hidden");
+    if (willShow) {
+      renderTheoryLivePreview();
+      $("theory-raw-editor").focus();
+    }
   };
   $("btn-cancel-raw-md").onclick = () => {
     $("theory-editor-wrap").classList.add("hidden");
@@ -2917,9 +3166,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   };
   $("btn-clear-chat").onclick = async () => {
     const lid = state.currentLessonDetail.lesson.id;
-    await api(`/api/lessons/${lid}/chat`, { method: "DELETE" });
-    await openLesson(lid, "chat");
-    toast("Chat pulita");
+    try {
+      await api(`/api/lessons/${lid}/chat`, { method: "DELETE" });
+      await openLesson(lid, "chat");
+      toast("Chat pulita");
+    } catch (err) {
+      toast(err.message, "err");
+    }
   };
   $("btn-add-manual-doubt").onclick = async () => {
     const lid = state.currentLessonDetail.lesson.id;
@@ -2995,7 +3248,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
 
-  await loadBootstrap();
+  initQuickSearchAndShortcuts();
+  window.addEventListener("hashchange", async () => {
+    const route = parseUrlHash();
+    if (!route || !state.courses.some((c) => c.id === route.courseId)) return;
+    if (state.currentCourse?.id !== route.courseId) {
+      await selectCourse(route.courseId, { updateHash: false });
+    }
+    if (route.lessonId && state.currentLessonDetail?.lesson?.id !== route.lessonId) {
+      await openLesson(route.lessonId, route.tab);
+    } else if (route.lessonId) {
+      showTab(route.tab);
+    }
+  });
+
+  await loadBootstrap({ followHash: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -3238,19 +3505,27 @@ async function openCaptureJobDetail(jobId) {
 
     if ($("btn-cap-retry")) {
       $("btn-cap-retry").onclick = async () => {
-        await api(`/api/jobs/${jobId}/retry`, { method: "POST" });
-        toast("Job rimesso in coda");
-        await loadCaptureJobs();
+        try {
+          await api(`/api/jobs/${jobId}/retry`, { method: "POST" });
+          toast("Job rimesso in coda");
+          await loadCaptureJobs();
+        } catch (err) {
+          toast(err.message, "err");
+        }
       };
     }
 
     if ($("btn-cap-delete")) {
       $("btn-cap-delete").onclick = async () => {
-        await api(`/api/jobs/${jobId}`, { method: "DELETE" });
-        _selectedCaptureJobId = null;
-        wrap.innerHTML = '<div class="muted small">Job eliminato.</div>';
-        await loadCaptureJobs();
-        toast("Job eliminato");
+        try {
+          await api(`/api/jobs/${jobId}`, { method: "DELETE" });
+          _selectedCaptureJobId = null;
+          wrap.innerHTML = '<div class="muted small">Job eliminato.</div>';
+          await loadCaptureJobs();
+          toast("Job eliminato");
+        } catch (err) {
+          toast(err.message, "err");
+        }
       };
     }
   } catch (err) {
@@ -3349,4 +3624,240 @@ async function runVaultTool(endpoint, payload, label) {
     if (out) out.textContent = `Errore: ${err.message}`;
     toast(err.message, "err");
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// Quick Search (Ctrl+K) & Keyboard Shortcuts
+// ---------------------------------------------------------------------------
+
+function initQuickSearchAndShortcuts() {
+  const backdrop = $("quick-search-backdrop");
+  const input = $("quick-search-input");
+  const resultsEl = $("quick-search-results");
+  const triggerBtn = $("btn-open-quick-search");
+  let activeIdx = 0;
+  let currentMatches = [];
+  let loadingLessons = false;
+
+  const isQuickSearchOpen = () => backdrop && !backdrop.classList.contains("hidden");
+  const isModalOpen = () => $("modal-backdrop") && !$("modal-backdrop").classList.contains("hidden");
+
+  const closeQuickSearch = () => {
+    if (backdrop) backdrop.classList.add("hidden");
+  };
+
+  const ensureAllLessonsCached = async () => {
+    if (loadingLessons) return;
+    const missing = (state.courses || []).filter((c) => !state.lessonsByCourseCache.has(c.id));
+    if (missing.length === 0) return;
+    loadingLessons = true;
+    try {
+      await Promise.all(
+        missing.map(async (c) => {
+          try {
+            const res = await api(`/api/courses/${c.id}/lessons`);
+            state.lessonsByCourseCache.set(c.id, res.lessons || []);
+          } catch {
+            // Skip failed course
+          }
+        })
+      );
+    } finally {
+      loadingLessons = false;
+    }
+  };
+
+  const renderResults = () => {
+    if (!resultsEl || !input) return;
+    const q = input.value.trim().toLowerCase();
+    const items = [];
+
+    for (const c of state.courses || []) {
+      const hayCourse = `${c.name} ${c.obsidian_folder || ""}`.toLowerCase();
+      if (!q || hayCourse.includes(q)) {
+        items.push({
+          kind: "course",
+          courseId: c.id,
+          title: c.name,
+          subtitle: `Corso · ${c.total_lessons || 0} lezioni`,
+        });
+      }
+      const lessons = state.lessonsByCourseCache.get(c.id) || [];
+      for (const l of lessons) {
+        const prefix = l.number_prefix ? `${l.number_prefix} ` : "";
+        const hayLesson = `${prefix}${l.title} ${c.name}`.toLowerCase();
+        if (!q || hayLesson.includes(q)) {
+          items.push({
+            kind: "lesson",
+            courseId: c.id,
+            lessonId: l.id,
+            title: `${prefix}${l.title}`,
+            subtitle: c.name,
+          });
+        }
+      }
+    }
+
+    currentMatches = items.slice(0, 30);
+    if (activeIdx >= currentMatches.length) activeIdx = 0;
+
+    if (currentMatches.length === 0) {
+      resultsEl.innerHTML = `<div class="muted small" style="padding:10px;">${loadingLessons ? "Caricamento lezioni..." : "Nessun risultato trovato."}</div>`;
+      return;
+    }
+
+    resultsEl.innerHTML = currentMatches
+      .map(
+        (it, idx) => `
+        <button type="button" class="quick-search-item${idx === activeIdx ? " active" : ""}" data-idx="${idx}">
+          <div>
+            <div class="quick-search-title">${escapeHtml(it.title)}</div>
+            <div class="quick-search-sub">${escapeHtml(it.subtitle)}</div>
+          </div>
+          <span class="badge ${it.kind === "course" ? "badge-accent" : "badge-muted"}">${it.kind === "course" ? "Corso" : "Lezione"}</span>
+        </button>`
+      )
+      .join("");
+
+    resultsEl.querySelectorAll(".quick-search-item").forEach((btn) => {
+      btn.onclick = () => activateMatch(Number(btn.dataset.idx));
+    });
+  };
+
+  const activateMatch = async (idx) => {
+    const item = currentMatches[idx];
+    if (!item) return;
+    closeQuickSearch();
+    if (item.kind === "course") {
+      await selectCourse(item.courseId);
+    } else {
+      if (state.currentCourse?.id !== item.courseId) {
+        await selectCourse(item.courseId, { updateHash: false });
+      }
+      await openLesson(item.lessonId, "theory");
+    }
+  };
+
+  const openQuickSearch = async () => {
+    if (!backdrop || !input) return;
+    closeModal();
+    activeIdx = 0;
+    input.value = "";
+    backdrop.classList.remove("hidden");
+    renderResults();
+    input.focus();
+    await ensureAllLessonsCached();
+    if (isQuickSearchOpen()) renderResults();
+  };
+
+  if (triggerBtn) triggerBtn.onclick = openQuickSearch;
+  if (backdrop) {
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) closeQuickSearch();
+    };
+  }
+  if (input) {
+    input.addEventListener("input", () => {
+      activeIdx = 0;
+      renderResults();
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (currentMatches.length > 0) {
+          activeIdx = (activeIdx + 1) % currentMatches.length;
+          renderResults();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (currentMatches.length > 0) {
+          activeIdx = (activeIdx - 1 + currentMatches.length) % currentMatches.length;
+          renderResults();
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        activateMatch(activeIdx);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeQuickSearch();
+      }
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    const keyLow = (e.key || "").toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && keyLow === "k") {
+      e.preventDefault();
+      if (isQuickSearchOpen()) closeQuickSearch();
+      else openQuickSearch();
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (isQuickSearchOpen()) {
+        e.preventDefault();
+        closeQuickSearch();
+        return;
+      }
+      if (isModalOpen()) {
+        e.preventDefault();
+        closeModal();
+        return;
+      }
+    }
+
+    if ((e.ctrlKey || e.metaKey) && keyLow === "s") {
+      if (isModalOpen() && $("not-save-btn")) {
+        e.preventDefault();
+        $("not-save-btn").click();
+        return;
+      }
+      const edWrap = $("theory-editor-wrap");
+      if (edWrap && !edWrap.classList.contains("hidden") && $("btn-save-raw-md")) {
+        e.preventDefault();
+        $("btn-save-raw-md").click();
+        return;
+      }
+    }
+
+    const activeEl = document.activeElement;
+    const isTyping =
+      activeEl &&
+      (activeEl.tagName === "INPUT" ||
+        activeEl.tagName === "TEXTAREA" ||
+        activeEl.tagName === "SELECT" ||
+        activeEl.isContentEditable);
+    if (isTyping || isModalOpen() || isQuickSearchOpen()) return;
+
+    const inLessonView = $("view-lesson")?.classList.contains("active");
+    if (!inLessonView) return;
+
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      const tabMap = { "1": "theory", "2": "sources", "3": "chat", "4": "quiz" };
+      if (tabMap[e.key]) {
+        e.preventDefault();
+        showTab(tabMap[e.key]);
+        return;
+      }
+    }
+
+    if (!e.altKey && !e.ctrlKey && !e.metaKey && state.currentTab === "quiz" && !state.activeQuizResult) {
+      const num = Number(e.key);
+      if (num >= 1 && num <= 4) {
+        const cards = Array.from(document.querySelectorAll("#quiz-runner .quiz-question-card"));
+        let targetCard = cards.find((c) => c.contains(activeEl));
+        if (!targetCard) {
+          targetCard = cards.find((c) => !c.querySelector('input[type="radio"]:checked')) || cards[0];
+        }
+        const optInputs = targetCard ? Array.from(targetCard.querySelectorAll('input[type="radio"]')) : [];
+        const opt = optInputs[num - 1];
+        if (opt && !opt.disabled) {
+          e.preventDefault();
+          opt.checked = true;
+          opt.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+    }
+  });
 }

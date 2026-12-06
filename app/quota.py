@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import signal
@@ -33,6 +34,45 @@ _cache: dict[str, Any] = {"ts": 0.0, "payload": None, "error": None}
 _lock = asyncio.Lock()
 _pending_task: asyncio.Task | None = None
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_AUTH_ERROR_MARKERS = (
+    "please sign in",
+    "launch the cli without arguments to sign in",
+    "not authenticated",
+    "login required",
+)
+
+
+def _strip_ansi(raw: bytes) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+
+
+def _is_auth_or_missing_error(err: str | None) -> bool:
+    low = (err or "").lower()
+    return (
+        "non autenticata" in low
+        or "non trovata" in low
+        or any(m in low for m in _AUTH_ERROR_MARKERS)
+    )
+
+
+def _load_cached_statusline() -> None:
+    """Populate in-memory quota cache from disk snapshot at startup if available."""
+    if _cache["payload"] is not None:
+        return
+    out_file = DATA_DIR / "quota_statusline.json"
+    if not out_file.is_file():
+        return
+    try:
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("quota"):
+            _cache["payload"] = data
+            _cache["ts"] = out_file.stat().st_mtime
+    except Exception:
+        pass
+
 
 def _agy_bin() -> str:
     from .agy_client import get_agy_bin
@@ -42,11 +82,12 @@ def _agy_bin() -> str:
 
 def _capture_statusline_blocking(timeout: float = 30.0) -> dict[str, Any]:
     out_file = DATA_DIR / "quota_statusline.json"
+    tmp_file = DATA_DIR / "quota_statusline.tmp.json"
     try:
-        out_file.unlink()
+        tmp_file.unlink()
     except FileNotFoundError:
         pass
-    cmd = f"cat > {shlex.quote(str(out_file))}; echo Teo"
+    cmd = f"cat > {shlex.quote(str(tmp_file))}; echo Teo"
     settings = json.dumps({"statusLine": {"type": "command", "command": cmd}})
 
     pid, fd = pty.fork()
@@ -61,18 +102,35 @@ def _capture_statusline_blocking(timeout: float = 30.0) -> dict[str, Any]:
             os._exit(127)
 
     payload: dict[str, Any] | None = None
+    pty_chunks: list[str] = []
+    pty_buf_len = 0
+    auth_error_detected = False
+    exit_code: int | None = None
     deadline = time.time() + timeout
     try:
         while time.time() < deadline:
             r, _, _ = select.select([fd], [], [], 0.4)
             if r:
                 try:
-                    os.read(fd, 65536)  # drain TUI output so it never blocks
+                    raw = os.read(fd, 65536)
+                    if not raw:
+                        break
+                    cleaned = _strip_ansi(raw)
+                    if cleaned:
+                        pty_chunks.append(cleaned)
+                        pty_buf_len += len(cleaned)
+                        while pty_buf_len > 4096 and len(pty_chunks) > 1:
+                            dropped = pty_chunks.pop(0)
+                            pty_buf_len -= len(dropped)
+                        combined_low = "".join(pty_chunks).lower()
+                        if any(marker in combined_low for marker in _AUTH_ERROR_MARKERS):
+                            auth_error_detected = True
+                            break
                 except OSError:
                     break
-            if out_file.exists():
+            if tmp_file.exists():
                 try:
-                    data = json.loads(out_file.read_text(encoding="utf-8"))
+                    data = json.loads(tmp_file.read_text(encoding="utf-8"))
                     if isinstance(data, dict) and data.get("quota"):
                         payload = data
                         if data.get("plan_tier"):
@@ -98,15 +156,40 @@ def _capture_statusline_blocking(timeout: float = 30.0) -> dict[str, Any]:
         except (ProcessLookupError, PermissionError):
             pass
         try:
-            os.waitpid(pid, 0)
+            _, status = os.waitpid(pid, 0)
+            if os.WIFEXITED(status):
+                exit_code = os.WEXITSTATUS(status)
         except ChildProcessError:
             pass
         try:
             os.close(fd)
         except OSError:
             pass
+        if payload is not None and tmp_file.exists():
+            try:
+                os.replace(tmp_file, out_file)
+            except OSError:
+                pass
+        else:
+            try:
+                tmp_file.unlink()
+            except FileNotFoundError:
+                pass
+
+    if auth_error_detected:
+        raise RuntimeError(
+            "CLI agy non autenticata sul server: esegui 'agy' sul server per effettuare il login."
+        )
 
     if not payload:
+        if exit_code == 127:
+            raise RuntimeError("CLI agy non trovata nel PATH del servizio.")
+        excerpt = " ".join("".join(pty_chunks).split())[-160:]
+        if exit_code is not None and exit_code != 0:
+            detail = f": {excerpt}" if excerpt else ""
+            raise RuntimeError(f"CLI agy terminata con errore (exit {exit_code}){detail}")
+        if excerpt:
+            raise RuntimeError(f"La CLI agy non ha restituito dati di quota (timeout): {excerpt}")
         raise RuntimeError("La CLI agy non ha restituito dati di quota (timeout).")
     return payload
 
@@ -134,7 +217,7 @@ async def refresh_quota(force: bool = False) -> dict[str, Any]:
             if not payload.get("plan_tier") and _cache.get("payload"):
                 payload["plan_tier"] = _cache["payload"].get("plan_tier")
             _cache.update(ts=time.time(), payload=payload, error=None)
-            _store_snapshot(payload.get("quota") or {})
+            await asyncio.to_thread(_store_snapshot, payload.get("quota") or {})
         except Exception as exc:  # keep last known data
             _cache["error"] = str(exc)
         return _cache
@@ -158,12 +241,18 @@ def schedule_refresh(delay: float = 20.0) -> None:
 
 
 async def background_loop() -> None:
+    _load_cached_statusline()
     while True:
         try:
             await refresh_quota(force=False)
         except Exception:
             pass
-        await asyncio.sleep(BACKGROUND_INTERVAL)
+        sleep_s = (
+            60.0
+            if _cache["payload"] is None and not _is_auth_or_missing_error(_cache.get("error"))
+            else BACKGROUND_INTERVAL
+        )
+        await asyncio.sleep(sleep_s)
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +376,7 @@ def model_pool(model_id: str) -> str:
 
 
 def build_quota_report() -> dict[str, Any]:
+    _load_cached_statusline()
     payload = _cache.get("payload")
     now = datetime.now(timezone.utc)
     report: dict[str, Any] = {

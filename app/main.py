@@ -1,12 +1,13 @@
 import hashlib
 import json
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,6 +35,7 @@ from .config import (
     DEFAULT_FAST_MODEL,
     DEFAULT_THEORY_MODEL,
     DEFAULT_VISION_MODEL,
+    MAX_UPLOAD_MB,
     STATIC_DIR,
     UPLOADS_DIR,
     ensure_dirs,
@@ -110,8 +112,14 @@ class NoCacheStaticFiles(StaticFiles):
         return response
 
 
-def _compute_code_version() -> str:
+_CODE_VERSION_CACHE: dict[str, Any] = {"ts": 0.0, "ver": ""}
+
+
+def _compute_code_version(force: bool = False) -> str:
     """Calcola un'impronta veloce di app/*.py e static/* per rilevare aggiornamenti e fare cache-busting."""
+    now = time.monotonic()
+    if not force and _CODE_VERSION_CACHE["ver"] and (now - _CODE_VERSION_CACHE["ts"] < 5.0):
+        return _CODE_VERSION_CACHE["ver"]
     h = hashlib.sha256()
     app_dir = Path(__file__).resolve().parent
     for base in (app_dir, STATIC_DIR):
@@ -125,17 +133,27 @@ def _compute_code_version() -> str:
                 h.update(f"{p.relative_to(base.parent)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
             except OSError:
                 continue
-    return h.hexdigest()[:12]
+    ver = h.hexdigest()[:12]
+    _CODE_VERSION_CACHE["ts"] = now
+    _CODE_VERSION_CACHE["ver"] = ver
+    return ver
 
 
-STARTUP_CODE_VERSION = _compute_code_version()
+STARTUP_CODE_VERSION = _compute_code_version(force=True)
 
 app = FastAPI(title="Teo", lifespan=lifespan)
 ensure_dirs()
 app.add_middleware(auth.AuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=(
+        r"^https?://("
+        r"localhost|127\.0\.0\.1|\[::1\]|"
+        r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+        r"192\.168\.\d{1,3}\.\d{1,3}|"
+        r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+        r")(:\d+)?$"
+    ),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -530,12 +548,22 @@ def health():
     }
 
 
+def _public_settings(raw_settings: dict[str, str]) -> dict[str, Any]:
+    """Return settings dictionary with sync_token masked so secrets never leak over /api/settings."""
+    out: dict[str, Any] = dict(raw_settings)
+    raw_token = out.get("sync_token") or ""
+    out["sync_token_set"] = bool(raw_token)
+    out["sync_token_hint"] = (raw_token[:4] + "***") if raw_token else ""
+    out["sync_token"] = ""
+    return out
+
+
 @app.get("/api/settings")
 def api_get_settings():
     with get_db() as conn:
-        settings = get_all_settings(conn)
-    vault_ok = Path(settings.get("vault_path", "")).expanduser().is_dir()
-    return {"settings": settings, "vault_exists": vault_ok}
+        raw_settings = get_all_settings(conn)
+    vault_ok = Path(raw_settings.get("vault_path", "")).expanduser().is_dir()
+    return {"settings": _public_settings(raw_settings), "vault_exists": vault_ok}
 
 
 def _update_setting_if_changed(conn, key: str, new_value: str) -> bool:
@@ -592,19 +620,21 @@ async def api_update_settings(payload: SettingsUpdate):
         if payload.sync_server_url is not None:
             updates.append(("sync_server_url", payload.sync_server_url.strip().rstrip("/")))
         if payload.sync_token is not None:
-            updates.append(("sync_token", payload.sync_token.strip()))
+            tok_val = payload.sync_token.strip()
+            if tok_val and "***" not in tok_val:
+                updates.append(("sync_token", tok_val))
 
         for key, value in updates:
             if _update_setting_if_changed(conn, key, value) and is_syncable_setting(key):
                 syncable_changed = True
 
-        settings = get_all_settings(conn)
+        raw_settings = get_all_settings(conn)
 
     if syncable_changed:
         sync_client.schedule_push()
 
-    vault_ok = Path(settings.get("vault_path", "")).expanduser().is_dir()
-    return {"settings": settings, "vault_exists": vault_ok}
+    vault_ok = Path(raw_settings.get("vault_path", "")).expanduser().is_dir()
+    return {"settings": _public_settings(raw_settings), "vault_exists": vault_ok}
 
 
 @app.get("/api/usage")
@@ -743,6 +773,7 @@ def api_create_course(payload: CourseCreate):
             (cid, payload.name.strip(), payload.obsidian_folder.strip(), payload.description.strip(), now_iso()),
         )
         course = _get_course_or_404(conn, cid)
+    sync_client.schedule_push()
     return {"course": course}
 
 
@@ -752,6 +783,7 @@ def api_delete_course(course_id: str):
         _get_course_or_404(conn, course_id)
         record_deletion_cascade(conn, "courses", course_id)
         conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+    sync_client.schedule_push()
     return {"deleted": True}
 
 
@@ -1109,6 +1141,7 @@ def api_create_lesson(course_id: str, payload: LessonCreate):
             (lid, course_id, pos, prefix, payload.title.strip(), payload.status, rel_path, content_md, ts, ts),
         )
         lesson = _format_lesson_summary(conn, _get_lesson_or_404(conn, lid))
+    sync_client.schedule_push()
     return {"lesson": lesson}
 
 
@@ -1170,6 +1203,7 @@ def api_update_lesson(lesson_id: str, payload: LessonUpdate):
             (title, prefix, status, content_md, rel_path, now_iso(), lesson_id),
         )
         updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
+    sync_client.schedule_push()
     return {"lesson": updated}
 
 
@@ -1179,6 +1213,7 @@ def api_delete_lesson(lesson_id: str):
         _get_lesson_or_404(conn, lesson_id)
         record_deletion_cascade(conn, "lessons", lesson_id)
         conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
+    sync_client.schedule_push()
     return {"deleted": True}
 
 
@@ -1192,6 +1227,7 @@ def api_reorder_lessons(course_id: str, payload: ReorderRequest):
                 "UPDATE lessons SET position = ?, updated_at = ? WHERE id = ? AND course_id = ?",
                 (idx, ts, lid, course_id),
             )
+    sync_client.schedule_push()
     return {"reordered": True}
 
 
@@ -1209,7 +1245,7 @@ def api_pdf_info(payload: PdfInfoRequest):
     return {"exists": True, "pages": pages, "name": p.name, "resolved_path": str(p.resolve())}
 
 
-@app.post("/api/lessons/{lesson_id}/sources/upload")
+@app.post("/api/lessons/{lesson_id}/sources/upload", dependencies=[Depends(auth.require_upload_rate_limit)])
 async def api_upload_source_pdf(
     lesson_id: str,
     file: UploadFile = File(...),
@@ -1229,8 +1265,23 @@ async def api_upload_source_pdf(
     ensure_dirs()
     safe_name = obsidian.sanitize_filename(Path(file.filename).stem) + ext
     dest = UPLOADS_DIR / f"lesson_{lesson_id[:8]}_{uuid.uuid4().hex[:8]}_{safe_name}"
-    content = await file.read()
-    dest.write_bytes(content)
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
+    total = 0
+    chunks: list[bytes] = []
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Il file supera il limite di {MAX_UPLOAD_MB} MB.",
+            )
+        chunks.append(chunk)
+    if total == 0:
+        raise HTTPException(status_code=400, detail="Il file caricato è vuoto")
+    dest.write_bytes(b"".join(chunks))
 
     source_type = "pdf_upload" if is_pdf else "image_upload"
     with get_db() as conn:
@@ -1242,6 +1293,7 @@ async def api_upload_source_pdf(
         )
         src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
     pages = pdf_utils.get_pdf_page_count(str(dest)) if is_pdf else None
+    sync_client.schedule_push()
     return {"source": src, "pages": pages}
 
 
@@ -1328,6 +1380,7 @@ def api_link_source(lesson_id: str, payload: SourceLinkRequest):
             (sid, lesson_id, stype, label, stored_path, payload.page_start, payload.page_end, now_iso()),
         )
         src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
+    sync_client.schedule_push()
     return {"source": src}
 
 
@@ -1343,6 +1396,7 @@ def api_delete_source(source_id: str):
                 p.unlink(missing_ok=True)
         record_deletion(conn, "lesson_sources", source_id)
         conn.execute("DELETE FROM lesson_sources WHERE id = ?", (source_id,))
+    sync_client.schedule_push()
     return {"deleted": True}
 
 
@@ -1879,6 +1933,7 @@ def api_create_doubt(lesson_id: str, payload: DoubtCreateRequest):
             (did, lesson_id, payload.topic.strip(), payload.detail.strip(), payload.source, now_iso()),
         )
         doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (did,)).fetchone())
+    sync_client.schedule_push()
     return {"doubt": doubt}
 
 
@@ -1890,6 +1945,7 @@ def api_delete_doubt(doubt_id: str):
             raise HTTPException(status_code=404, detail="Dubbio non trovato")
         record_deletion(conn, "lesson_doubts", doubt_id)
         conn.execute("DELETE FROM lesson_doubts WHERE id = ?", (doubt_id,))
+    sync_client.schedule_push()
     return {"deleted": True}
 
 
@@ -2115,6 +2171,7 @@ async def api_generate_quiz(lesson_id: str, payload: QuizGenerateRequest):
         return row
 
     row = await asyncio.to_thread(_save_quiz)
+    sync_client.schedule_push()
     return {"quiz": row, "usage": usage}
 
 
@@ -2155,6 +2212,7 @@ def api_submit_quiz_attempt(quiz_id: str, payload: QuizAttemptRequest):
             (attempt_id, quiz_id, qrow["lesson_id"], score, len(questions), json.dumps(payload.answers), now_iso()),
         )
 
+    sync_client.schedule_push()
     return {
         "attempt_id": attempt_id,
         "score": score,
@@ -2415,5 +2473,5 @@ def api_sync_check():
         token = get_setting(conn, "sync_token", "")
     if not url:
         raise HTTPException(status_code=400, detail="sync_server_url non configurato")
-    reachable = sync_client.check_server_reachable(url, token, timeout=5.0)
-    return {"reachable": reachable, "url": url}
+    reachable, err = sync_client.check_server_status(url, token, timeout=5.0)
+    return {"reachable": reachable, "url": url, "error": err}

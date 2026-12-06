@@ -62,6 +62,7 @@ async def list_models(force: bool = False) -> list[dict[str, str]]:
     if not force and _MODELS_CACHE["models"] and (now - _MODELS_CACHE["ts"] < 600):
         return _MODELS_CACHE["models"]
 
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             get_agy_bin(),
@@ -86,6 +87,9 @@ async def list_models(force: bool = False) -> list[dict[str, str]]:
             return parsed
     except Exception:
         pass
+    finally:
+        if proc is not None and proc.returncode is None:
+            await _terminate_proc(proc)
 
     return FALLBACK_MODELS
 
@@ -130,7 +134,7 @@ async def stream_prompt(
     cwd: str | None = None,
     purpose: str = "",
     add_dirs: Sequence[Path | str] | None = None,
-    timeout: int | float | None = None,
+    timeout: int | float | None = 600.0,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream text deltas and final metadata from `agy --output-format stream-json`."""
     cwd = cwd or str(BASE_DIR)
@@ -164,6 +168,9 @@ async def stream_prompt(
     duration_seconds = 0.0
     got_result = False
     deadline = (time.monotonic() + float(timeout)) if has_timeout else None
+    stderr_task: asyncio.Task[bytes] | None = (
+        asyncio.create_task(proc.stderr.read()) if proc.stderr else None
+    )
 
     assert proc.stdout is not None
     try:
@@ -220,13 +227,13 @@ async def stream_prompt(
         if deadline is not None:
             remaining = max(0.5, deadline - time.monotonic())
             stderr_bytes = (
-                await asyncio.wait_for(proc.stderr.read(), timeout=remaining)
-                if proc.stderr
+                await asyncio.wait_for(stderr_task, timeout=remaining)
+                if stderr_task is not None
                 else b""
             )
             rc = await asyncio.wait_for(proc.wait(), timeout=remaining)
         else:
-            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+            stderr_bytes = await stderr_task if stderr_task is not None else b""
             rc = await proc.wait()
 
         if rc != 0 and not got_result:
@@ -249,6 +256,12 @@ async def stream_prompt(
             "message": f"Timeout esecuzione agy ({max(1, int(math.ceil(float(timeout or 0))))}s)",
         }
     finally:
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
         await _terminate_proc(proc)
 
 
@@ -325,8 +338,22 @@ async def run_prompt_json(
     stdout_str = stdout_bytes.decode("utf-8", errors="replace").strip()
     stderr_str = stderr_bytes.decode("utf-8", errors="replace").strip()
 
-    if proc.returncode != 0 and not stdout_str:
-        raise RuntimeError(stderr_str or f"agy json mode exit code {proc.returncode}")
+    if proc.returncode != 0:
+        if stdout_str:
+            try:
+                outer = _extract_json_from_text(stdout_str)
+                if isinstance(outer, dict) and ("response" in outer or "structured_output" in outer):
+                    usage = outer.get("usage") or {}
+                    record_usage(usage, model=model, purpose=purpose)
+                    _schedule_quota_refresh()
+                    if "response" in outer and isinstance(outer["response"], str):
+                        payload = _extract_json_from_text(outer["response"])
+                        return payload, usage
+                    if "structured_output" in outer and isinstance(outer["structured_output"], dict):
+                        return outer["structured_output"], usage
+            except Exception:
+                pass
+        raise RuntimeError(stderr_str or stdout_str or f"agy json mode exit code {proc.returncode}")
 
     outer = _extract_json_from_text(stdout_str)
     usage = {}

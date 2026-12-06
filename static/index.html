@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
   <link rel="stylesheet" href="/static/styles.css" />
   <script defer src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
 </head>
 <body>
@@ -41,6 +42,10 @@
         </button>
         <button id="btn-open-capture" class="btn btn-secondary btn-sm">Acquisisci &amp; Coda</button>
         <button id="btn-open-vault-tools" class="btn btn-secondary btn-sm">Strumenti Vault</button>
+        <button id="btn-open-quick-search" class="btn btn-ghost btn-sm sidebar-search-btn" title="Ricerca rapida corsi e lezioni (Ctrl+K)">
+          <span>Cerca corso o lezione…</span>
+          <kbd class="kbd-hint">Ctrl+K</kbd>
+        </button>
       </div>
 
       <div class="sidebar-section-label">I MIEI CORSI</div>
@@ -163,7 +168,11 @@
       <section id="view-lesson" class="view">
         <header class="lesson-topbar">
           <div class="lesson-topbar-left">
-            <button id="btn-back-course" class="btn btn-secondary btn-sm btn-back-course">← Corso</button>
+            <div class="lesson-nav-group">
+              <button id="btn-back-course" class="btn btn-secondary btn-sm btn-back-course">← Corso</button>
+              <button id="btn-prev-lesson" class="btn btn-ghost btn-sm" title="Lezione precedente">← Prec</button>
+              <button id="btn-next-lesson" class="btn btn-ghost btn-sm" title="Lezione successiva">Succ →</button>
+            </div>
             <div>
               <div class="lesson-meta-row">
                 <span id="lesson-prefix-badge" class="badge badge-accent">001</span>
@@ -222,6 +231,7 @@
                 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
                 <span>Genera Teoria</span>
               </button>
+              <button id="btn-undo-theory" class="btn btn-ghost btn-sm hidden" title="Ripristina la nota precedente all'ultima generazione">↩ Annulla generazione</button>
             </div>
             <div class="toolbar-group toolbar-group-obsidian">
               <button id="btn-save-obsidian" class="btn btn-success btn-sm">
@@ -258,9 +268,12 @@
           <div id="theory-render-wrap" class="theory-content markdown-body"></div>
 
           <div id="theory-editor-wrap" class="editor-wrap hidden">
-            <textarea id="theory-raw-editor" class="raw-editor"></textarea>
+            <div class="editor-split">
+              <textarea id="theory-raw-editor" class="raw-editor" spellcheck="false"></textarea>
+              <div id="theory-live-preview" class="markdown-body editor-preview"></div>
+            </div>
             <div class="editor-actions">
-              <button id="btn-save-raw-md" class="btn btn-primary btn-sm">Salva modifiche</button>
+              <button id="btn-save-raw-md" class="btn btn-primary btn-sm">Salva modifiche (Ctrl+S)</button>
               <button id="btn-cancel-raw-md" class="btn btn-ghost btn-sm">Chiudi editor</button>
             </div>
           </div>
@@ -526,6 +539,17 @@
         <button id="modal-close" class="btn btn-ghost btn-sm">✕</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- QUICK SEARCH PALETTE (Ctrl+K) -->
+  <div id="quick-search-backdrop" class="modal-backdrop hidden">
+    <div class="modal-box quick-search-box" role="dialog" aria-label="Ricerca rapida">
+      <div class="quick-search-input-wrap">
+        <input id="quick-search-input" type="text" class="input input-full" placeholder="Cerca corso o lezione (es. Keplero, 005, Tensori)..." autocomplete="off" />
+        <kbd class="kbd-hint">Esc</kbd>
+      </div>
+      <div id="quick-search-results" class="quick-search-results"></div>
     </div>
   </div>
 

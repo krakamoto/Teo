@@ -311,6 +311,11 @@ def api_update_job_markdown(job_id: str, payload: MarkdownUpdatePayload):
                 for n in notes
             ).strip()
         elif payload.markdown is not None:
+            if len(notes) > 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Job multi-nota: invia il campo 'notes' per evitare di perdere le note successive.",
+                )
             combined_md = payload.markdown
             if notes:
                 notes[0]["markdown"] = payload.markdown

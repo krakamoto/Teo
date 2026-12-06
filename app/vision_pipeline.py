@@ -561,7 +561,20 @@ def save_capture_job_to_vault(
             raise LookupError(f"Job non trovato: {job_id}")
         job = dict(row)
 
-        if job["status"] not in ("completed", "saved"):
+        if job["status"] == "saved":
+            saved_ids = json.loads(job.get("saved_lesson_ids_json") or "[]")
+            saved_paths = json.loads(job.get("vault_paths_json") or "[]")
+            return {
+                "ok": True,
+                "already_saved": True,
+                "job_id": job_id,
+                "course_id": course_id or job.get("course_id") or "",
+                "saved_lesson_ids": saved_ids,
+                "vault_paths": saved_paths,
+                "vaultPaths": saved_paths,
+                "message": "Job già salvato nel vault Obsidian.",
+            }
+        if job["status"] != "completed":
             raise ValueError(f"Il job non è pronto per il salvataggio (stato: {job['status']})")
 
         vault_raw = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
@@ -783,8 +796,19 @@ class CaptureWorker:
 
     def start(self) -> None:
         if self._task is None or self._task.done():
+            self._recover_stale_processing_jobs()
             self._stop_event.clear()
             self._task = asyncio.create_task(self._run_loop())
+
+    def _recover_stale_processing_jobs(self) -> None:
+        try:
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE capture_jobs SET status = 'uploaded', updated_at = ? WHERE status = 'processing'",
+                    (now_iso(),),
+                )
+        except Exception as exc:
+            logger.warning("Impossibile recuperare job in processing: %s", exc)
 
     async def stop(self) -> None:
         self._stop_event.set()
