@@ -310,7 +310,7 @@ public class MainActivity extends AppCompatActivity {
         Button refresh = smallButton("Aggiorna");
         refresh.setOnClickListener(view -> {
             loadJobs(false);
-            loadQuota();
+            loadQuota(false);
         });
         historyHeader.addView(refresh);
         activityTab.addView(historyHeader);
