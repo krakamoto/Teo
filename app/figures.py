@@ -149,7 +149,7 @@ def inject_figures_into_markdown(markdown: str, saved_figures: list[dict[str, An
         # Try replacing placeholder like [FIGURA 1] or [FIGURA: ...]
         pattern = re.compile(rf"\[FIGURA\s*{idx}(?:\s*:[^\]]*)?\]", re.IGNORECASE)
         if pattern.search(text):
-            text = pattern.sub(embed, text, count=1)
+            text = pattern.sub(lambda _m: embed, text, count=1)
         else:
             remaining.append({"embed": embed})
 
