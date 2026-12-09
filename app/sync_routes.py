@@ -7,10 +7,9 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from . import config
 from .db import (
-    get_all_settings_with_ts,
     get_db,
     get_deleted_set,
-    is_syncable_setting,
+    get_sync_dump_payload,
     merge_sync_payload,
     now_iso,
 )
@@ -55,83 +54,12 @@ def create_sync_router(role: str = "unified-server") -> APIRouter:
     def sync_dump(_: None = Depends(require_token)):
         """Restituisce l'intero stato sincronizzabile del DB come JSON strutturato."""
         with get_db() as conn:
-            settings_full = get_all_settings_with_ts(conn)
-            settings = {
-                k: v for k, (v, _) in settings_full.items() if is_syncable_setting(k)
-            }
-            settings_updated_at = {
-                k: ts for k, (_, ts) in settings_full.items() if is_syncable_setting(k)
-            }
-
-            courses = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM courses ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            lessons = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM lessons ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            lesson_sources = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM lesson_sources ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            chat_messages = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM chat_messages ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            lesson_doubts = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM lesson_doubts ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            quizzes = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM quizzes ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            quiz_attempts = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM quiz_attempts ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            token_usage = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM token_usage ORDER BY created_at ASC, id ASC"
-                ).fetchall()
-            ]
-            deletions = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT table_name, record_id, deleted_at FROM sync_deletions ORDER BY deleted_at ASC"
-                ).fetchall()
-            ]
+            payload = get_sync_dump_payload(conn)
 
         return {
             "version": SYNC_VERSION,
             "id_format": "uuid",
-            "settings": settings,
-            "settings_updated_at": settings_updated_at,
-            "courses": courses,
-            "lessons": lessons,
-            "lesson_sources": lesson_sources,
-            "chat_messages": chat_messages,
-            "lesson_doubts": lesson_doubts,
-            "quizzes": quizzes,
-            "quiz_attempts": quiz_attempts,
-            "token_usage": token_usage,
-            "deletions": deletions,
+            **payload,
         }
 
     @sync_router.post("/sync/push")

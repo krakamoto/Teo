@@ -21,7 +21,8 @@ if str(ROOT) not in sys.path:
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import ensure_dirs
+from app import webdav
+from app.config import ensure_dirs, is_webdav_enabled
 from app.db import init_db
 from app.sync_routes import (
     SYNC_VERSION,
@@ -57,5 +58,7 @@ app.add_middleware(
 )
 
 app.include_router(create_sync_router(role="sync-server"))
+if is_webdav_enabled():
+    app.include_router(webdav.router)
 
 __all__ = ["app", "SYNC_VERSION", "SYNC_TOKEN", "require_token"]

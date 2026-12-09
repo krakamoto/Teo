@@ -5,7 +5,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Iterator
+from typing import Any, Iterator
 
 from .config import (
     BACKUPS_DIR,
@@ -532,6 +532,7 @@ def init_db() -> None:
 
         defaults = {
             "vault_path": DEFAULT_VAULT_PATH,
+            "materials_path": "",
             "theory_model": DEFAULT_THEORY_MODEL,
             "fast_model": DEFAULT_FAST_MODEL,
             "vision_model": DEFAULT_VISION_MODEL,
@@ -574,7 +575,81 @@ def init_db() -> None:
 
 def is_syncable_setting(key: str) -> bool:
     """Return True if a settings key should be synchronized across clients."""
-    return bool(key) and key != "vault_path" and not key.startswith("sync_")
+    return (
+        bool(key)
+        and key not in ("vault_path", "materials_path")
+        and not key.startswith("sync_")
+    )
+
+
+def get_sync_dump_payload(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Build the full syncable DB snapshot dict compatible with merge_sync_payload()."""
+    settings_full = get_all_settings_with_ts(conn)
+    settings = {
+        k: v for k, (v, _) in settings_full.items() if is_syncable_setting(k)
+    }
+    settings_updated_at = {
+        k: ts for k, (_, ts) in settings_full.items() if is_syncable_setting(k)
+    }
+
+    return {
+        "settings": settings,
+        "settings_updated_at": settings_updated_at,
+        "courses": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM courses ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "lessons": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM lessons ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "lesson_sources": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM lesson_sources ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "chat_messages": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM chat_messages ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "lesson_doubts": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM lesson_doubts ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "quizzes": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM quizzes ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "quiz_attempts": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM quiz_attempts ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "token_usage": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM token_usage ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "deletions": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT table_name, record_id, deleted_at FROM sync_deletions ORDER BY deleted_at ASC"
+            ).fetchall()
+        ],
+    }
 
 
 def get_all_settings(conn: sqlite3.Connection) -> dict[str, str]:

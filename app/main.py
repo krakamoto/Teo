@@ -25,6 +25,7 @@ from . import (
     prompts,
     quota,
     sync_client,
+    sync_fallback,
     sync_routes,
     usage,
     vault_routes,
@@ -79,6 +80,8 @@ def _init_sync_settings() -> None:
         "sync_server_url": "",
         "sync_token": "",
         "sync_last_at": "2000-01-01T00:00:00Z",
+        "sync_fallback_rclone": "",
+        "sync_device_id": new_id(),
     }
     with get_db() as conn:
         for key, value in sync_defaults.items():
@@ -151,7 +154,9 @@ app.add_middleware(
         r"localhost|127\.0\.0\.1|\[::1\]|"
         r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
         r"192\.168\.\d{1,3}\.\d{1,3}|"
-        r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+        r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+        r"100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|"
+        r"[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*\.ts\.net"
         r")(:\d+)?$"
     ),
     allow_methods=["*"],
@@ -174,6 +179,7 @@ app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static
 
 class SettingsUpdate(BaseModel):
     vault_path: str | None = None
+    materials_path: str | None = None
     theory_model: str | None = None
     chat_model: str | None = None
     quiz_model: str | None = None
@@ -187,6 +193,7 @@ class SettingsUpdate(BaseModel):
     sync_enabled: str | None = None
     sync_server_url: str | None = None
     sync_token: str | None = None
+    sync_fallback_rclone: str | None = None
 
 
 class UsageSettingsUpdate(BaseModel):
@@ -338,6 +345,75 @@ def _vault_root(conn) -> Path:
     return Path(get_setting(conn, "vault_path")).expanduser()
 
 
+def _materials_root(conn) -> Path | None:
+    raw = get_setting(conn, "materials_path", "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def _resolve_source_path(
+    source_type: str,
+    stored_path: str,
+    materials_root: Path | None = None,
+    uploads_dir: Path | None = None,
+) -> Path:
+    """Resolve stored source path (relative or legacy absolute) safely."""
+    raw = (stored_path or "").strip()
+    if not raw:
+        raise ValueError("Percorso fonte vuoto")
+
+    if source_type in ("pdf_upload", "image_upload"):
+        u_root = (uploads_dir or UPLOADS_DIR).resolve()
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            resolved = (u_root / candidate).resolve()
+            if not resolved.is_relative_to(u_root):
+                raise ValueError("Percorso upload non valido")
+            return resolved
+        if candidate.is_file():
+            return candidate
+        fallback = (u_root / candidate.name).resolve()
+        if fallback.is_relative_to(u_root) and fallback.is_file():
+            return fallback
+        return candidate
+
+    if source_type == "pdf_local":
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            if materials_root is None:
+                raise ValueError("Percorso relativo ma materials_path non configurato")
+            m_root = materials_root.resolve()
+            resolved = (m_root / candidate).resolve()
+            if not resolved.is_relative_to(m_root):
+                raise ValueError("Percorso materiali non valido")
+            return resolved
+        return candidate
+
+    return Path(raw).expanduser()
+
+
+def _store_source_path(
+    source_type: str,
+    file_path: Path,
+    materials_root: Path | None = None,
+    uploads_dir: Path | None = None,
+) -> str:
+    """Store source path relative to UPLOADS_DIR or materials_root when possible."""
+    resolved = file_path.expanduser().resolve()
+    if source_type in ("pdf_upload", "image_upload"):
+        u_root = (uploads_dir or UPLOADS_DIR).resolve()
+        if resolved.is_relative_to(u_root):
+            return resolved.relative_to(u_root).as_posix()
+        return str(resolved)
+
+    if source_type == "pdf_local" and materials_root is not None:
+        m_root = materials_root.resolve()
+        if resolved.is_relative_to(m_root):
+            return resolved.relative_to(m_root).as_posix()
+    return str(resolved)
+
+
 def _get_course_or_404(conn, course_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
     if not row:
@@ -448,8 +524,10 @@ def _collect_sources_text(conn, lesson_id: str, vault_root: Path, max_total_char
             if extracted_md.strip():
                 block = f"--- FONTE ACQUISITA ({stype}): {label} ---\n{extracted_md[:cap]}"
             elif stype in ("pdf_upload", "pdf_local"):
+                mat_root = _materials_root(conn)
+                resolved_pdf = _resolve_source_path(stype, src["path"], mat_root)
                 txt = pdf_utils.extract_pdf_text(
-                    src["path"],
+                    str(resolved_pdf),
                     page_start=src["page_start"],
                     page_end=src["page_end"],
                     max_chars=cap,
@@ -563,7 +641,13 @@ def api_get_settings():
     with get_db() as conn:
         raw_settings = get_all_settings(conn)
     vault_ok = Path(raw_settings.get("vault_path", "")).expanduser().is_dir()
-    return {"settings": _public_settings(raw_settings), "vault_exists": vault_ok}
+    mat_raw = (raw_settings.get("materials_path") or "").strip()
+    mat_ok = bool(mat_raw) and Path(mat_raw).expanduser().is_dir()
+    return {
+        "settings": _public_settings(raw_settings),
+        "vault_exists": vault_ok,
+        "materials_exists": mat_ok,
+    }
 
 
 def _update_setting_if_changed(conn, key: str, new_value: str) -> bool:
@@ -582,6 +666,8 @@ async def api_update_settings(payload: SettingsUpdate):
         updates: list[tuple[str, str]] = []
         if payload.vault_path is not None:
             updates.append(("vault_path", payload.vault_path.strip()))
+        if payload.materials_path is not None:
+            updates.append(("materials_path", payload.materials_path.strip()))
         if payload.theory_model is not None:
             updates.append(("theory_model", payload.theory_model.strip()))
         if payload.chat_model is not None:
@@ -619,6 +705,8 @@ async def api_update_settings(payload: SettingsUpdate):
             updates.append(("sync_enabled", payload.sync_enabled.strip().lower()))
         if payload.sync_server_url is not None:
             updates.append(("sync_server_url", payload.sync_server_url.strip().rstrip("/")))
+        if payload.sync_fallback_rclone is not None:
+            updates.append(("sync_fallback_rclone", payload.sync_fallback_rclone.strip().rstrip("/")))
         if payload.sync_token is not None:
             tok_val = payload.sync_token.strip()
             if tok_val and "***" not in tok_val:
@@ -634,7 +722,13 @@ async def api_update_settings(payload: SettingsUpdate):
         sync_client.schedule_push()
 
     vault_ok = Path(raw_settings.get("vault_path", "")).expanduser().is_dir()
-    return {"settings": _public_settings(raw_settings), "vault_exists": vault_ok}
+    mat_raw = (raw_settings.get("materials_path") or "").strip()
+    mat_ok = bool(mat_raw) and Path(mat_raw).expanduser().is_dir()
+    return {
+        "settings": _public_settings(raw_settings),
+        "vault_exists": vault_ok,
+        "materials_exists": mat_ok,
+    }
 
 
 @app.get("/api/usage")
@@ -1284,12 +1378,13 @@ async def api_upload_source_pdf(
     dest.write_bytes(b"".join(chunks))
 
     source_type = "pdf_upload" if is_pdf else "image_upload"
+    stored_path = _store_source_path(source_type, dest)
     with get_db() as conn:
         sid = new_id()
         conn.execute(
             "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (sid, lesson_id, source_type, file.filename, str(dest), page_start if is_pdf else None, page_end if is_pdf else None, now_iso()),
+            (sid, lesson_id, source_type, file.filename, stored_path, page_start if is_pdf else None, page_end if is_pdf else None, now_iso()),
         )
         src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
     pages = pdf_utils.get_pdf_page_count(str(dest)) if is_pdf else None
@@ -1322,11 +1417,15 @@ async def api_extract_lesson_source(lesson_id: str, source_id: str):
             except ValueError:
                 att_dir = None
         notation_md = course.get("notation_md") or ""
+        mat_root = _materials_root(conn)
 
     if src["source_type"] not in ("image_upload", "pdf_upload", "pdf_local"):
         raise HTTPException(status_code=400, detail="Estrazione Vision disponibile solo per immagini o PDF")
 
-    src_path = Path(src["path"]).expanduser()
+    try:
+        src_path = _resolve_source_path(src["source_type"], src["path"], mat_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not src_path.is_file():
         raise HTTPException(status_code=404, detail=f"File fonte non trovato: {src_path}")
 
@@ -1348,6 +1447,7 @@ async def api_extract_lesson_source(lesson_id: str, source_id: str):
             (extracted_md, source_id),
         )
         updated = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (source_id,)).fetchone())
+    sync_client.schedule_push()
     return {"ok": True, "source": updated, "figures": saved_figs}
 
 
@@ -1358,11 +1458,15 @@ def api_link_source(lesson_id: str, payload: SourceLinkRequest):
         root = _vault_root(conn)
         stype = payload.source_type
         if stype == "pdf_local":
-            p = Path(payload.path).expanduser()
+            mat_root = _materials_root(conn)
+            try:
+                p = _resolve_source_path("pdf_local", payload.path, mat_root)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
             if not p.is_file():
                 raise HTTPException(status_code=404, detail=f"PDF non trovato: {p}")
             label = payload.label.strip() or p.name
-            stored_path = str(p.resolve())
+            stored_path = _store_source_path("pdf_local", p, mat_root)
         elif stype == "obsidian_note":
             try:
                 note = obsidian.read_vault_note(root, payload.path)
@@ -1391,9 +1495,12 @@ def api_delete_source(source_id: str):
         if not row:
             raise HTTPException(status_code=404, detail="Fonte non trovata")
         if row["source_type"] in ("pdf_upload", "image_upload"):
-            p = Path(row["path"])
-            if p.is_file() and p.is_relative_to(UPLOADS_DIR):
-                p.unlink(missing_ok=True)
+            try:
+                p = _resolve_source_path(row["source_type"], row["path"])
+                if p.is_file() and p.resolve().is_relative_to(UPLOADS_DIR.resolve()):
+                    p.unlink(missing_ok=True)
+            except ValueError:
+                pass
         record_deletion(conn, "lesson_sources", source_id)
         conn.execute("DELETE FROM lesson_sources WHERE id = ?", (source_id,))
     sync_client.schedule_push()
@@ -2344,8 +2451,14 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
             if not src_text:
                 raise HTTPException(status_code=400, detail="Il file di testo è vuoto")
         elif payload.source_type == "pdf_local":
+            with get_db() as conn_m:
+                mat_root = _materials_root(conn_m)
+            try:
+                resolved_pdf = _resolve_source_path("pdf_local", payload.path, mat_root)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
             src_text = pdf_utils.extract_pdf_text(
-                payload.path,
+                str(resolved_pdf),
                 page_start=payload.page_start,
                 page_end=payload.page_end,
                 max_chars=65000,
@@ -2435,6 +2548,8 @@ def api_sync_status():
         enabled = get_setting(conn, "sync_enabled", "false").lower() == "true"
         url = get_setting(conn, "sync_server_url", "")
         last_at = get_setting(conn, "sync_last_at", "")
+        fallback_rclone = get_setting(conn, "sync_fallback_rclone", "")
+        device_id = get_setting(conn, "sync_device_id", "")
         # Non esporre mai il token per intero
         raw_token = get_setting(conn, "sync_token", "")
         token_set = bool(raw_token)
@@ -2447,6 +2562,9 @@ def api_sync_status():
     return {
         "sync_enabled": enabled,
         "sync_server_url": url,
+        "sync_fallback_rclone": fallback_rclone,
+        "sync_device_id": device_id,
+        "rclone_available": sync_fallback.is_rclone_available(),
         "sync_token_set": token_set,
         "sync_token_hint": token_hint,
         "sync_last_at": last_at,

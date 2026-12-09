@@ -23,11 +23,13 @@ from typing import Any
 import urllib.request
 import urllib.error
 
+from . import sync_fallback
 from .db import (
     get_db,
     get_setting,
     is_syncable_setting,
     merge_sync_payload,
+    new_id,
     now_iso,
     set_setting,
 )
@@ -77,6 +79,20 @@ def _get_sync_config() -> tuple[str, str, bool]:
         token = get_setting(conn, "sync_token", "")
         enabled = get_setting(conn, "sync_enabled", "false").lower() == "true"
     return url, token, enabled
+
+
+def _get_full_sync_config() -> tuple[str, str, bool, str, str]:
+    """Return (url, token, enabled, fallback_rclone, device_id), creating device_id if missing."""
+    with get_db() as conn:
+        url = get_setting(conn, "sync_server_url", "").rstrip("/")
+        token = get_setting(conn, "sync_token", "")
+        enabled = get_setting(conn, "sync_enabled", "false").lower() == "true"
+        fallback_rclone = get_setting(conn, "sync_fallback_rclone", "").strip().rstrip("/")
+        device_id = get_setting(conn, "sync_device_id", "").strip()
+        if not device_id:
+            device_id = new_id()
+            set_setting(conn, "sync_device_id", device_id, updated_at="")
+    return url, token, enabled, fallback_rclone, device_id
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +161,7 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
         ]
         lesson_sources = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lesson_sources WHERE created_at >= ? ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM lesson_sources WHERE created_at >= ? OR extracted_md != '' ORDER BY created_at ASC, id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
@@ -223,24 +239,61 @@ def _push_blocking(url: str, token: str, last_sync_at: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+async def _run_rclone_fallback(
+    fallback_remote: str,
+    device_id: str,
+    direction: str,
+    started_at: str,
+    server_err: str | None = None,
+) -> dict[str, Any]:
+    global _auth_paused_config, _consecutive_sync_failures
+    fb_res = await asyncio.to_thread(
+        sync_fallback.sync_via_rclone,
+        fallback_remote,
+        device_id,
+        direction,
+    )
+    if fb_res.get("ok"):
+        if direction in ("push", "both"):
+            with get_db() as conn:
+                set_setting(conn, "sync_last_at", started_at)
+        _auth_paused_config = None
+        _consecutive_sync_failures = 0
+        return fb_res
+
+    _consecutive_sync_failures += 1
+    fb_err = fb_res.get("error") or "Errore fallback rclone"
+    combined = f"{server_err} | Fallback Drive: {fb_err}" if server_err else fb_err
+    return {
+        "ok": False,
+        "error": combined,
+        "auth_error": False,
+        "synced_at": None,
+        "via": "rclone_fallback",
+    }
+
+
 async def sync_now(direction: str = "both") -> dict[str, Any]:
     """
     Esegue una sync completa (pull + push).
     direction: 'pull' | 'push' | 'both'
-    Ritorna {"ok": bool, "error": str|None, "auth_error": bool, "synced_at": str}
+    Ritorna {"ok": bool, "error": str|None, "auth_error": bool, "synced_at": str, "via": str}
     """
     global _auth_paused_config, _consecutive_sync_failures
     async with _sync_lock:
-        url, token, enabled = _get_sync_config()
+        url, token, enabled, fallback_remote, device_id = _get_full_sync_config()
 
-        if not enabled or not url:
+        if not enabled or (not url and not fallback_remote):
             return {"ok": False, "error": "Sync non configurata", "auth_error": False, "synced_at": None}
 
-        try:
-            with get_db() as conn:
-                last_sync_at = get_setting(conn, "sync_last_at", "2000-01-01T00:00:00Z")
+        with get_db() as conn:
+            last_sync_at = get_setting(conn, "sync_last_at", "2000-01-01T00:00:00Z")
+        started_at = now_iso()  # catturato prima: nulla di modificato durante la sync va perso
 
-            started_at = now_iso()  # catturato prima: nulla di modificato durante la sync va perso
+        if not url and fallback_remote:
+            return await _run_rclone_fallback(fallback_remote, device_id, direction, started_at)
+
+        try:
             if direction in ("pull", "both"):
                 remote = await asyncio.to_thread(_pull_blocking, url, token)
                 await asyncio.to_thread(_apply_remote_data, remote)
@@ -258,21 +311,31 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
             _auth_paused_config = None
             _consecutive_sync_failures = 0
             logger.info(f"[sync] Completata ({direction}) @ {synced_at}")
-            return {"ok": True, "error": None, "auth_error": False, "synced_at": synced_at}
+            return {"ok": True, "error": None, "auth_error": False, "synced_at": synced_at, "via": "server"}
 
         except urllib.error.HTTPError as exc:
             is_auth = exc.code == 401
             if is_auth:
                 _auth_paused_config = (url, token)
-            _consecutive_sync_failures += 1
+                _consecutive_sync_failures += 1
+                msg = f"HTTP Error {exc.code}: {exc.reason}"
+                logger.warning(f"[sync] Errore: {msg}")
+                return {"ok": False, "error": msg, "auth_error": True, "synced_at": None, "via": "server"}
+
             msg = f"HTTP Error {exc.code}: {exc.reason}"
-            logger.warning(f"[sync] Errore: {msg}")
-            return {"ok": False, "error": msg, "auth_error": is_auth, "synced_at": None}
+            logger.warning(f"[sync] Errore server ({msg}), valuto fallback rclone...")
+            if fallback_remote and exc.code in (502, 503, 504):
+                return await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
+            _consecutive_sync_failures += 1
+            return {"ok": False, "error": msg, "auth_error": False, "synced_at": None, "via": "server"}
 
         except Exception as exc:
+            msg = str(exc)
+            logger.warning(f"[sync] Errore server ({msg}), valuto fallback rclone...")
+            if fallback_remote:
+                return await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
             _consecutive_sync_failures += 1
-            logger.warning(f"[sync] Errore: {exc}")
-            return {"ok": False, "error": str(exc), "auth_error": False, "synced_at": None}
+            return {"ok": False, "error": msg, "auth_error": False, "synced_at": None, "via": "server"}
 
 
 def schedule_push(delay: float = 0.5) -> None:
@@ -291,8 +354,8 @@ def schedule_push(delay: float = 0.5) -> None:
     async def _delayed_push() -> None:
         try:
             await asyncio.sleep(delay)
-            url, _, enabled = _get_sync_config()
-            if enabled and url:
+            url, _, enabled, fallback_remote, _ = _get_full_sync_config()
+            if enabled and (url or fallback_remote):
                 await sync_now(direction="push")
         except asyncio.CancelledError:
             raise
@@ -309,9 +372,9 @@ async def background_sync_loop() -> None:
     while True:
         sleep_s = SYNC_INTERVAL
         try:
-            url, token, enabled = _get_sync_config()
-            if enabled and url:
-                if _auth_paused_config == (url, token):
+            url, token, enabled, fallback_remote, _ = _get_full_sync_config()
+            if enabled and (url or fallback_remote):
+                if url and _auth_paused_config == (url, token):
                     # In pausa su 401 finché l'utente non cambia URL/token o esegue sync manuale
                     sleep_s = SYNC_INTERVAL
                 else:

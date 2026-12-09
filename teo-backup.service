@@ -1,0 +1,10 @@
+[Unit]
+Description=Teo Google Drive Backup & Vault Mirror
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/UniAi/Teo/backup-gdrive.sh
+StandardOutput=journal
+StandardError=journal

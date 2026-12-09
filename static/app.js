@@ -2663,6 +2663,8 @@ async function openSettingsModal() {
     `
     <label class="small">Percorso Vault Obsidian</label>
     <input id="set-vault" type="text" class="input input-full" value="${escapeHtml(s.vault_path || "")}" />
+    <label class="small">Percorso cartella Materiali/PDF (opzionale, locale a questo PC)</label>
+    <input id="set-materials-path" type="text" class="input input-full" value="${escapeHtml(s.materials_path || "")}" placeholder="/home/giacomo/MaterialiUni" />
     <label class="small">Modello per Teoria &amp; Nota</label>
     <select id="set-theory-model" class="input input-full">${opts(getSavedModel("theory_model"))}</select>
     <label class="small">Modello per Chat &amp; Dubbi</label>
@@ -2692,12 +2694,14 @@ async function openSettingsModal() {
     <div class="small" style="font-weight:600;margin-bottom:.5rem">🔄 Sincronizzazione multi-PC</div>
     <label class="checkbox-label" style="margin-bottom:.5rem">
       <input id="set-sync-enabled" type="checkbox" ${s.sync_enabled === "true" ? "checked" : ""} />
-      Abilita sync con il server del fisso
+      Abilita sincronizzazione multi-PC
     </label>
-    <label class="small">URL server (es. http://192.168.1.100:8765)</label>
-    <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="http://192.168.1.100:8765" />
+    <label class="small">URL server (es. https://teo-srv.tailXXXX.ts.net o IP LAN)</label>
+    <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="https://teo-srv.tailXXXX.ts.net" />
     <label class="small">Token segreto</label>
     <input id="set-sync-token" type="password" class="input input-full" value="" placeholder="${s.sync_token_set ? escapeHtml(`Token configurato (${s.sync_token_hint || "***"}) — lascia vuoto per mantenerlo`) : "Inserisci token di sync..."}" />
+    <label class="small">Fallback rclone Google Drive (opzionale, es. gdrive:TeoSync)</label>
+    <input id="set-sync-fallback" type="text" class="input input-full" value="${escapeHtml(s.sync_fallback_rclone || "")}" placeholder="gdrive:TeoSync" />
     <div style="display:flex;gap:.5rem;margin-top:.4rem">
       <button id="set-sync-test" class="btn btn-secondary btn-sm">Testa connessione</button>
       <button id="set-sync-now" class="btn btn-secondary btn-sm">Sincronizza ora</button>
@@ -2736,7 +2740,8 @@ async function openSettingsModal() {
     $("set-sync-status").textContent = "Sincronizzazione...";
     try {
       const r = await api("/api/sync/now?direction=both", { method: "POST" });
-      $("set-sync-status").textContent = r.ok ? "✓ Sync completata" : "✗ " + (r.error || "Errore");
+      const viaLabel = r.via === "rclone_fallback" ? " (fallback Google Drive)" : " (Server)";
+      $("set-sync-status").textContent = r.ok ? `✓ Sync completata${viaLabel}` : "✗ " + (r.error || "Errore");
       $("set-sync-status").style.color = r.ok ? "var(--accent)" : "var(--err, red)";
       if (r.ok) {
         await loadBootstrap();
@@ -2754,6 +2759,7 @@ async function openSettingsModal() {
     const quizModel = $("set-quiz-model").value;
     const body = {
       vault_path: $("set-vault").value.trim(),
+      materials_path: $("set-materials-path").value.trim(),
       theory_model: $("set-theory-model").value,
       chat_model: $("set-chat-model").value,
       quiz_model: quizModel,
@@ -2765,6 +2771,7 @@ async function openSettingsModal() {
       auto_save_capture: $("set-autosave-capture").checked ? "true" : "false",
       sync_enabled: $("set-sync-enabled").checked ? "true" : "false",
       sync_server_url: $("set-sync-url").value.trim(),
+      sync_fallback_rclone: $("set-sync-fallback").value.trim(),
     };
     if (tokenVal) body.sync_token = tokenVal;
     try {
