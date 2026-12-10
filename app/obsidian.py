@@ -320,6 +320,31 @@ def backup_vault_file(vault_root: Path, file_path: Path, max_backups: int = 100)
     return backup_path
 
 
+def trash_vault_file(vault_root: Path, rel_path: str) -> dict[str, Any]:
+    """Back up a vault file and move it safely into the vault's .trash folder."""
+    root = vault_root.expanduser().resolve()
+    target = safe_vault_path(root, rel_path)
+    if not target.is_file():
+        return {"trashed": False, "reason": "not_found", "rel_path": rel_path}
+
+    backup_vault_file(root, target)
+    trash_dir = root / ".trash"
+    trash_dir.mkdir(parents=True, exist_ok=True)
+    dest = trash_dir / target.name
+    if dest.exists():
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dest = trash_dir / f"{target.stem}_{ts}{target.suffix}"
+        if dest.exists():
+            dest = trash_dir / f"{target.stem}_{ts}_{uuid.uuid4().hex[:6]}{target.suffix}"
+
+    shutil.move(str(target), str(dest))
+    return {
+        "trashed": True,
+        "rel_path": rel_path,
+        "trash_rel_path": str(dest.relative_to(root)),
+    }
+
+
 def save_lesson_to_vault(
     vault_root: Path,
     course_name: str,

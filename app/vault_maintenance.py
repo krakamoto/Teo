@@ -389,6 +389,27 @@ def normalize_wikilinks(
     }
 
 
+def _rewrite_wikilinks_text(raw: str, stem_map: dict[str, str]) -> tuple[str, int]:
+    """Rewrite non-embed [[wikilinks]] matching keys in stem_map and return (new_text, hits)."""
+    if not raw or not stem_map:
+        return raw, 0
+    hits = 0
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal hits
+        bang, target, heading, alias = match.group(1), match.group(2), match.group(3), match.group(4)
+        if bang == "!":
+            return match.group(0)
+        clean_t = target.strip()
+        if clean_t in stem_map:
+            hits += 1
+            return f"[[{stem_map[clean_t]}{heading or ''}{alias or ''}]]"
+        return match.group(0)
+
+    new_raw = _WIKILINK_FULL_RE.sub(_replace, raw)
+    return new_raw, hits
+
+
 def renumber_notes(
     vault_root: Path,
     *,
@@ -447,20 +468,7 @@ def renumber_notes(
     link_updates: list[dict[str, Any]] = []
     for fpath in all_md:
         raw = fpath.read_text(encoding="utf-8", errors="replace")
-        hits = 0
-
-        def _replace(match: re.Match[str]) -> str:
-            nonlocal hits
-            bang, target, heading, alias = match.group(1), match.group(2), match.group(3), match.group(4)
-            if bang == "!":
-                return match.group(0)
-            clean_t = target.strip()
-            if clean_t in stem_map:
-                hits += 1
-                return f"[[{stem_map[clean_t]}{heading or ''}{alias or ''}]]"
-            return match.group(0)
-
-        new_raw = _WIKILINK_FULL_RE.sub(_replace, raw)
+        new_raw, hits = _rewrite_wikilinks_text(raw, stem_map)
         if hits > 0 and new_raw != raw:
             rel_str = str(fpath.relative_to(root))
             link_updates.append({"rel_path": rel_str, "count": hits, "_new_raw": new_raw})
@@ -468,9 +476,9 @@ def renumber_notes(
     if not dry_run and renames:
         # Two-phase rename to avoid collisions when e.g. 002 -> 001 while 001 -> 003
         temp_moves: list[tuple[Path, Path]] = []
-        for item in renames:
+        for idx, item in enumerate(renames):
             src = root / item["old_rel_path"]
-            tmp = src.with_name(f".teo_renum_{os.getpid()}_{src.name}")
+            tmp = src.with_name(f".teo_renum_{os.getpid()}_{idx}_{src.name}")
             os.replace(src, tmp)
             temp_moves.append((tmp, root / item["new_rel_path"]))
         for tmp, dst in temp_moves:
@@ -485,11 +493,12 @@ def renumber_notes(
                 _atomic_write(target_f, lu["_new_raw"])
 
         if conn is not None:
+            ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             for old_rel, new_rel in rel_map.items():
                 new_pref = prefix_by_new_rel[new_rel]
                 conn.execute(
-                    "UPDATE lessons SET obsidian_rel_path = ?, number_prefix = ? WHERE obsidian_rel_path = ?",
-                    (new_rel, new_pref, old_rel),
+                    "UPDATE lessons SET obsidian_rel_path = ?, number_prefix = ?, updated_at = ? WHERE obsidian_rel_path = ?",
+                    (new_rel, new_pref, ts, old_rel),
                 )
 
         rebuild_subject_index(root, folder)
@@ -501,4 +510,223 @@ def renumber_notes(
         "renamed_count": len(renames),
         "renames": renames,
         "updated_link_files": [{"rel_path": lu["rel_path"], "count": lu["count"]} for lu in link_updates],
+    }
+
+
+def realign_course_lessons(
+    conn,
+    *,
+    vault_root: Path,
+    course: dict[str, Any],
+    dry_run: bool = True,
+    remove_missing: bool = True,
+    rename_obsidian: bool = True,
+) -> dict[str, Any]:
+    """Realign course lessons in Teo timeline order (001, 002...), optionally removing orphan notes and renaming Obsidian files + wikilinks."""
+    from .db import now_iso, record_deletion_cascade
+
+    root = vault_root.expanduser().resolve()
+    vault_available = root.is_dir()
+
+    rows = conn.execute(
+        "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
+        (course["id"],),
+    ).fetchall()
+    lessons = [dict(r) for r in rows]
+
+    missing_lessons: list[dict[str, Any]] = []
+    missing_ids: set[str] = set()
+    if vault_available:
+        for lesson in lessons:
+            rel = (lesson.get("obsidian_rel_path") or "").strip()
+            if not rel:
+                continue
+            is_missing = False
+            try:
+                target = obsidian.safe_vault_path(root, rel)
+                is_missing = not target.is_file()
+            except ValueError:
+                is_missing = True
+            if is_missing:
+                missing_ids.add(lesson["id"])
+                missing_lessons.append(
+                    {
+                        "id": lesson["id"],
+                        "title": lesson["title"],
+                        "position": lesson.get("position"),
+                        "number_prefix": lesson.get("number_prefix") or "",
+                        "obsidian_rel_path": rel,
+                    }
+                )
+
+    kept_lessons = [
+        lesson
+        for lesson in lessons
+        if not (remove_missing and lesson["id"] in missing_ids)
+    ]
+
+    existing_source_paths: dict[str, Path] = {}
+    if vault_available and rename_obsidian:
+        for lesson in kept_lessons:
+            old_rel = (lesson.get("obsidian_rel_path") or "").strip()
+            if not old_rel:
+                continue
+            try:
+                candidate = obsidian.safe_vault_path(root, old_rel)
+                if candidate.is_file():
+                    existing_source_paths[lesson["id"]] = candidate
+            except ValueError:
+                continue
+
+    all_source_paths = set(existing_source_paths.values())
+    reserved_targets: set[Path] = set()
+
+    renumbers: list[dict[str, Any]] = []
+    skipped_renames: list[dict[str, Any]] = []
+    stem_map: dict[str, str] = {}
+    rel_map: dict[str, str] = {}
+
+    for idx, lesson in enumerate(kept_lessons, start=1):
+        new_position = idx
+        new_prefix = f"{idx:03d}"
+        old_position = lesson.get("position")
+        old_prefix = (lesson.get("number_prefix") or "").strip()
+        old_rel = (lesson.get("obsidian_rel_path") or "").strip()
+        new_rel = old_rel
+        old_stem = ""
+        new_stem = ""
+        will_rename_file = False
+
+        old_path = existing_source_paths.get(lesson["id"])
+        if old_path is not None:
+            old_stem = old_path.stem
+            _, clean_title = obsidian.split_prefix_and_title(old_stem)
+            if not clean_title:
+                clean_title = obsidian.sanitize_filename(lesson.get("title") or "Lezione")
+            new_name = f"{new_prefix} {clean_title}.md"
+            new_path = old_path.parent / new_name
+            candidate_rel = str(new_path.relative_to(root))
+
+            if new_path != old_path:
+                if (new_path.exists() and new_path not in all_source_paths) or (new_path in reserved_targets):
+                    skipped_renames.append(
+                        {
+                            "id": lesson["id"],
+                            "title": lesson["title"],
+                            "old_rel_path": old_rel,
+                            "target_rel_path": candidate_rel,
+                            "reason": "file_collision",
+                        }
+                    )
+                else:
+                    reserved_targets.add(new_path)
+                    new_rel = candidate_rel
+                    new_stem = new_path.stem
+                    will_rename_file = True
+                    stem_map[old_stem] = new_stem
+                    rel_map[old_rel] = new_rel
+            else:
+                reserved_targets.add(new_path)
+                new_stem = old_stem
+
+        if old_position != new_position or old_prefix != new_prefix or old_rel != new_rel:
+            renumbers.append(
+                {
+                    "id": lesson["id"],
+                    "title": lesson["title"],
+                    "old_position": old_position,
+                    "new_position": new_position,
+                    "old_prefix": old_prefix,
+                    "new_prefix": new_prefix,
+                    "old_rel_path": old_rel,
+                    "new_rel_path": new_rel,
+                    "old_stem": old_stem,
+                    "new_stem": new_stem,
+                    "will_rename_file": will_rename_file,
+                }
+            )
+
+    link_updates: list[dict[str, Any]] = []
+    if stem_map and vault_available:
+        for fpath in _iter_vault_md_files(root):
+            raw = fpath.read_text(encoding="utf-8", errors="replace")
+            new_raw, hits = _rewrite_wikilinks_text(raw, stem_map)
+            if hits > 0 and new_raw != raw:
+                rel_str = str(fpath.relative_to(root))
+                link_updates.append({"rel_path": rel_str, "count": hits, "_new_raw": new_raw})
+
+    removed_missing_count = 0
+    if not dry_run:
+        ts = now_iso()
+
+        if remove_missing and missing_lessons:
+            for m in missing_lessons:
+                record_deletion_cascade(conn, "lessons", m["id"], ts)
+                conn.execute("DELETE FROM lessons WHERE id = ?", (m["id"],))
+            removed_missing_count = len(missing_lessons)
+
+        file_renames = [r for r in renumbers if r["will_rename_file"]]
+        if rename_obsidian and file_renames:
+            temp_moves: list[tuple[Path, Path]] = []
+            for idx, item in enumerate(file_renames):
+                src = root / item["old_rel_path"]
+                tmp = src.with_name(f".teo_renum_{os.getpid()}_{idx}_{src.name}")
+                os.replace(src, tmp)
+                temp_moves.append((tmp, root / item["new_rel_path"]))
+            for tmp, dst in temp_moves:
+                os.replace(tmp, dst)
+
+        for lu in link_updates:
+            orig_rel = lu["rel_path"]
+            effective_rel = rel_map.get(orig_rel, orig_rel)
+            target_f = root / effective_rel
+            if target_f.is_file():
+                obsidian.backup_vault_file(root, target_f)
+                _atomic_write(target_f, lu["_new_raw"])
+
+        for item in renumbers:
+            conn.execute(
+                "UPDATE lessons SET position = ?, number_prefix = ?, obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
+                (
+                    item["new_position"],
+                    item["new_prefix"],
+                    item["new_rel_path"],
+                    ts,
+                    item["id"],
+                ),
+            )
+
+        if stem_map:
+            for lesson in kept_lessons:
+                raw_md = lesson.get("content_md") or ""
+                if not raw_md:
+                    continue
+                new_md, hits = _rewrite_wikilinks_text(raw_md, stem_map)
+                if hits > 0 and new_md != raw_md:
+                    conn.execute(
+                        "UPDATE lessons SET content_md = ?, updated_at = ? WHERE id = ?",
+                        (new_md, ts, lesson["id"]),
+                    )
+
+        course_folder = (course.get("obsidian_folder") or "").strip()
+        if vault_available and course_folder and (removed_missing_count > 0 or len(file_renames) > 0):
+            try:
+                if obsidian.safe_vault_path(root, course_folder).is_dir():
+                    rebuild_subject_index(root, course_folder, course.get("name") or "")
+            except ValueError:
+                pass
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "course_id": course["id"],
+        "vault_available": vault_available,
+        "missing_lessons": missing_lessons,
+        "removed_missing_count": removed_missing_count,
+        "renumbers": renumbers,
+        "renumbered_count": len(renumbers),
+        "renamed_files_count": sum(1 for r in renumbers if r["will_rename_file"]),
+        "skipped_renames": skipped_renames,
+        "updated_link_files": [{"rel_path": lu["rel_path"], "count": lu["count"]} for lu in link_updates],
+        "updated_links_total": sum(lu["count"] for lu in link_updates),
     }

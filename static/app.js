@@ -18,6 +18,9 @@ const state = {
   currentTab: "theory",
   lastSettingsSyncAt: 0,
   lessonsByCourseCache: new Map(),
+  courseAlignment: null,
+  syncStatus: null,
+  syncBusy: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -156,7 +159,11 @@ async function api(url, opts = {}) {
   if (!res.ok) {
     throw new Error(data?.detail || `Errore HTTP ${res.status}`);
   }
-  if ((opts.method || "GET").toUpperCase() === "POST") scheduleUsageRefresh();
+  const method = (opts.method || "GET").toUpperCase();
+  if (method === "POST") scheduleUsageRefresh();
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && !url.startsWith("/api/sync/")) {
+    scheduleSyncStatusRefresh();
+  }
   return data;
 }
 
@@ -200,6 +207,7 @@ async function streamSSE(url, bodyObj, handlers) {
     }
   }
   scheduleUsageRefresh();
+  scheduleSyncStatusRefresh();
 }
 
 function toast(msg, kind = "ok") {
@@ -701,6 +709,7 @@ async function selectCourse(courseId, opts = { updateHash: true }) {
     if (seq !== state.courseLoadSeq) return;
     state.currentCourse = data.course;
     state.lessons = data.lessons || [];
+    state.courseAlignment = data.alignment || null;
     state.lessonsByCourseCache.set(courseId, state.lessons);
     state.currentLessonDetail = null;
     if (opts.updateHash !== false) {
@@ -730,6 +739,19 @@ function renderCourseHome() {
   $("btn-sync-course").disabled = !c.obsidian_folder;
 
   const total = state.lessons.length;
+  const realignBtn = $("btn-realign-course");
+  const realignBadge = $("btn-realign-badge");
+  if (realignBtn) {
+    realignBtn.disabled = total === 0;
+    const align = state.courseAlignment;
+    const needed = Boolean(align && align.needs_realign);
+    realignBtn.classList.toggle("btn-realign-needed", needed);
+    if (realignBadge) {
+      const issueCount = needed ? (align.missing_count || 0) + (align.misaligned_count || 0) : 0;
+      realignBadge.textContent = String(issueCount);
+      realignBadge.classList.toggle("hidden", !needed || issueCount <= 0);
+    }
+  }
   const completed = state.lessons.filter((l) => l.status === "completata").length;
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
   $("course-progress-text").textContent = `${completed} / ${total} completate`;
@@ -756,7 +778,9 @@ function renderCourseHome() {
       l.pending_doubts_count > 0
         ? `<span class="badge badge-warning">${l.pending_doubts_count} dubbi da integrare</span>`
         : "";
-    const obsBadge = l.obsidian_rel_path
+    const obsBadge = l.obsidian_missing
+      ? `<span class="badge badge-danger" title="File Obsidian non trovato: ${escapeHtml(l.obsidian_rel_path || "")}">File mancante</span>`
+      : l.obsidian_rel_path
       ? `<span class="badge badge-muted" title="${escapeHtml(l.obsidian_rel_path)}">Obsidian collegata</span>`
       : "";
 
@@ -814,6 +838,232 @@ async function moveLesson(index, delta) {
   } catch (err) {
     toast(err.message, "err");
   }
+}
+
+async function openRealignCourseModal() {
+  const course = state.currentCourse;
+  if (!course) return;
+  let removeMissingOpt = true;
+
+  const renderPreviewModal = async () => {
+    let preview;
+    try {
+      preview = await api(`/api/courses/${course.id}/realign`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dry_run: true,
+          remove_missing: removeMissingOpt,
+          rename_obsidian: true,
+        }),
+      });
+    } catch (err) {
+      toast(err.message, "err");
+      return;
+    }
+
+    const missing = preview.missing_lessons || [];
+    const renumbers = preview.renumbers || [];
+    const skipped = preview.skipped_renames || [];
+    const linkFiles = preview.updated_link_files || [];
+    const linksTotal = Number(preview.updated_links_total || 0);
+    const willApplySomething =
+      (removeMissingOpt && missing.length > 0) || renumbers.length > 0;
+
+    const missingHtml =
+      missing.length > 0
+        ? `
+      <div class="realign-missing-box">
+        <div class="small" style="font-weight:600">
+          ${missing.length} ${missing.length === 1 ? "lezione ha" : "lezioni hanno"} il file mancante su Obsidian:
+        </div>
+        <ul class="realign-missing-list">
+          ${missing
+            .map(
+              (m) =>
+                `<li><code>${escapeHtml(m.number_prefix || String(m.position || "").padStart(3, "0"))}</code> ${escapeHtml(m.title)} <span class="muted">(${escapeHtml(m.obsidian_rel_path)})</span></li>`
+            )
+            .join("")}
+        </ul>
+        <label class="checkbox-label">
+          <input id="realign-remove-missing" type="checkbox" ${removeMissingOpt ? "checked" : ""} />
+          <span>Rimuovi da Teo ${missing.length === 1 ? "questa lezione orfana" : `queste ${missing.length} lezioni orfane`} prima di rinumerare</span>
+        </label>
+      </div>`
+        : "";
+
+    const renumbersHtml =
+      renumbers.length > 0
+        ? `
+      <div class="small" style="font-weight:600;margin-top:6px">
+        Rinumerazione prevista (${renumbers.length} ${renumbers.length === 1 ? "lezione" : "lezioni"}):
+      </div>
+      <div class="realign-preview-list">
+        ${renumbers
+          .map((r) => {
+            const oldNum = r.old_prefix || String(r.old_position || "").padStart(3, "0");
+            const scope = r.will_rename_file ? "Teo + Obsidian" : "Solo Teo";
+            return `
+              <div class="realign-row">
+                <span class="realign-nums">${escapeHtml(oldNum)} <span class="realign-arrow">→</span> ${escapeHtml(r.new_prefix)}</span>
+                <span class="realign-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</span>
+                <span class="realign-scope">${scope}</span>
+              </div>`;
+          })
+          .join("")}
+      </div>`
+        : !willApplySomething
+        ? `<div class="muted small" style="margin:8px 0 12px">Lezioni già allineate e numerate in sequenza (001…${String(state.lessons.length).padStart(3, "0")}).</div>`
+        : "";
+
+    const linksHtml =
+      linksTotal > 0
+        ? `<div class="small muted" style="margin-bottom:8px">Verranno aggiornati automaticamente <strong>${linksTotal}</strong> wikilink in <strong>${linkFiles.length}</strong> ${linkFiles.length === 1 ? "nota" : "note"} del vault + <code>_Indice.md</code>.</div>`
+        : (preview.renamed_files_count > 0 || (removeMissingOpt && missing.length > 0)) && course.obsidian_folder
+        ? `<div class="small muted" style="margin-bottom:8px">Verrà aggiornato automaticamente anche <code>_Indice.md</code> della cartella corso.</div>`
+        : "";
+
+    const skippedHtml =
+      skipped.length > 0
+        ? `<div class="danger-box small" style="margin-bottom:10px">Alcuni file Obsidian non verranno rinominati per evitare conflitti di nome: ${skipped.map((s) => escapeHtml(s.target_rel_path)).join(", ")}</div>`
+        : "";
+
+    openModal(
+      `Rinumera / Riallinea — ${course.name}`,
+      `
+      <p class="small muted" style="margin:0 0 10px">
+        Riallinea numeri e posizioni da <code>001</code> secondo l'ordine attuale in Teo, rinominando i file <code>.md</code> su Obsidian e aggiornando i <code>[[wikilink]]</code>.
+      </p>
+      ${missingHtml}
+      ${renumbersHtml}
+      ${linksHtml}
+      ${skippedHtml}
+      <div class="row-gap" style="justify-content:flex-end;margin-top:10px">
+        <button id="realign-cancel-btn" class="btn btn-secondary">Chiudi</button>
+        <button id="realign-apply-btn" class="btn btn-primary" ${willApplySomething ? "" : "disabled"}>Applica rinumerazione</button>
+      </div>
+      `
+    );
+
+    const rmChk = $("realign-remove-missing");
+    if (rmChk) {
+      rmChk.onchange = async () => {
+        removeMissingOpt = rmChk.checked;
+        await renderPreviewModal();
+      };
+    }
+
+    $("realign-cancel-btn").onclick = closeModal;
+    const applyBtn = $("realign-apply-btn");
+    applyBtn.onclick = async () => {
+      if (!willApplySomething) return;
+      setButtonLoading(applyBtn, true, "Riallineamento...");
+      try {
+        const res = await api(`/api/courses/${course.id}/realign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            dry_run: false,
+            remove_missing: removeMissingOpt,
+            rename_obsidian: true,
+          }),
+        });
+        closeModal();
+        await loadCoursesAndSelect(course.id);
+        const parts = [];
+        if (res.removed_missing_count > 0) parts.push(`${res.removed_missing_count} orfane rimosse`);
+        if (res.renumbered_count > 0) parts.push(`${res.renumbered_count} lezioni rinumerate`);
+        if (res.updated_links_total > 0) parts.push(`${res.updated_links_total} wikilink aggiornati`);
+        toast(parts.length > 0 ? `Riallineamento completato: ${parts.join(", ")}` : "Nessuna modifica necessaria");
+      } catch (err) {
+        toast(err.message, "err");
+        setButtonLoading(applyBtn, false);
+      }
+    };
+  };
+
+  await renderPreviewModal();
+}
+
+function openDeleteLessonModal(lesson) {
+  if (!lesson) return;
+  const hasObsidianFile = Boolean(lesson.obsidian_rel_path && !lesson.obsidian_missing);
+  const pref = lesson.number_prefix || String(lesson.position || "").padStart(3, "0");
+
+  openModal(
+    "Conferma eliminazione lezione",
+    `
+    <div class="danger-box">
+      <strong>Stai per eliminare la lezione "${escapeHtml(pref)} ${escapeHtml(lesson.title)}" da Teo.</strong>
+      <p class="small" style="margin:6px 0 0;">
+        Verranno rimossi da Teo la lezione, le fonti collegate, la chat tutor, i punti critici e i quiz associati.
+      </p>
+    </div>
+    ${
+      hasObsidianFile
+        ? `
+      <label class="checkbox-label" style="margin:12px 0 6px;">
+        <input id="del-lesson-trash-obs" type="checkbox" checked />
+        <span>Sposta anche il file <code>.md</code> nel cestino Obsidian (<code>.trash</code>)</span>
+      </label>
+      <div class="small muted" style="margin:0 0 10px 24px"><code>${escapeHtml(lesson.obsidian_rel_path)}</code></div>`
+        : lesson.obsidian_missing
+        ? `<div class="small muted" style="margin:10px 0">Il file Obsidian collegato (<code>${escapeHtml(lesson.obsidian_rel_path)}</code>) risulta già mancante dal vault.</div>`
+        : ""
+    }
+    <label class="checkbox-label" style="margin:8px 0;">
+      <input id="del-lesson-renumber" type="checkbox" checked />
+      <span>Rinumera automaticamente le lezioni successive (Teo + Obsidian + wikilink)</span>
+    </label>
+    <div id="del-lesson-renumber-hint" class="small muted hidden" style="margin:4px 0 10px 24px">
+      Il file <code>.md</code> resterà nel vault; verranno aggiornati solo posizioni e prefissi dentro Teo.
+    </div>
+    <div class="row-gap" style="justify-content:flex-end;margin-top:12px">
+      <button id="del-lesson-cancel" class="btn btn-secondary">Annulla</button>
+      <button id="del-lesson-confirm" class="btn btn-danger">Elimina lezione</button>
+    </div>
+    `
+  );
+
+  const trashChk = $("del-lesson-trash-obs");
+  const renumChk = $("del-lesson-renumber");
+  const hintEl = $("del-lesson-renumber-hint");
+  const syncHint = () => {
+    if (!hintEl) return;
+    const onlyDb = Boolean(trashChk && !trashChk.checked && renumChk && renumChk.checked);
+    hintEl.classList.toggle("hidden", !onlyDb);
+  };
+  if (trashChk) trashChk.onchange = syncHint;
+  if (renumChk) renumChk.onchange = syncHint;
+  syncHint();
+
+  const cancelBtn = $("del-lesson-cancel");
+  const confirmBtn = $("del-lesson-confirm");
+  cancelBtn.focus();
+  cancelBtn.onclick = closeModal;
+  confirmBtn.onclick = async () => {
+    const deleteObs = Boolean(trashChk && trashChk.checked);
+    const renum = Boolean(renumChk && renumChk.checked);
+    setButtonLoading(confirmBtn, true, "Eliminazione...");
+    try {
+      const qs = new URLSearchParams({
+        delete_obsidian_file: deleteObs ? "true" : "false",
+        renumber: renum ? "true" : "false",
+      });
+      const res = await api(`/api/lessons/${lesson.id}?${qs.toString()}`, { method: "DELETE" });
+      closeModal();
+      await loadCoursesAndSelect(state.currentCourse.id);
+      const notes = ["Lezione eliminata"];
+      if (res.obsidian_trashed) notes.push("file spostato in .trash");
+      if (res.realign?.renumbered_count > 0) {
+        notes.push(`${res.realign.renumbered_count} lezioni rinumerate`);
+      }
+      toast(notes.join(" · "));
+    } catch (err) {
+      toast(err.message, "err");
+      setButtonLoading(confirmBtn, false);
+    }
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -997,7 +1247,10 @@ function renderLessonWorkspace() {
   }
 
   const obsBadge = $("lesson-obsidian-badge");
-  if (l.obsidian_rel_path) {
+  if (l.obsidian_missing) {
+    obsBadge.textContent = `File mancante: ${l.obsidian_rel_path}`;
+    obsBadge.className = "badge badge-danger";
+  } else if (l.obsidian_rel_path) {
     obsBadge.textContent = `Obsidian: ${l.obsidian_rel_path}`;
     obsBadge.className = "badge badge-success";
   } else {
@@ -2643,7 +2896,7 @@ function openProposeSyllabusModal() {
   };
 }
 
-async function openSettingsModal() {
+async function openSettingsModal(modalOpts = {}) {
   try {
     const res = await api("/api/settings");
     if (res?.settings) {
@@ -2691,27 +2944,40 @@ async function openSettingsModal() {
     </label>
 
     <hr style="margin:1rem 0;opacity:.2" />
-    <div class="small" style="font-weight:600;margin-bottom:.5rem">🔄 Sincronizzazione multi-PC</div>
-    <label class="checkbox-label" style="margin-bottom:.5rem">
-      <input id="set-sync-enabled" type="checkbox" ${s.sync_enabled === "true" ? "checked" : ""} />
-      Abilita sincronizzazione multi-PC
-    </label>
-    <label class="small">URL server (es. https://teo-srv.tailXXXX.ts.net o IP LAN)</label>
-    <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="https://teo-srv.tailXXXX.ts.net" />
-    <label class="small">Token segreto</label>
-    <input id="set-sync-token" type="password" class="input input-full" value="" placeholder="${s.sync_token_set ? escapeHtml(`Token configurato (${s.sync_token_hint || "***"}) — lascia vuoto per mantenerlo`) : "Inserisci token di sync..."}" />
-    <label class="small">Fallback rclone Google Drive (opzionale, es. gdrive:TeoSync)</label>
-    <input id="set-sync-fallback" type="text" class="input input-full" value="${escapeHtml(s.sync_fallback_rclone || "")}" placeholder="gdrive:TeoSync" />
-    <div style="display:flex;gap:.5rem;margin-top:.4rem">
-      <button id="set-sync-test" class="btn btn-secondary btn-sm">Testa connessione</button>
-      <button id="set-sync-now" class="btn btn-secondary btn-sm">Sincronizza ora</button>
-      <span id="set-sync-status" class="small muted" style="align-self:center"></span>
+    <div id="settings-sync-section">
+      <div class="small" style="font-weight:600;margin-bottom:.5rem">🔄 Sincronizzazione multi-PC</div>
+      <label class="checkbox-label" style="margin-bottom:.5rem">
+        <input id="set-sync-enabled" type="checkbox" ${s.sync_enabled === "true" ? "checked" : ""} />
+        Abilita sincronizzazione multi-PC
+      </label>
+      <label class="small">URL server (es. https://teo-srv.tailXXXX.ts.net o IP LAN)</label>
+      <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="https://teo-srv.tailXXXX.ts.net" />
+      <label class="small">Token segreto</label>
+      <input id="set-sync-token" type="password" class="input input-full" value="" placeholder="${s.sync_token_set ? escapeHtml(`Token configurato (${s.sync_token_hint || "***"}) — lascia vuoto per mantenerlo`) : "Inserisci token di sync..."}" />
+      <label class="small">Fallback rclone Google Drive (opzionale, es. gdrive:TeoSync)</label>
+      <input id="set-sync-fallback" type="text" class="input input-full" value="${escapeHtml(s.sync_fallback_rclone || "")}" placeholder="gdrive:TeoSync" />
+      <div style="display:flex;gap:.5rem;margin-top:.4rem">
+        <button id="set-sync-test" class="btn btn-secondary btn-sm">Testa connessione</button>
+        <button id="set-sync-now" class="btn btn-secondary btn-sm">Sincronizza ora</button>
+        <span id="set-sync-status" class="small muted" style="align-self:center"></span>
+      </div>
+      ${s.sync_last_at && s.sync_last_at > "2001" ? `<div class="small muted" style="margin-top:.3rem">Ultima sync: ${escapeHtml(s.sync_last_at.replace("T"," ").slice(0,16))} UTC</div>` : ""}
     </div>
-    ${s.sync_last_at && s.sync_last_at > "2001" ? `<div class="small muted" style="margin-top:.3rem">Ultima sync: ${escapeHtml(s.sync_last_at.replace("T"," ").slice(0,16))} UTC</div>` : ""}
 
     <button id="set-save" class="btn btn-primary" style="margin-top:1rem">Salva impostazioni</button>
   `
   );
+
+  if (modalOpts && modalOpts.focusSync) {
+    const syncSection = $("settings-sync-section");
+    if (syncSection) {
+      requestAnimationFrame(() => {
+        syncSection.scrollIntoView({ behavior: "smooth", block: "start" });
+        syncSection.classList.add("settings-section-highlight");
+        setTimeout(() => syncSection.classList.remove("settings-section-highlight"), 1500);
+      });
+    }
+  }
 
   $("set-sync-test").onclick = async () => {
     const statusEl = $("set-sync-status");
@@ -2744,11 +3010,17 @@ async function openSettingsModal() {
       $("set-sync-status").textContent = r.ok ? `✓ Sync completata${viaLabel}` : "✗ " + (r.error || "Errore");
       $("set-sync-status").style.color = r.ok ? "var(--accent)" : "var(--err, red)";
       if (r.ok) {
-        await loadBootstrap();
+        if (isSafeToReloadAfterSync()) {
+          await loadBootstrap();
+        } else {
+          toast("Sync completata. Ricarica al termine della modifica o generazione in corso.");
+        }
       }
+      await refreshSyncStatus();
     } catch (e) {
       $("set-sync-status").textContent = "✗ " + (e.message || e);
       $("set-sync-status").style.color = "var(--err, red)";
+      await refreshSyncStatus();
     }
   };
 
@@ -2782,6 +3054,7 @@ async function openSettingsModal() {
       });
       closeModal();
       await loadBootstrap();
+      await refreshSyncStatus();
       toast("Impostazioni salvate");
     } catch (err) {
       toast(err.message, "err");
@@ -2789,6 +3062,178 @@ async function openSettingsModal() {
       setButtonLoading(btn, false);
     }
   };
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar Sync Status & Quick Sync
+// ---------------------------------------------------------------------------
+
+let _syncStatusInFlight = false;
+let _syncStatusRefreshTimer1 = null;
+let _syncStatusRefreshTimer2 = null;
+
+function formatRelativeTimeIt(isoStr) {
+  if (!isoStr || isoStr <= "2001") return "";
+  const ms = Date.parse(isoStr);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 45) return "Adesso";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} min fa`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours} h fa`;
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays} g fa`;
+}
+
+function formatLocalTimestampIt(isoStr) {
+  if (!isoStr || isoStr <= "2001") return "Mai";
+  const ms = Date.parse(isoStr);
+  if (!Number.isFinite(ms)) return isoStr;
+  return new Date(ms).toLocaleString("it-IT", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function isSafeToReloadAfterSync() {
+  const edWrap = $("theory-editor-wrap");
+  const editorOpen = Boolean(edWrap && !edWrap.classList.contains("hidden"));
+  return !editorOpen && state.activeJobs.size === 0;
+}
+
+function renderSyncWidget(status) {
+  const widget = $("sync-widget");
+  const infoBtn = $("btn-sync-status-open");
+  const labelEl = $("sync-status-label");
+  const metaEl = $("sync-status-meta");
+  const syncBtn = $("btn-quick-sync");
+  if (!widget || !infoBtn || !labelEl || !metaEl || !syncBtn) return;
+
+  const s = status || {};
+  const effectiveState =
+    state.syncBusy || s.sync_in_progress ? "syncing" : s.state || "disabled";
+
+  widget.className = `sync-widget state-${effectiveState}`;
+  widget.dataset.syncState = effectiveState;
+
+  const relTime = formatRelativeTimeIt(s.sync_last_at);
+  const fullTime = formatLocalTimestampIt(s.sync_last_at);
+  const pendingCount = Number(s.pending_changes || 0);
+  const btnTextEl = syncBtn.querySelector(".sync-btn-text");
+
+  let label = "Verifica sync…";
+  let meta = "Controllo configurazione…";
+  let btnText = "Sync";
+  let btnDisabled = false;
+
+  if (effectiveState === "syncing") {
+    label = "Sincronizzazione…";
+    meta = "Scambio dati in corso";
+    btnText = "Sync…";
+    btnDisabled = true;
+  } else if (effectiveState === "disabled") {
+    label = "Sync disattivata";
+    meta = s.sync_enabled ? "Configura URL o Drive" : "Clicca per configurare";
+    btnText = "Attiva";
+  } else if (effectiveState === "error") {
+    label = s.auth_error ? "Errore auth" : "Offline / Errore";
+    const errRaw = String(s.last_error || "").trim();
+    meta = errRaw ? errRaw.slice(0, 42) : "Server non raggiungibile";
+  } else if (effectiveState === "pending") {
+    label = "Da sincronizzare";
+    if (pendingCount > 0) {
+      meta = `${pendingCount} ${pendingCount === 1 ? "modifica locale" : "modifiche locali"}`;
+    } else {
+      meta = "Mai sincronizzato";
+    }
+  } else if (effectiveState === "fallback") {
+    label = "Sync via Drive";
+    meta = `${relTime || "Completata"} · Fallback`;
+  } else {
+    label = "Sincronizzato";
+    const viaLabel = s.last_via === "rclone_fallback" ? "Drive" : "Server";
+    meta = `${relTime || "Adesso"} · ${viaLabel}`;
+  }
+
+  labelEl.textContent = label;
+  metaEl.textContent = meta;
+  syncBtn.disabled = btnDisabled;
+  if (btnTextEl) btnTextEl.textContent = btnText;
+
+  const tooltipLines = [`Stato: ${label}`];
+  if (s.sync_server_url) tooltipLines.push(`Server: ${s.sync_server_url}`);
+  if (s.sync_fallback_rclone) tooltipLines.push(`Fallback Drive: ${s.sync_fallback_rclone}`);
+  tooltipLines.push(`Ultima sync: ${fullTime}`);
+  if (pendingCount > 0) tooltipLines.push(`Modifiche locali in attesa: ${pendingCount}`);
+  if (s.last_error) tooltipLines.push(`Ultimo errore: ${s.last_error}`);
+  tooltipLines.push("Clicca qui per aprire le impostazioni di sincronizzazione");
+  infoBtn.title = tooltipLines.join("\n");
+  syncBtn.title =
+    effectiveState === "disabled"
+      ? "Configura e attiva la sincronizzazione"
+      : "Avvia sincronizzazione bidirezionale (pull + push)";
+}
+
+async function refreshSyncStatus() {
+  if (_syncStatusInFlight) return;
+  _syncStatusInFlight = true;
+  try {
+    const status = await api("/api/sync/status");
+    state.syncStatus = status;
+    renderSyncWidget(status);
+  } catch {
+    // Keep last known status silently during transient local restarts
+  } finally {
+    _syncStatusInFlight = false;
+  }
+}
+
+function scheduleSyncStatusRefresh(delayMs = 400) {
+  if (_syncStatusRefreshTimer1) clearTimeout(_syncStatusRefreshTimer1);
+  if (_syncStatusRefreshTimer2) clearTimeout(_syncStatusRefreshTimer2);
+  _syncStatusRefreshTimer1 = setTimeout(() => {
+    refreshSyncStatus();
+  }, delayMs);
+  if (state.syncStatus?.sync_enabled) {
+    _syncStatusRefreshTimer2 = setTimeout(() => {
+      refreshSyncStatus();
+    }, delayMs + 1600);
+  }
+}
+
+async function triggerQuickSync() {
+  if (state.syncBusy) return;
+  if (!state.syncStatus || state.syncStatus.state === "disabled") {
+    toast("Configura o attiva la sincronizzazione nelle Impostazioni");
+    await openSettingsModal({ focusSync: true });
+    return;
+  }
+
+  state.syncBusy = true;
+  renderSyncWidget(state.syncStatus);
+  try {
+    const r = await api("/api/sync/now?direction=both", { method: "POST" });
+    if (r.ok) {
+      const viaLabel = r.via === "rclone_fallback" ? " (Fallback Drive)" : " (Server)";
+      if (isSafeToReloadAfterSync()) {
+        toast(`Sync completata${viaLabel}`);
+        await loadBootstrap();
+      } else {
+        toast(`Sync completata${viaLabel}. Ricarica al termine della modifica o generazione in corso.`);
+      }
+    } else {
+      toast(r.error || "Errore durante la sync", "err");
+    }
+  } catch (err) {
+    toast(err.message || "Errore durante la sync", "err");
+  } finally {
+    state.syncBusy = false;
+    await refreshSyncStatus();
+  }
 }
 
 
@@ -2978,17 +3423,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("welcome-import-btn").onclick = openImportObsidianModal;
   $("btn-new-course").onclick = openNewCourseModal;
   $("welcome-new-btn").onclick = openNewCourseModal;
-  $("btn-open-settings").onclick = openSettingsModal;
+  $("btn-open-settings").onclick = () => openSettingsModal();
+  $("btn-sync-status-open").onclick = () => openSettingsModal({ focusSync: true });
+  $("btn-quick-sync").onclick = triggerQuickSync;
   $("usage-widget").onclick = openUsageModal;
   refreshUsage();
+  refreshSyncStatus();
+  setTimeout(() => {
+    refreshSyncStatus();
+  }, 3500);
   setInterval(() => {
     if (!document.hidden) {
       refreshUsage();
+      refreshSyncStatus();
     }
-  }, 60000);
+  }, 20000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       refreshUsage();
+      refreshSyncStatus();
       if (Date.now() - state.lastSettingsSyncAt > 60000) {
         state.lastSettingsSyncAt = Date.now();
         syncSettingsFromBackend();
@@ -2997,6 +3450,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   $("btn-new-lesson").onclick = openNewLessonModal;
+  $("btn-realign-course").onclick = openRealignCourseModal;
   $("btn-course-notation").onclick = openCourseNotationModal;
   $("btn-propose-syllabus").onclick = openProposeSyllabusModal;
   $("btn-sync-course").onclick = async () => {
@@ -3030,16 +3484,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       await updateLessonStatus(state.currentLessonDetail.lesson.id, btn.dataset.status);
     };
   });
-  $("btn-delete-lesson").onclick = async () => {
-    if (!state.currentLessonDetail || !confirm("Eliminare questa lezione dall'app? (Il file Obsidian non viene cancellato)"))
-      return;
-    try {
-      await api(`/api/lessons/${state.currentLessonDetail.lesson.id}`, { method: "DELETE" });
-      await selectCourse(state.currentCourse.id);
-      toast("Lezione eliminata");
-    } catch (err) {
-      toast(err.message, "err");
-    }
+  $("btn-delete-lesson").onclick = () => {
+    if (!state.currentLessonDetail?.lesson) return;
+    openDeleteLessonModal(state.currentLessonDetail.lesson);
   };
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {

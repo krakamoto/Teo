@@ -28,6 +28,7 @@ from . import (
     sync_fallback,
     sync_routes,
     usage,
+    vault_maintenance,
     vault_routes,
     vision_pipeline,
     webdav,
@@ -247,6 +248,12 @@ class LessonUpdate(BaseModel):
 
 class ReorderRequest(BaseModel):
     lesson_ids: list[str]
+
+
+class CourseRealignRequest(BaseModel):
+    dry_run: bool = True
+    remove_missing: bool = True
+    rename_obsidian: bool = True
 
 
 class SourceLinkRequest(BaseModel):
@@ -969,16 +976,49 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
 # ---------------------------------------------------------------------------
 
 
+def _is_obsidian_note_missing(root: Path, vault_exists: bool, rel_path: str | None) -> bool:
+    """Return True when a linked Obsidian relative path cannot be resolved to an existing file."""
+    rel = (rel_path or "").strip()
+    if not vault_exists or not rel:
+        return False
+    try:
+        return not obsidian.safe_vault_path(root, rel).is_file()
+    except ValueError:
+        return True
+
+
 @app.get("/api/courses/{course_id}/lessons")
 def api_list_lessons(course_id: str):
     with get_db() as conn:
         course = _sync_course_notation_from_vault(conn, _get_course_or_404(conn, course_id))
+        root = _vault_root(conn)
+        vault_exists = root.is_dir()
         rows = conn.execute(
             "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
             (course_id,),
         ).fetchall()
-        lessons = [_format_lesson_summary(conn, dict(r)) for r in rows]
-    return {"course": course, "lessons": lessons}
+        lessons: list[dict[str, Any]] = []
+        missing_count = 0
+        misaligned_count = 0
+        for idx, r in enumerate(rows, start=1):
+            summary = _format_lesson_summary(conn, dict(r))
+            missing = _is_obsidian_note_missing(root, vault_exists, summary.get("obsidian_rel_path"))
+            summary["obsidian_missing"] = missing
+            if missing:
+                missing_count += 1
+            if summary.get("position") != idx or (summary.get("number_prefix") or "").strip() != f"{idx:03d}":
+                misaligned_count += 1
+            lessons.append(summary)
+    return {
+        "course": course,
+        "lessons": lessons,
+        "alignment": {
+            "missing_count": missing_count,
+            "misaligned_count": misaligned_count,
+            "needs_realign": bool(missing_count > 0 or misaligned_count > 0),
+            "vault_available": vault_exists,
+        },
+    }
 
 
 @app.get("/api/courses/{course_id}/notation")
@@ -1260,6 +1300,9 @@ def api_get_lesson_detail(lesson_id: str):
         prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
         summary = _format_lesson_summary(conn, lesson)
         root = _vault_root(conn)
+        summary["obsidian_missing"] = _is_obsidian_note_missing(
+            root, root.is_dir(), summary.get("obsidian_rel_path")
+        )
         missing_attachments = obsidian.find_missing_attachments(
             root, course.get("obsidian_folder") or "", lesson.get("content_md") or ""
         )
@@ -1302,13 +1345,63 @@ def api_update_lesson(lesson_id: str, payload: LessonUpdate):
 
 
 @app.delete("/api/lessons/{lesson_id}")
-def api_delete_lesson(lesson_id: str):
+def api_delete_lesson(
+    lesson_id: str,
+    delete_obsidian_file: bool = False,
+    renumber: bool = False,
+):
     with get_db() as conn:
-        _get_lesson_or_404(conn, lesson_id)
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        course = _get_course_or_404(conn, lesson["course_id"])
+        root = _vault_root(conn)
+        vault_exists = root.is_dir()
+        rel = (lesson.get("obsidian_rel_path") or "").strip()
+        had_existing_file = bool(
+            vault_exists and rel and not _is_obsidian_note_missing(root, vault_exists, rel)
+        )
+        trash_res = None
+        if delete_obsidian_file and had_existing_file:
+            trash_res = obsidian.trash_vault_file(root, rel)
+
         record_deletion_cascade(conn, "lessons", lesson_id)
         conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
+
+        realign_res = None
+        if renumber:
+            can_rename_obsidian = bool(delete_obsidian_file or not had_existing_file)
+            realign_res = vault_maintenance.realign_course_lessons(
+                conn,
+                vault_root=root,
+                course=course,
+                dry_run=False,
+                remove_missing=False,
+                rename_obsidian=can_rename_obsidian,
+            )
     sync_client.schedule_push()
-    return {"deleted": True}
+    return {
+        "deleted": True,
+        "obsidian_trashed": bool(trash_res and trash_res.get("trashed")),
+        "trash_rel_path": (trash_res or {}).get("trash_rel_path", ""),
+        "realign": realign_res,
+    }
+
+
+@app.post("/api/courses/{course_id}/realign")
+def api_realign_course_lessons(course_id: str, payload: CourseRealignRequest):
+    with get_db() as conn:
+        course = _get_course_or_404(conn, course_id)
+        root = _vault_root(conn)
+        res = vault_maintenance.realign_course_lessons(
+            conn,
+            vault_root=root,
+            course=course,
+            dry_run=payload.dry_run,
+            remove_missing=payload.remove_missing,
+            rename_obsidian=payload.rename_obsidian,
+        )
+    if not payload.dry_run and (res["removed_missing_count"] > 0 or res["renumbered_count"] > 0):
+        sync_client.schedule_push()
+    return res
 
 
 @app.post("/api/courses/{course_id}/reorder")
@@ -2542,22 +2635,48 @@ class SyncSettingsUpdate(BaseModel):
 
 
 @app.get("/api/sync/status")
-def api_sync_status():
+def api_sync_status(probe: bool = False):
     """Ritorna lo stato attuale della sync e la config."""
     with get_db() as conn:
         enabled = get_setting(conn, "sync_enabled", "false").lower() == "true"
-        url = get_setting(conn, "sync_server_url", "")
+        url = get_setting(conn, "sync_server_url", "").strip().rstrip("/")
         last_at = get_setting(conn, "sync_last_at", "")
-        fallback_rclone = get_setting(conn, "sync_fallback_rclone", "")
+        fallback_rclone = get_setting(conn, "sync_fallback_rclone", "").strip().rstrip("/")
         device_id = get_setting(conn, "sync_device_id", "")
         # Non esporre mai il token per intero
         raw_token = get_setting(conn, "sync_token", "")
         token_set = bool(raw_token)
         token_hint = (raw_token[:4] + "***") if raw_token else ""
+        configured = enabled and bool(url or fallback_rclone)
+        pending_changes = (
+            sync_client.count_pending_local_changes(conn, last_at or "2000-01-01T00:00:00Z")
+            if configured
+            else 0
+        )
 
-    reachable = False
-    if enabled and url and raw_token:
-        reachable = sync_client.check_server_reachable(url, raw_token, timeout=3.0)
+    rt = sync_client.get_sync_runtime_state()
+
+    if probe and enabled and url and raw_token:
+        reachable: bool | None = sync_client.check_server_reachable(url, raw_token, timeout=3.0)
+    elif rt["last_ok"] is True and rt["last_via"] == "server":
+        reachable = True
+    elif rt["last_ok"] is False:
+        reachable = False
+    else:
+        reachable = None
+
+    if not configured:
+        state = "disabled"
+    elif rt["sync_in_progress"]:
+        state = "syncing"
+    elif rt["last_ok"] is False or (probe and url and reachable is False and not fallback_rclone):
+        state = "error"
+    elif pending_changes > 0 or not (last_at and last_at > "2001"):
+        state = "pending"
+    elif rt["last_via"] == "rclone_fallback" and rt["last_ok"] is True:
+        state = "fallback"
+    else:
+        state = "synced"
 
     return {
         "sync_enabled": enabled,
@@ -2569,6 +2688,16 @@ def api_sync_status():
         "sync_token_hint": token_hint,
         "sync_last_at": last_at,
         "server_reachable": reachable,
+        "state": state,
+        "pending_changes": pending_changes,
+        "sync_in_progress": rt["sync_in_progress"],
+        "last_ok": rt["last_ok"],
+        "last_error": rt["last_error"],
+        "auth_error": rt["auth_error"],
+        "last_via": rt["last_via"],
+        "last_attempt_at": rt["last_attempt_at"],
+        "has_server_url": bool(url),
+        "has_fallback": bool(fallback_rclone),
     }
 
 

@@ -611,6 +611,89 @@ h1, h2, h3, h4 {
   color: var(--warning);
   border: 1px solid rgba(251, 191, 36, 0.28);
 }
+.badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid rgba(248, 113, 113, 0.34);
+}
+
+.realign-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+.btn-realign-needed {
+  border-color: rgba(251, 191, 36, 0.45) !important;
+  color: var(--warning) !important;
+}
+
+.realign-missing-box {
+  background: var(--warning-soft);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.realign-missing-list {
+  margin: 6px 0 8px 18px;
+  padding: 0;
+  font-size: 12.5px;
+}
+.realign-preview-list {
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: rgba(11, 17, 32, 0.65);
+  margin: 8px 0 10px;
+}
+.realign-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(148, 179, 226, 0.08);
+  font-size: 12.5px;
+}
+.realign-row:last-child {
+  border-bottom: none;
+}
+.realign-nums {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.realign-arrow {
+  color: var(--muted);
+  margin: 0 2px;
+}
+.realign-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.realign-scope {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
 
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
@@ -1901,6 +1984,144 @@ h1, h2, h3, h4 {
 }
 .usage-hint.warn { color: var(--warning); }
 .usage-hint.err { color: var(--danger); }
+
+/* ---------------------------------------------------------------------------
+   Sidebar Sync Status Widget
+   --------------------------------------------------------------------------- */
+.sync-widget {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: linear-gradient(155deg, rgba(22, 32, 56, 0.65), rgba(11, 17, 32, 0.9));
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.sync-widget:hover {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+.sync-widget-info {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sync-widget-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+.sync-status-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sync-status-meta {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sync-quick-btn {
+  flex-shrink: 0;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sync-quick-btn .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.sync-widget.state-synced .sync-dot {
+  background: var(--success);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+}
+.sync-widget.state-synced .sync-status-label {
+  color: var(--success);
+}
+
+.sync-widget.state-pending,
+.sync-widget.state-fallback {
+  border-color: rgba(251, 191, 36, 0.32);
+}
+.sync-widget.state-pending .sync-dot,
+.sync-widget.state-fallback .sync-dot {
+  background: var(--warning);
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.65);
+}
+.sync-widget.state-pending .sync-status-label,
+.sync-widget.state-fallback .sync-status-label {
+  color: var(--warning);
+}
+.sync-widget.state-pending .sync-quick-btn {
+  border-color: rgba(251, 191, 36, 0.45);
+  color: var(--warning);
+}
+
+.sync-widget.state-syncing {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+.sync-widget.state-syncing .sync-dot {
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+}
+.sync-widget.state-syncing .sync-status-label {
+  color: var(--accent);
+}
+.sync-widget.state-syncing .sync-icon {
+  animation: teo-spin 0.9s linear infinite;
+}
+
+.sync-widget.state-error {
+  border-color: rgba(248, 113, 113, 0.38);
+}
+.sync-widget.state-error .sync-dot {
+  background: var(--danger);
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.75);
+}
+.sync-widget.state-error .sync-status-label {
+  color: var(--danger);
+}
+.sync-widget.state-error .sync-quick-btn {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: var(--danger);
+}
+
+.sync-widget.state-disabled .sync-status-label {
+  color: var(--muted);
+}
+
+.settings-section-highlight {
+  border-radius: 10px;
+  padding: 10px;
+  margin: -10px;
+  background: rgba(56, 189, 248, 0.08);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+  transition: background 0.4s ease, box-shadow 0.4s ease;
+}
 
 .usage-card {
   background: var(--surface-2);

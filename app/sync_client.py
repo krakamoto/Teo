@@ -42,6 +42,15 @@ _sync_lock = asyncio.Lock()
 _pending_push_task: asyncio.Task | None = None
 _auth_paused_config: tuple[str, str] | None = None
 _consecutive_sync_failures = 0
+_local_dirty_since: str | None = None
+_last_sync_result: dict[str, Any] = {
+    "ok": None,
+    "error": None,
+    "auth_error": False,
+    "via": None,
+    "direction": None,
+    "at": None,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +282,96 @@ async def _run_rclone_fallback(
     }
 
 
+def _record_sync_outcome(
+    result: dict[str, Any],
+    direction: str,
+    started_at: str,
+) -> dict[str, Any]:
+    """Record the latest sync outcome in memory and clear local dirty marker on successful push."""
+    global _local_dirty_since
+    _last_sync_result["ok"] = bool(result.get("ok"))
+    _last_sync_result["error"] = result.get("error")
+    _last_sync_result["auth_error"] = bool(result.get("auth_error"))
+    _last_sync_result["via"] = result.get("via")
+    _last_sync_result["direction"] = direction
+    _last_sync_result["at"] = result.get("synced_at") or now_iso()
+
+    if result.get("ok") and direction in ("push", "both"):
+        if _local_dirty_since and _local_dirty_since <= started_at:
+            _local_dirty_since = None
+    return result
+
+
+def get_sync_runtime_state() -> dict[str, Any]:
+    """Return non-blocking in-memory sync runtime state for status endpoints."""
+    return {
+        "sync_in_progress": _sync_lock.locked(),
+        "last_ok": _last_sync_result["ok"],
+        "last_error": _last_sync_result["error"],
+        "auth_error": _last_sync_result["auth_error"],
+        "last_via": _last_sync_result["via"],
+        "last_direction": _last_sync_result["direction"],
+        "last_attempt_at": _last_sync_result["at"],
+        "consecutive_failures": _consecutive_sync_failures,
+        "local_dirty": bool(_local_dirty_since),
+    }
+
+
+def count_pending_local_changes(conn: Any, last_sync_at: str) -> int:
+    """Count local records created or updated strictly after last_sync_at without false positives."""
+    cursor_ts = last_sync_at or "2000-01-01T00:00:00Z"
+    total = 0
+
+    total += conn.execute(
+        "SELECT COUNT(*) FROM courses "
+        "WHERE created_at > ? OR (COALESCE(notation_updated_at, '') != '' AND notation_updated_at > ?)",
+        (cursor_ts, cursor_ts),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM lessons WHERE updated_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM lesson_sources WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM chat_messages WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM lesson_doubts WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM quizzes WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM quiz_attempts WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM token_usage WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM sync_deletions WHERE deleted_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+
+    setting_rows = conn.execute(
+        "SELECT key FROM settings WHERE updated_at != '' AND updated_at > ?",
+        (cursor_ts,),
+    ).fetchall()
+    total += sum(1 for r in setting_rows if is_syncable_setting(r["key"]))
+
+    if _local_dirty_since and (not last_sync_at or _local_dirty_since > last_sync_at):
+        total = max(total, 1)
+
+    return int(total)
+
+
 async def sync_now(direction: str = "both") -> dict[str, Any]:
     """
     Esegue una sync completa (pull + push).
@@ -291,7 +390,8 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
         started_at = now_iso()  # catturato prima: nulla di modificato durante la sync va perso
 
         if not url and fallback_remote:
-            return await _run_rclone_fallback(fallback_remote, device_id, direction, started_at)
+            res = await _run_rclone_fallback(fallback_remote, device_id, direction, started_at)
+            return _record_sync_outcome(res, direction, started_at)
 
         try:
             if direction in ("pull", "both"):
@@ -311,7 +411,11 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
             _auth_paused_config = None
             _consecutive_sync_failures = 0
             logger.info(f"[sync] Completata ({direction}) @ {synced_at}")
-            return {"ok": True, "error": None, "auth_error": False, "synced_at": synced_at, "via": "server"}
+            return _record_sync_outcome(
+                {"ok": True, "error": None, "auth_error": False, "synced_at": synced_at, "via": "server"},
+                direction,
+                started_at,
+            )
 
         except urllib.error.HTTPError as exc:
             is_auth = exc.code == 401
@@ -320,27 +424,42 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
                 _consecutive_sync_failures += 1
                 msg = f"HTTP Error {exc.code}: {exc.reason}"
                 logger.warning(f"[sync] Errore: {msg}")
-                return {"ok": False, "error": msg, "auth_error": True, "synced_at": None, "via": "server"}
+                return _record_sync_outcome(
+                    {"ok": False, "error": msg, "auth_error": True, "synced_at": None, "via": "server"},
+                    direction,
+                    started_at,
+                )
 
             msg = f"HTTP Error {exc.code}: {exc.reason}"
             logger.warning(f"[sync] Errore server ({msg}), valuto fallback rclone...")
             if fallback_remote and exc.code in (502, 503, 504):
-                return await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
+                res = await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
+                return _record_sync_outcome(res, direction, started_at)
             _consecutive_sync_failures += 1
-            return {"ok": False, "error": msg, "auth_error": False, "synced_at": None, "via": "server"}
+            return _record_sync_outcome(
+                {"ok": False, "error": msg, "auth_error": False, "synced_at": None, "via": "server"},
+                direction,
+                started_at,
+            )
 
         except Exception as exc:
             msg = str(exc)
             logger.warning(f"[sync] Errore server ({msg}), valuto fallback rclone...")
             if fallback_remote:
-                return await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
+                res = await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
+                return _record_sync_outcome(res, direction, started_at)
             _consecutive_sync_failures += 1
-            return {"ok": False, "error": msg, "auth_error": False, "synced_at": None, "via": "server"}
+            return _record_sync_outcome(
+                {"ok": False, "error": msg, "auth_error": False, "synced_at": None, "via": "server"},
+                direction,
+                started_at,
+            )
 
 
 def schedule_push(delay: float = 0.5) -> None:
     """Schedule a debounced background push when sync is enabled."""
-    global _pending_push_task, _auth_paused_config, _consecutive_sync_failures
+    global _pending_push_task, _auth_paused_config, _consecutive_sync_failures, _local_dirty_since
+    _local_dirty_since = now_iso()
     _auth_paused_config = None
     _consecutive_sync_failures = 0
     try:

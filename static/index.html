@@ -60,6 +60,19 @@
           <div id="usage-rows"><div class="usage-hint">Lettura quota piano Google...</div></div>
           <div id="usage-hint" class="usage-hint"></div>
         </button>
+        <div id="sync-widget" class="sync-widget state-disabled" data-sync-state="disabled">
+          <button id="btn-sync-status-open" type="button" class="sync-widget-info" title="Apri impostazioni di sincronizzazione">
+            <div class="sync-widget-head">
+              <span class="sync-dot" aria-hidden="true"></span>
+              <span id="sync-status-label" class="sync-status-label">Verifica sync…</span>
+            </div>
+            <div id="sync-status-meta" class="sync-status-meta">Controllo configurazione…</div>
+          </button>
+          <button id="btn-quick-sync" type="button" class="btn btn-secondary btn-xs sync-quick-btn" title="Sincronizza ora">
+            <svg class="icon sync-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span class="sync-btn-text">Sync</span>
+          </button>
+        </div>
         <button id="btn-open-settings" class="btn btn-ghost btn-full">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>Impostazioni &amp; Modelli</span>
@@ -126,6 +139,11 @@
             <button id="btn-sync-course" class="btn btn-secondary btn-sm">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
               <span>Sincronizza Obsidian</span>
+            </button>
+            <button id="btn-realign-course" class="btn btn-secondary btn-sm" title="Rimuovi eventuali lezioni orfane e rinumera in sequenza 001, 002…">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="10" y1="6" x2="21" y2="6"/><line x1="10" y1="12" x2="21" y2="12"/><line x1="10" y1="18" x2="21" y2="18"/><path d="M4 6h1v4"/><path d="M4 10h2"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg>
+              <span>Rinumera</span>
+              <span id="btn-realign-badge" class="realign-count-badge hidden">0</span>
             </button>
             <button id="btn-course-notation" class="btn btn-secondary btn-sm">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/></svg>
