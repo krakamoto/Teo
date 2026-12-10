@@ -337,6 +337,18 @@ def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _sse_progress(ev: dict[str, Any]) -> str:
+    return _sse(
+        {
+            "type": "progress",
+            "phase": ev.get("phase") or "thinking",
+            "elapsed_seconds": float(ev.get("elapsed_seconds") or 0.0),
+            "chars": int(ev.get("chars") or 0),
+            "thinking_tokens": int(ev.get("thinking_tokens") or 0),
+        }
+    )
+
+
 def _sse_response(gen) -> StreamingResponse:
     return StreamingResponse(
         gen,
@@ -1917,7 +1929,9 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         yield _sse({"type": "status", "message": f"Generazione con {model} (espansione: {exp_label})..."})
         try:
             async for ev in agy_client.stream_prompt(prompt, model=model, purpose="teoria"):
-                if ev["type"] == "delta":
+                if ev["type"] in ("progress", "heartbeat"):
+                    yield _sse_progress(ev)
+                elif ev["type"] == "delta":
                     yield _sse({"type": "delta", "text": ev["text"]})
                 elif ev["type"] == "error":
                     yield _sse({"type": "error", "message": ev["message"]})
@@ -2062,7 +2076,9 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
         yield _sse({"type": "user_saved", "user_message_id": user_msg_id})
         try:
             async for ev in agy_client.stream_prompt(prompt, model=model, purpose="chat"):
-                if ev["type"] == "delta":
+                if ev["type"] in ("progress", "heartbeat"):
+                    yield _sse_progress(ev)
+                elif ev["type"] == "delta":
                     yield _sse({"type": "delta", "text": ev["text"]})
                 elif ev["type"] == "error":
                     yield _sse({"type": "error", "message": ev["message"]})
@@ -2221,7 +2237,9 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
         yield _sse({"type": "status", "message": f"Integrazione punti critici con {model}..."})
         try:
             async for ev in agy_client.stream_prompt(prompt, model=model, purpose="chiarimenti"):
-                if ev["type"] == "delta":
+                if ev["type"] in ("progress", "heartbeat"):
+                    yield _sse_progress(ev)
+                elif ev["type"] == "delta":
                     yield _sse({"type": "delta", "text": ev["text"]})
                 elif ev["type"] == "error":
                     yield _sse({"type": "error", "message": ev["message"]})
@@ -2501,7 +2519,9 @@ async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
         yield _sse({"type": "user_saved", "user_message_id": user_msg_id})
         try:
             async for ev in agy_client.stream_prompt(prompt, model=model, purpose="quiz_domande"):
-                if ev["type"] == "delta":
+                if ev["type"] in ("progress", "heartbeat"):
+                    yield _sse_progress(ev)
+                elif ev["type"] == "delta":
                     yield _sse({"type": "delta", "text": ev["text"]})
                 elif ev["type"] == "error":
                     yield _sse({"type": "error", "message": ev["message"]})

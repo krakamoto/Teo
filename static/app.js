@@ -29,16 +29,126 @@ function isCurrentLesson(lid) {
   return state.currentLessonDetail?.lesson?.id === lid;
 }
 
-function startJob(key, label) {
+let activeJobsTimer = null;
+
+function formatElapsedIt(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m ${rem}s`;
+}
+
+function formatCompactCount(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v < 1000) return String(Math.round(v));
+  return `${(v / 1000).toFixed(1).replace(".", ",")}k`;
+}
+
+function inspectStreamingArtifacts(text) {
+  const src = String(text || "");
+  const completedRe = /<teo-file\b[^>]*name=["']([^"']+)["'][^>]*>[\s\S]*?<\/teo-file>/gi;
+  let completedFiles = 0;
+  let completedSvgs = 0;
+  let lastEnd = 0;
+  let match;
+  while ((match = completedRe.exec(src)) !== null) {
+    completedFiles += 1;
+    if (match[1].trim().toLowerCase().endsWith(".svg")) {
+      completedSvgs += 1;
+    }
+    lastEnd = completedRe.lastIndex;
+  }
+  const tail = src.slice(lastEnd);
+  const openMatch = tail.match(/<teo-file\b[^>]*name=["']([^"']+)["'][^>]*>/i);
+  const activeFileName = openMatch ? openMatch[1].trim() : "";
+  const isActiveSvg = activeFileName.toLowerCase().endsWith(".svg");
+  return { completedFiles, completedSvgs, activeFileName, isActiveSvg };
+}
+
+function sanitizeStreamingTheoryPreview(text) {
+  let out = String(text || "").replace(/\n*<teo-notation-delta>[\s\S]*$/i, "");
+  out = out.replace(
+    /<teo-file\b[^>]*name=["']([^"']+)["'][^>]*>[\s\S]*?<\/teo-file>/gi,
+    (_m, name) => `\n> *Allegato pronto: \`${name.trim()}\`*\n`
+  );
+  out = out.replace(
+    /<teo-file\b[^>]*name=["']([^"']+)["'][^>]*>[\s\S]*$/i,
+    (_m, name) => `\n> *Generazione allegato in corso: \`${name.trim()}\`...*\n`
+  );
+  return out;
+}
+
+function formatJobMetaText(job) {
+  const elapsed = formatElapsedIt((Date.now() - job.startedAt) / 1000);
+  return job.detail ? `${job.detail} · ${elapsed}` : elapsed;
+}
+
+function updateActiveJobMetaDom(key, job) {
+  const bar = $("active-jobs-bar");
+  if (!bar) return;
+  for (const item of bar.querySelectorAll(".active-job-item")) {
+    if (item.dataset.job === key) {
+      const metaEl = item.querySelector(".active-job-meta");
+      if (metaEl) metaEl.textContent = formatJobMetaText(job);
+      break;
+    }
+  }
+}
+
+function ensureActiveJobsTicker() {
+  if (state.activeJobs.size === 0) {
+    if (activeJobsTimer !== null) {
+      clearInterval(activeJobsTimer);
+      activeJobsTimer = null;
+    }
+    return;
+  }
+  if (activeJobsTimer !== null) return;
+  activeJobsTimer = setInterval(() => {
+    if (state.activeJobs.size === 0) {
+      clearInterval(activeJobsTimer);
+      activeJobsTimer = null;
+      return;
+    }
+    for (const [key, job] of state.activeJobs.entries()) {
+      if (typeof job.onTick === "function") {
+        try {
+          job.onTick();
+        } catch {}
+      }
+      updateActiveJobMetaDom(key, job);
+    }
+  }, 1000);
+}
+
+function setJobProgress(key, { detail, statusHtml } = {}) {
+  const job = state.activeJobs.get(key);
+  if (!job) return;
+  if (detail !== undefined) job.detail = detail;
+  if (statusHtml !== undefined) job.statusHtml = statusHtml;
+  updateActiveJobMetaDom(key, job);
+}
+
+function startJob(key, label, options = {}) {
   const controller = new AbortController();
-  state.activeJobs.set(key, { controller, label });
+  state.activeJobs.set(key, {
+    controller,
+    label,
+    startedAt: Date.now(),
+    detail: "",
+    statusHtml: "",
+    onTick: typeof options.onTick === "function" ? options.onTick : null,
+  });
   renderActiveJobsPill();
+  ensureActiveJobsTicker();
   return controller;
 }
 
 function endJob(key) {
   state.activeJobs.delete(key);
   renderActiveJobsPill();
+  ensureActiveJobsTicker();
 }
 
 function cancelJob(key) {
@@ -47,6 +157,7 @@ function cancelJob(key) {
     job.controller.abort();
     state.activeJobs.delete(key);
     renderActiveJobsPill();
+    ensureActiveJobsTicker();
   }
 }
 
@@ -64,9 +175,12 @@ function renderActiveJobsPill() {
   }
   const items = Array.from(state.activeJobs.entries()).map(
     ([key, job]) => `
-      <div class="active-job-item">
+      <div class="active-job-item" data-job="${escapeHtml(key)}">
         <span class="spinner"></span>
-        <span>${escapeHtml(job.label)}</span>
+        <div class="active-job-text">
+          <div class="active-job-label">${escapeHtml(job.label)}</div>
+          <div class="active-job-meta">${escapeHtml(formatJobMetaText(job))}</div>
+        </div>
         <button class="btn btn-ghost btn-xs btn-cancel-job" data-job="${escapeHtml(key)}" title="Interrompi">✕</button>
       </div>`
   );
@@ -1122,6 +1236,17 @@ async function openLesson(lessonId, tab = "theory") {
     state.quizQaMessages = [];
 
     renderLessonWorkspace();
+    const theoryBanner = $("theory-status-banner");
+    if (theoryBanner) {
+      const activeTheoryJob = state.activeJobs.get(`theory:${lessonId}`);
+      if (activeTheoryJob && activeTheoryJob.statusHtml) {
+        theoryBanner.className = "status-banner quiz-ask-status";
+        theoryBanner.innerHTML = activeTheoryJob.statusHtml;
+      } else {
+        theoryBanner.className = "status-banner hidden";
+        theoryBanner.textContent = "";
+      }
+    }
     showView("lesson");
     showTab(tab);
   } catch (err) {
@@ -1368,22 +1493,94 @@ async function generateTheory() {
     state.lastTheoryBackup = { lessonId: lid, contentMd: prevContent };
   }
 
-  const controller = startJob(jobKey, `Teoria: ${l.title.slice(0, 28)}`);
+  const startedAt = Date.now();
+  let phase = "starting";
+  let customStatus = "";
+  let thinkingTokens = 0;
+  let acc = "";
+  let gotDelta = false;
+  let lastProgressUiAt = 0;
+  let lastArtifactKey = "";
+
+  const buildProgressState = () => {
+    const elapsed = formatElapsedIt((Date.now() - startedAt) / 1000);
+    let labelHtml = `Avvio generazione con <strong>${escapeHtml(model)}</strong>...`;
+    let detailParts = [];
+    const metaParts = [];
+
+    if (phase === "starting") {
+      if (customStatus) {
+        labelHtml = escapeHtml(customStatus);
+      }
+      detailParts.push("Avvio");
+    } else if (phase === "thinking") {
+      labelHtml = `Ragionamento in corso con <strong>${escapeHtml(model)}</strong>...`;
+      detailParts.push("Ragionamento");
+      if (thinkingTokens > 0) {
+        const tokLabel = `${formatCompactCount(thinkingTokens)} token`;
+        metaParts.push(tokLabel);
+        detailParts.push(tokLabel);
+      }
+    } else if (phase === "working") {
+      labelHtml = `Elaborazione in corso con <strong>${escapeHtml(model)}</strong>...`;
+      detailParts.push("Elaborazione");
+    } else if (phase === "repair_svg") {
+      labelHtml = escapeHtml(customStatus || "Riparazione SVG mancanti...");
+      detailParts.push("Riparazione SVG");
+    } else if (phase === "writing") {
+      const art = inspectStreamingArtifacts(acc);
+      if (art.activeFileName) {
+        const kind = art.isActiveSvg ? "SVG" : "allegato";
+        labelHtml = `Disegno ${kind} (<strong>${escapeHtml(art.activeFileName)}</strong>)...`;
+        detailParts.push(`${kind}: ${art.activeFileName}`);
+      } else {
+        labelHtml = "Scrittura teoria in corso...";
+        detailParts.push("Scrittura");
+      }
+      if (acc.length > 0) {
+        const charLabel = `${formatCompactCount(acc.length)} car.`;
+        metaParts.push(charLabel);
+        detailParts.push(charLabel);
+      }
+      if (art.completedSvgs > 0) {
+        const svgLabel = `${art.completedSvgs} SVG`;
+        metaParts.push(svgLabel);
+        detailParts.push(svgLabel);
+      }
+    }
+
+    metaParts.push(elapsed);
+    const metaText = metaParts.join(" · ");
+    const statusHtml = `<span class="spinner"></span> <span>${labelHtml}</span><span class="progress-meta">${escapeHtml(metaText)}</span>`;
+    return { statusHtml, detail: detailParts.join(" · ") };
+  };
+
+  const renderTheoryProgress = () => {
+    const info = buildProgressState();
+    setJobProgress(jobKey, info);
+    if (isCurrentLesson(lid)) {
+      const b = $("theory-status-banner");
+      if (b) {
+        b.className = "status-banner quiz-ask-status";
+        b.innerHTML = info.statusHtml;
+      }
+    }
+  };
+
+  const controller = startJob(jobKey, `Teoria: ${l.title.slice(0, 28)}`, {
+    onTick: renderTheoryProgress,
+  });
   const genBtn = $("btn-generate-theory");
   setButtonLoading(genBtn, true, "Generazione...");
   const banner = $("theory-status-banner");
-  banner.className = "status-banner quiz-ask-status";
-  banner.innerHTML = `<span class="spinner"></span> <span>Richiesta inviata — preparazione con <strong>${escapeHtml(model)}</strong>... (puoi continuare a navigare)</span>`;
+  renderTheoryProgress();
   toast("Generazione teoria avviata — puoi continuare a usare l'app");
 
-  let acc = "";
-  let gotDelta = false;
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid)) return;
     const wrap = $("theory-render-wrap");
     if (wrap) {
-      const displayAcc = acc.replace(/\n*<teo-notation-delta>[\s\S]*$/i, "");
-      wrap.innerHTML = renderMarkdownWithMath(displayAcc, c.obsidian_folder);
+      wrap.innerHTML = renderMarkdownWithMath(sanitizeStreamingTheoryPreview(acc), c.obsidian_folder);
     }
   }, 240);
 
@@ -1395,17 +1592,35 @@ async function generateTheory() {
         signal: controller.signal,
         onEvent(ev) {
           if (ev.type === "status") {
-            if (isCurrentLesson(lid)) {
-              banner.innerHTML = `<span class="spinner"></span> <span>${escapeHtml(ev.message)}</span>`;
+            const msg = String(ev.message || "");
+            if (gotDelta || msg.toLowerCase().includes("svg")) {
+              phase = "repair_svg";
+              customStatus = msg;
+            } else if (phase === "starting") {
+              customStatus = msg;
             }
+            renderTheoryProgress();
+          } else if (ev.type === "progress") {
+            if (Number(ev.thinking_tokens) > 0) {
+              thinkingTokens = Number(ev.thinking_tokens);
+            }
+            if (!gotDelta && phase !== "repair_svg") {
+              phase = ev.phase || phase;
+            }
+            renderTheoryProgress();
           } else if (ev.type === "delta") {
-            if (!gotDelta) {
-              gotDelta = true;
-              if (isCurrentLesson(lid)) {
-                banner.innerHTML = `<span class="spinner"></span> <span>Scrittura teoria in corso...</span>`;
-              }
-            }
+            const firstDelta = !gotDelta;
+            gotDelta = true;
+            phase = "writing";
             acc += ev.text;
+            const art = inspectStreamingArtifacts(acc);
+            const artKey = `${art.activeFileName}:${art.completedSvgs}`;
+            const now = performance.now();
+            if (firstDelta || artKey !== lastArtifactKey || now - lastProgressUiAt >= 250) {
+              lastArtifactKey = artKey;
+              lastProgressUiAt = now;
+              renderTheoryProgress();
+            }
             renderer.schedule();
           } else if (ev.type === "error") {
             throw new Error(ev.message);
@@ -1428,8 +1643,9 @@ async function generateTheory() {
               }
               const attCount = Array.isArray(ev.attachments) ? ev.attachments.length : 0;
               const attMsg = attCount ? ` · ${attCount} allegat${attCount === 1 ? "o" : "i"} salvat${attCount === 1 ? "o" : "i"}` : "";
+              const totalElapsed = formatElapsedIt((Date.now() - startedAt) / 1000);
               banner.className = "status-banner";
-              banner.textContent = `Completato${tok}${attMsg}${obsMsg}`;
+              banner.textContent = `Completato in ${totalElapsed}${tok}${attMsg}${obsMsg}`;
             }
             toast(
               `Teoria pronta (${l.title})` + (ev.obsidian?.updated_existing ? " e nota aggiornata in-place!" : "!")
@@ -1630,7 +1846,35 @@ async function sendChatMessage(e) {
   const model = $("chat-model-select").value;
 
   $("chat-input").value = "";
-  const controller = startJob(jobKey, "Risposta chat...");
+  const chatStartedAt = Date.now();
+  let chatPhase = "starting";
+  let chatThinkingTokens = 0;
+  let acc = "";
+
+  const updateChatProgress = () => {
+    const elapsed = formatElapsedIt((Date.now() - chatStartedAt) / 1000);
+    if (tempAssistant.pending) {
+      const label =
+        chatPhase === "thinking"
+          ? `Ragionamento in corso con ${model}...`
+          : `Elaborazione risposta con ${model}...`;
+      const parts = [label];
+      if (chatThinkingTokens > 0) parts.push(`${formatCompactCount(chatThinkingTokens)} token`);
+      parts.push(elapsed);
+      setJobProgress(jobKey, { detail: chatPhase === "thinking" ? "Ragionamento" : "Attesa" });
+      if (isCurrentLesson(lid)) {
+        const pendingEls = $("chat-messages")?.querySelectorAll(".quiz-pending");
+        const pendingEl = pendingEls?.[pendingEls.length - 1];
+        if (pendingEl) {
+          pendingEl.innerHTML = `<span class="spinner"></span> <span>${escapeHtml(parts.join(" · "))}</span>`;
+        }
+      }
+    } else {
+      setJobProgress(jobKey, { detail: `Scrittura · ${formatCompactCount(acc.length)} car.` });
+    }
+  };
+
+  const controller = startJob(jobKey, "Risposta chat...", { onTick: updateChatProgress });
   const sendBtn = $("btn-send-chat");
   setButtonLoading(sendBtn, true, "Invio...");
 
@@ -1638,8 +1882,8 @@ async function sendChatMessage(e) {
   const tempAssistant = { id: 0, role: "assistant", content: "", pending: true, is_doubt: 0, model };
   state.chatMessages.push(tempUser, tempAssistant);
   renderChatMessages();
+  updateChatProgress();
 
-  let acc = "";
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid)) return;
     const container = $("chat-messages");
@@ -1660,10 +1904,18 @@ async function sendChatMessage(e) {
         onEvent(ev) {
           if (ev.type === "user_saved") {
             tempUser.id = ev.user_message_id;
+          } else if (ev.type === "progress") {
+            if (Number(ev.thinking_tokens) > 0) chatThinkingTokens = Number(ev.thinking_tokens);
+            if (tempAssistant.pending) {
+              chatPhase = ev.phase || chatPhase;
+              updateChatProgress();
+            }
           } else if (ev.type === "delta") {
             tempAssistant.pending = false;
+            chatPhase = "writing";
             acc += ev.text;
             tempAssistant.content = acc;
+            updateChatProgress();
             renderer.schedule();
           } else if (ev.type === "error") {
             throw new Error(ev.message);
@@ -1699,8 +1951,35 @@ async function integrateDoubtsIntoNote() {
   if (state.activeJobs.has(jobKey)) return;
   const model = $("theory-model-select").value;
   const btn = $("btn-integrate-doubts");
-  const controller = startJob(jobKey, "Integrazione dubbi nella nota...");
+  let doubtPhase = "starting";
+  let doubtThinkingTokens = 0;
+  let doubtAcc = "";
+  let doubtGotDelta = false;
+  let lastDoubtUiAt = 0;
+
+  const updateDoubtsProgress = () => {
+    const parts = [];
+    if (doubtPhase === "thinking") {
+      parts.push("Ragionamento");
+      if (doubtThinkingTokens > 0) parts.push(`${formatCompactCount(doubtThinkingTokens)} token`);
+    } else if (doubtPhase === "repair_svg") {
+      parts.push("Riparazione SVG");
+    } else if (doubtPhase === "writing") {
+      const art = inspectStreamingArtifacts(doubtAcc);
+      parts.push(art.activeFileName ? `Allegato: ${art.activeFileName}` : "Scrittura");
+      if (doubtAcc.length > 0) parts.push(`${formatCompactCount(doubtAcc.length)} car.`);
+      if (art.completedSvgs > 0) parts.push(`${art.completedSvgs} SVG`);
+    } else {
+      parts.push("Elaborazione");
+    }
+    setJobProgress(jobKey, { detail: parts.join(" · ") });
+  };
+
+  const controller = startJob(jobKey, "Integrazione dubbi nella nota...", {
+    onTick: updateDoubtsProgress,
+  });
   setButtonLoading(btn, true, "Integrazione in corso...");
+  updateDoubtsProgress();
   toast("Integrazione dei punti critici nella nota avviata...");
 
   try {
@@ -1712,7 +1991,25 @@ async function integrateDoubtsIntoNote() {
         onEvent(ev) {
           if (ev.type === "status") {
             if (ev.message && ev.message.toLowerCase().includes("svg")) {
+              doubtPhase = "repair_svg";
+              updateDoubtsProgress();
               toast(ev.message);
+            }
+          } else if (ev.type === "progress") {
+            if (Number(ev.thinking_tokens) > 0) doubtThinkingTokens = Number(ev.thinking_tokens);
+            if (!doubtGotDelta && doubtPhase !== "repair_svg") {
+              doubtPhase = ev.phase || doubtPhase;
+            }
+            updateDoubtsProgress();
+          } else if (ev.type === "delta") {
+            const first = !doubtGotDelta;
+            doubtGotDelta = true;
+            doubtPhase = "writing";
+            doubtAcc += ev.text;
+            const now = performance.now();
+            if (first || now - lastDoubtUiAt >= 250) {
+              lastDoubtUiAt = now;
+              updateDoubtsProgress();
             }
           } else if (ev.type === "error") {
             throw new Error(ev.message);
@@ -1879,14 +2176,53 @@ async function askQuizFollowup(quiz, questionText, questionIndex = null, trigger
   const model = $("quiz-ask-model")?.value || getSavedModel("quiz_ask_model");
   const courseFolder = state.currentLessonDetail?.course?.obsidian_folder || "";
 
-  const controller = startJob(jobKey, "Spiegazione quiz...");
+  const qaStartedAt = Date.now();
+  let qaPhase = "starting";
+  let qaThinkingTokens = 0;
+  let acc = "";
+  let gotFirstDelta = false;
+  let lastQaUiAt = 0;
+
+  const updateQuizQaProgress = () => {
+    const elapsed = formatElapsedIt((Date.now() - qaStartedAt) / 1000);
+    let labelHtml = `Richiesta inviata — elaborazione con <strong>${escapeHtml(model)}</strong>...`;
+    const detailParts = [];
+    const metaParts = [];
+
+    if (qaPhase === "thinking") {
+      labelHtml = `Ragionamento in corso con <strong>${escapeHtml(model)}</strong>...`;
+      detailParts.push("Ragionamento");
+      if (qaThinkingTokens > 0) {
+        const tokLabel = `${formatCompactCount(qaThinkingTokens)} token`;
+        metaParts.push(tokLabel);
+        detailParts.push(tokLabel);
+      }
+    } else if (qaPhase === "writing") {
+      labelHtml = "Generazione risposta in corso...";
+      detailParts.push("Scrittura");
+      if (acc.length > 0) {
+        const charLabel = `${formatCompactCount(acc.length)} car.`;
+        metaParts.push(charLabel);
+        detailParts.push(charLabel);
+      }
+    } else {
+      detailParts.push("Elaborazione");
+    }
+
+    metaParts.push(elapsed);
+    const metaText = metaParts.join(" · ");
+    setJobProgress(jobKey, { detail: detailParts.join(" · ") });
+    if (statusEl && isCurrentLesson(lid) && state.activeQuizId === quiz.id) {
+      statusEl.className = "status-banner quiz-ask-status";
+      statusEl.innerHTML = `<span class="spinner"></span> <span>${labelHtml}</span><span class="progress-meta">${escapeHtml(metaText)}</span>`;
+    }
+  };
+
+  const controller = startJob(jobKey, "Spiegazione quiz...", { onTick: updateQuizQaProgress });
   setQuizAskButtonsDisabled(true, triggerBtn);
 
   const statusEl = $("quiz-ask-status");
-  if (statusEl) {
-    statusEl.className = "status-banner quiz-ask-status";
-    statusEl.innerHTML = `<span class="spinner"></span> <span>Richiesta inviata — generazione in corso con <strong>${escapeHtml(model)}</strong>...</span>`;
-  }
+  updateQuizQaProgress();
   toast("Richiesta inviata, generazione in corso...");
 
   const topicLabel =
@@ -1900,8 +2236,6 @@ async function askQuizFollowup(quiz, questionText, questionIndex = null, trigger
 
   document.querySelector(".quiz-followup-box")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
-  let acc = "";
-  let gotFirstDelta = false;
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid) || state.activeQuizId !== quiz.id) return;
     const qaList = $("quiz-qa-list");
@@ -1926,17 +2260,27 @@ async function askQuizFollowup(quiz, questionText, questionIndex = null, trigger
         signal: controller.signal,
         onEvent(ev) {
           if (ev.type === "user_saved" && statusEl && isCurrentLesson(lid)) {
-            statusEl.innerHTML = `<span class="spinner"></span> <span>Comando ricevuto dal server — elaborazione con <strong>${escapeHtml(model)}</strong>...</span>`;
-          } else if (ev.type === "delta") {
+            updateQuizQaProgress();
+          } else if (ev.type === "progress") {
+            if (Number(ev.thinking_tokens) > 0) qaThinkingTokens = Number(ev.thinking_tokens);
             if (!gotFirstDelta) {
+              qaPhase = ev.phase || qaPhase;
+              updateQuizQaProgress();
+            }
+          } else if (ev.type === "delta") {
+            const first = !gotFirstDelta;
+            if (first) {
               gotFirstDelta = true;
               assistantMsg.pending = false;
-              if (statusEl && isCurrentLesson(lid)) {
-                statusEl.innerHTML = `<span class="spinner"></span> <span>Generazione risposta in corso...</span>`;
-              }
             }
+            qaPhase = "writing";
             acc += ev.text;
             assistantMsg.content = acc;
+            const now = performance.now();
+            if (first || now - lastQaUiAt >= 250) {
+              lastQaUiAt = now;
+              updateQuizQaProgress();
+            }
             renderer.schedule();
           } else if (ev.type === "error") {
             throw new Error(ev.message);

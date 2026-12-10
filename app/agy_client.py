@@ -135,8 +135,9 @@ async def stream_prompt(
     purpose: str = "",
     add_dirs: Sequence[Path | str] | None = None,
     timeout: int | float | None = 600.0,
+    heartbeat_interval: float | None = 3.0,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Stream text deltas and final metadata from `agy --output-format stream-json`."""
+    """Stream text deltas, progress/heartbeats, and final metadata from `agy --output-format stream-json`."""
     cwd = cwd or str(BASE_DIR)
     safe_prompt = truncate_prompt_bytes(prompt)
     cmd = [
@@ -162,12 +163,37 @@ async def stream_prompt(
         limit=16 * 1024 * 1024,
     )
 
+    started_at = time.monotonic()
+    phase = "starting"
+    total_chars = 0
+    thinking_tokens = 0
+    last_emitted_phase = ""
+    last_emitted_thinking_tokens = 0
+    last_progress_at = 0.0
+
+    def _progress_event(ev_type: str) -> dict[str, Any]:
+        return {
+            "type": ev_type,
+            "phase": phase,
+            "elapsed_seconds": round(max(0.0, time.monotonic() - started_at), 1),
+            "chars": total_chars,
+            "thinking_tokens": thinking_tokens,
+        }
+
+    def _should_emit_progress(now: float) -> bool:
+        return (
+            phase != last_emitted_phase
+            or thinking_tokens != last_emitted_thinking_tokens
+            or now - last_progress_at >= 1.5
+        )
+
     full_chunks: list[str] = []
     final_usage: dict[str, Any] = {}
     final_response = ""
     duration_seconds = 0.0
     got_result = False
-    deadline = (time.monotonic() + float(timeout)) if has_timeout else None
+    deadline = (started_at + float(timeout)) if has_timeout else None
+    read_task: asyncio.Task[bytes] | None = None
     stderr_task: asyncio.Task[bytes] | None = (
         asyncio.create_task(proc.stderr.read()) if proc.stderr else None
     )
@@ -175,13 +201,30 @@ async def stream_prompt(
     assert proc.stdout is not None
     try:
         while True:
+            if read_task is None:
+                read_task = asyncio.create_task(proc.stdout.readline())
+
+            remaining: float | None = None
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise asyncio.TimeoutError()
-                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+
+            if heartbeat_interval is not None and float(heartbeat_interval) > 0:
+                hb = float(heartbeat_interval)
+                wait_timeout = min(hb, remaining) if remaining is not None else hb
             else:
-                raw_line = await proc.stdout.readline()
+                wait_timeout = remaining
+
+            done, _ = await asyncio.wait({read_task}, timeout=wait_timeout)
+            if read_task not in done:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError()
+                yield _progress_event("heartbeat")
+                continue
+
+            raw_line = read_task.result()
+            read_task = None
             if not raw_line:
                 break
 
@@ -195,16 +238,58 @@ async def stream_prompt(
 
             ev_type = event.get("event")
             if ev_type == "init":
+                phase = "thinking"
                 yield {"type": "init", "conversation_id": event.get("conversation_id", "")}
+                last_emitted_phase = phase
+                last_progress_at = time.monotonic()
+                yield _progress_event("progress")
             elif ev_type == "step_update":
                 su = event.get("step_update") or {}
-                if su.get("step_type") == "agent_response":
+                step_type = str(su.get("step_type") or "").lower()
+                if isinstance(su.get("usage"), dict):
+                    final_usage = su["usage"]
+                    thinking_tokens = int(su["usage"].get("thinking_tokens") or thinking_tokens)
+                has_thinking_delta = bool(su.get("thinking_delta") or su.get("thought_delta"))
+
+                if step_type == "agent_response":
                     delta = su.get("text_delta") or ""
                     if delta:
+                        phase = "writing"
                         full_chunks.append(delta)
+                        total_chars += len(delta)
                         yield {"type": "delta", "text": delta}
-                    if su.get("usage"):
-                        final_usage = su["usage"]
+                    elif has_thinking_delta or (
+                        phase != "writing"
+                        and str(su.get("state") or "").upper() in {"RUNNING", "PENDING", "IN_PROGRESS"}
+                    ):
+                        phase = "thinking"
+                        now = time.monotonic()
+                        if _should_emit_progress(now):
+                            last_emitted_phase = phase
+                            last_emitted_thinking_tokens = thinking_tokens
+                            last_progress_at = now
+                            yield _progress_event("progress")
+                elif (
+                    step_type == "user_input"
+                    or has_thinking_delta
+                    or any(k in step_type for k in ("think", "thought", "reason"))
+                ):
+                    if phase != "writing":
+                        phase = "thinking"
+                        now = time.monotonic()
+                        if _should_emit_progress(now):
+                            last_emitted_phase = phase
+                            last_emitted_thinking_tokens = thinking_tokens
+                            last_progress_at = now
+                            yield _progress_event("progress")
+                elif "tool" in step_type:
+                    phase = "working"
+                    now = time.monotonic()
+                    if _should_emit_progress(now):
+                        last_emitted_phase = phase
+                        last_emitted_thinking_tokens = thinking_tokens
+                        last_progress_at = now
+                        yield _progress_event("progress")
             elif ev_type == "result":
                 res = event.get("result") or {}
                 got_result = True
@@ -256,6 +341,12 @@ async def stream_prompt(
             "message": f"Timeout esecuzione agy ({max(1, int(math.ceil(float(timeout or 0))))}s)",
         }
     finally:
+        if read_task is not None and not read_task.done():
+            read_task.cancel()
+            try:
+                await read_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if stderr_task is not None and not stderr_task.done():
             stderr_task.cancel()
             try:
