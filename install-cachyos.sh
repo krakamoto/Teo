@@ -50,7 +50,7 @@ info "Installazione/aggiornamento dipendenze Python da requirements.txt..."
 ok "Dipendenze Python installate."
 
 # 3. Permessi sugli script di avvio
-chmod +x "${REPO_DIR}/run.sh" "${REPO_DIR}/teo-launch.sh" "${REPO_DIR}/install-cachyos.sh"
+chmod +x "${REPO_DIR}/run.sh" "${REPO_DIR}/teo-launch.sh" "${REPO_DIR}/install-cachyos.sh" "${REPO_DIR}/setup-tailscale.sh"
 
 # 4. Icona e voce nel menu Start di CachyOS
 info "Installazione icona e voce nel menu applicazioni..."
@@ -98,8 +98,24 @@ else
   echo "    prima di generare lezioni o quiz con Teo."
 fi
 
+# 7. Configurazione opzionale Tailscale, sync remota e fallback Google Drive
+TAILSCALE_CONFIGURED="false"
+if [[ -t 0 && -x "${REPO_DIR}/setup-tailscale.sh" ]]; then
+  echo
+  read -rp "Vuoi configurare ora Tailscale, sync remota e fallback Google Drive? [s/N] " ts_choice
+  case "${ts_choice}" in
+    s|S|y|Y|si|SI|sì|SÌ)
+      "${REPO_DIR}/setup-tailscale.sh" --role client
+      TAILSCALE_CONFIGURED="true"
+      ;;
+  esac
+fi
+
 echo
 ok "Installazione completata!"
 echo "  • Avvia Teo dal menu Start di CachyOS cercando \"Teo\""
 echo "  • Oppure da terminale: ${REPO_DIR}/teo-launch.sh"
 echo "  • Al primo avvio apri 'Impostazioni & Modelli' per impostare il percorso del tuo vault Obsidian."
+if [[ "${TAILSCALE_CONFIGURED}" != "true" ]]; then
+  echo "  • Per configurare Tailscale, sync e fallback Drive in seguito: ${REPO_DIR}/setup-tailscale.sh"
+fi

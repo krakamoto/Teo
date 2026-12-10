@@ -33,3 +33,20 @@ Lo script:
 ./teo-launch.sh
 ```
 Al primo avvio su un nuovo PC apri **Impostazioni & Modelli** per configurare il percorso del tuo vault Obsidian.
+
+## Configurazione automatica Tailscale, Sync e Google Drive
+Lo script `setup-tailscale.sh` automatizza l'installazione e la configurazione di Tailscale, il fix MagicDNS (`systemd-resolved` + NetworkManager), `tailscale serve`, le impostazioni di sync nel database locale e il fallback Google Drive via `rclone`:
+
+```bash
+# Setup guidato (chiede ruolo client/server e parametri)
+./setup-tailscale.sh
+
+# Configurazione diretta di un PC client (portatile / fisso)
+./setup-tailscale.sh --role client
+
+# Configurazione diretta del server centrale (teo-srv + unified server + backup timer)
+./setup-tailscale.sh --role server
+
+# Diagnostica in sola lettura (non modifica nulla)
+./setup-tailscale.sh --check
+```
