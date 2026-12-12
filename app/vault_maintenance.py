@@ -13,6 +13,9 @@ from . import obsidian
 INDEX_FILENAME = "_Indice.md"
 
 _WIKILINK_FULL_RE = re.compile(r"(!?)\[\[([^\]|#]+)(#[^\]|]+)?(\|[^\]]+)?\]\]")
+_WIKILINK_PROTECTED_RE = re.compile(
+    r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)|(!?)\[\[([^\]|#]+)(#[^\]|]+)?(\|[^\]]+)?\]\]"
+)
 _HEADING_RE = re.compile(r"^#{1,6}\s+", re.MULTILINE)
 
 
@@ -332,6 +335,141 @@ def clean_broken_wikilinks(
     }
 
 
+def _build_canonical_lookup(search_root: Path) -> tuple[set[str], dict[str, str]]:
+    """Return (exact_numbered_stems_lower, canonical_stem_by_norm) for markdown notes under search_root."""
+    exact_numbered: set[str] = set()
+    numbered_by_norm: dict[str, tuple[int, str]] = {}
+    unnumbered_by_norm: dict[str, str] = {}
+
+    if not search_root.is_dir():
+        return exact_numbered, {}
+
+    def _register(norm_key: str, prefix: str, stem: str) -> None:
+        if not norm_key:
+            return
+        if prefix.isdigit():
+            num_val = int(prefix)
+            prev = numbered_by_norm.get(norm_key)
+            if prev is None or num_val < prev[0]:
+                numbered_by_norm[norm_key] = (num_val, stem)
+        else:
+            unnumbered_by_norm.setdefault(norm_key, stem)
+
+    for cur, _, filenames in obsidian.root_walk(search_root):
+        for fname in filenames:
+            if ".bak" in fname.lower() or not fname.endswith(".md"):
+                continue
+            if fname.lower() in obsidian.IGNORED_NOTE_NAMES:
+                continue
+            fpath = cur / fname
+            stem = fpath.stem
+            prefix, clean_title = obsidian.split_prefix_and_title(stem)
+            if prefix.isdigit():
+                exact_numbered.add(stem.lower())
+            _register(obsidian.normalize_title(clean_title or stem), prefix, stem)
+            _register(obsidian.normalize_title(stem), prefix, stem)
+            try:
+                head = fpath.read_text(encoding="utf-8", errors="replace")[:3000]
+                meta, _ = obsidian.parse_frontmatter(head)
+                yaml_title = meta.get("title")
+                if isinstance(yaml_title, str) and yaml_title.strip():
+                    _register(obsidian.normalize_title(yaml_title), prefix, stem)
+                aliases = meta.get("aliases")
+                if isinstance(aliases, list):
+                    for a in aliases:
+                        if isinstance(a, str) and a.strip():
+                            _register(obsidian.normalize_title(a), prefix, stem)
+            except Exception:
+                pass
+
+    canonical_map: dict[str, str] = {}
+    for norm, (_, stem) in numbered_by_norm.items():
+        canonical_map[norm] = stem
+    for norm, stem in unnumbered_by_norm.items():
+        if norm not in canonical_map:
+            canonical_map[norm] = stem
+    return exact_numbered, canonical_map
+
+
+def _rewrite_canonical_wikilinks(
+    raw: str,
+    *,
+    primary_exact: set[str],
+    primary_map: dict[str, str],
+    fallback_exact: set[str],
+    fallback_map: dict[str, str],
+) -> tuple[str, list[dict[str, str]]]:
+    """Rewrite [[wikilinks]] outside code blocks/inline code to canonical vault stems."""
+    if not raw or "[[" not in raw:
+        return raw, []
+
+    updates: list[dict[str, str]] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(0)
+        bang, target, heading, alias = match.group(2), match.group(3), match.group(4), match.group(5)
+        if bang == "!":
+            return match.group(0)
+        clean_t = target.strip()
+        if not clean_t:
+            return match.group(0)
+        low_t = clean_t.lower()
+        if low_t in primary_exact or low_t in fallback_exact:
+            return match.group(0)
+
+        _, clean_title = obsidian.split_prefix_and_title(clean_t)
+        norm_clean = obsidian.normalize_title(clean_title or clean_t)
+        norm_full = obsidian.normalize_title(clean_t)
+
+        canonical_stem = (
+            primary_map.get(norm_clean)
+            or primary_map.get(norm_full)
+            or fallback_map.get(norm_clean)
+            or fallback_map.get(norm_full)
+        )
+        if not canonical_stem or canonical_stem == clean_t:
+            return match.group(0)
+        updates.append({"from": clean_t, "to": canonical_stem})
+        return f"[[{canonical_stem}{heading or ''}{alias or ''}]]"
+
+    new_raw = _WIKILINK_PROTECTED_RE.sub(_replace, raw)
+    return new_raw, updates
+
+
+def normalize_wikilinks_text(
+    markdown: str,
+    vault_root: Path,
+    *,
+    course_folder: str = "",
+) -> tuple[str, list[dict[str, str]]]:
+    """Normalize [[wikilinks]] in a Markdown string against real Obsidian files on disk."""
+    if not markdown or "[[" not in markdown:
+        return markdown, []
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        return markdown, []
+
+    vault_exact, vault_map = _build_canonical_lookup(root)
+    course_exact: set[str] = set()
+    course_map: dict[str, str] = {}
+    if course_folder and course_folder.strip():
+        try:
+            cdir = obsidian.safe_vault_path(root, course_folder)
+            if cdir.is_dir():
+                course_exact, course_map = _build_canonical_lookup(cdir)
+        except ValueError:
+            pass
+
+    return _rewrite_canonical_wikilinks(
+        markdown,
+        primary_exact=course_exact,
+        primary_map=course_map,
+        fallback_exact=vault_exact,
+        fallback_map=vault_map,
+    )
+
+
 def normalize_wikilinks(
     vault_root: Path,
     *,
@@ -344,7 +482,16 @@ def normalize_wikilinks(
     if not root.is_dir():
         raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
 
-    _, canonical_map = _build_vault_target_index(root)
+    vault_exact, vault_map = _build_canonical_lookup(root)
+    dir_lookup_cache: dict[Path, tuple[set[str], dict[str, str]]] = {}
+
+    def _get_dir_lookup(dir_path: Path) -> tuple[set[str], dict[str, str]]:
+        if dir_path == root:
+            return vault_exact, vault_map
+        if dir_path not in dir_lookup_cache:
+            dir_lookup_cache[dir_path] = _build_canonical_lookup(dir_path)
+        return dir_lookup_cache[dir_path]
+
     md_files = _iter_vault_md_files(root, folder)
 
     changes: list[dict[str, Any]] = []
@@ -352,23 +499,14 @@ def normalize_wikilinks(
 
     for fpath in md_files:
         raw = fpath.read_text(encoding="utf-8", errors="replace")
-        file_updates: list[dict[str, str]] = []
-
-        def _replace(match: re.Match[str]) -> str:
-            bang, target, heading, alias = match.group(1), match.group(2), match.group(3), match.group(4)
-            if bang == "!":
-                return match.group(0)
-            clean_t = target.strip()
-            _, clean_title = obsidian.split_prefix_and_title(clean_t)
-            norm = obsidian.normalize_title(clean_title or clean_t)
-            canonical_stem = canonical_map.get(norm)
-            if not canonical_stem or canonical_stem == clean_t:
-                return match.group(0)
-            # Only rewrite if canonical_stem actually has a numeric prefix or resolves an alias
-            file_updates.append({"from": clean_t, "to": canonical_stem})
-            return f"[[{canonical_stem}{heading or ''}{alias or ''}]]"
-
-        new_raw = _WIKILINK_FULL_RE.sub(_replace, raw)
+        primary_exact, primary_map = _get_dir_lookup(fpath.parent)
+        new_raw, file_updates = _rewrite_canonical_wikilinks(
+            raw,
+            primary_exact=primary_exact,
+            primary_map=primary_map,
+            fallback_exact=vault_exact,
+            fallback_map=vault_map,
+        )
         if file_updates and new_raw != raw:
             rel = str(fpath.relative_to(root))
             changes.append({"rel_path": rel, "updates": file_updates})

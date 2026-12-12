@@ -669,3 +669,50 @@ class M2VisionCaptureTests(unittest.TestCase):
         )
         self.assertEqual(put_res.status_code, 200)
         self.assertEqual(put_res.json()["job"]["notes"][0]["title"], "Titolo - con due punti")
+
+    def test_save_capture_job_normalizes_wikilinks_against_real_vault_files(self) -> None:
+        course_folder = "Uni/Scienza"
+        subj = self.vault_dir / course_folder
+        subj.mkdir(parents=True, exist_ok=True)
+        (subj / "001 Tensori prodotto diadico.md").write_text("---\ntitle: 'Tensori - prodotto diadico'\n---\n", encoding="utf-8")
+        (subj / "011 Deformazioni - infinitesime.md").write_text("---\ntitle: 'Deformazioni - infinitesime'\n---\n", encoding="utf-8")
+
+        with app_db.get_db() as conn:
+            cid = app_db.new_id()
+            ts = app_db.now_iso()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, '', ?)",
+                (cid, "Scienza", course_folder, ts),
+            )
+            job_id = app_db.new_id()
+            result_obj = {
+                "title": "Problema elastico",
+                "notes": [
+                    {
+                        "title": "Problema elastico",
+                        "markdown": (
+                            "Richiamo [[001 Tensori - prodotto diadico|tensori]] e "
+                            "[[011 Deformazioni: infinitesime#Sezione 1]]."
+                        ),
+                    }
+                ],
+            }
+            conn.execute(
+                "INSERT INTO capture_jobs ("
+                "id, status, course_id, course_name, result_json, markdown, created_at, updated_at"
+                ") VALUES (?, 'completed', ?, ?, ?, '', ?, ?)",
+                (job_id, cid, "Scienza", json.dumps(result_obj), ts, ts),
+            )
+
+        res = vision_pipeline.save_capture_job_to_vault(job_id)
+        self.assertTrue(res["ok"])
+        saved_md = (self.vault_dir / res["vault_paths"][0]).read_text(encoding="utf-8")
+        self.assertIn("[[001 Tensori prodotto diadico|tensori]]", saved_md)
+        self.assertIn("[[011 Deformazioni - infinitesime#Sezione 1]]", saved_md)
+        with app_db.get_db() as conn:
+            db_md = conn.execute(
+                "SELECT content_md FROM lessons WHERE id = ?",
+                (res["saved_lesson_ids"][0],),
+            ).fetchone()["content_md"]
+        self.assertIn("[[001 Tensori prodotto diadico|tensori]]", db_md)
+        self.assertIn("[[011 Deformazioni - infinitesime#Sezione 1]]", db_md)

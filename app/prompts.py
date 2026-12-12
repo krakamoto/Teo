@@ -95,8 +95,12 @@ def _format_prior_lessons(prior_lessons: list[dict[str, Any]]) -> str:
         return "Nessuna lezione precedente: questa è la prima lezione del corso, parti dai fondamentali."
     lines = []
     for item in prior_lessons:
-        prefix = f"{item['number_prefix']} " if item.get("number_prefix") else ""
-        lines.append(f"- {prefix}{item['title']} (stato: {item.get('status', 'da_fare')})")
+        stem = (item.get("obsidian_stem") or "").strip()
+        if stem:
+            lines.append(f"- [[{stem}]] (stato: {item.get('status', 'da_fare')})")
+        else:
+            prefix = f"{item['number_prefix']} " if item.get("number_prefix") else ""
+            lines.append(f"- {prefix}{item['title']} (stato: {item.get('status', 'da_fare')})")
     return "\n".join(lines)
 
 
@@ -175,6 +179,7 @@ Compito: {mode_desc}
    - Restituisci SOLO il corpo Markdown della nota (SENZA frontmatter YAML `---`, perché lo gestisce l'app).
    - Inizia con `# {lesson_title}` e organizza in sezioni chiare (`## ...`).
    - Usa LaTeX standard (`$...$` inline e `$$...$$` in blocco su riga separata).
+   - Se inserisci `[[wikilink]]` a lezioni precedenti, usa ESATTAMENTE il nome file indicato tra `[[...]]` nell'elenco dei prerequisiti (con eventuale alias dopo `|`, es. `[[nome esatto|testo]]`), senza inventare varianti o usare `:` nel target.
    - Se nella nota esistente è presente la sezione `## Chiarimenti e punti critici` o link `![[...]]` ad allegati già esistenti, PRESERVALI fedelmente.
    - **GRAFICI, FIGURE E ALLEGATI NEL VAULT**:
      - NON usare MAI blocchi ```` ```tikz ```` o `\begin{{tikzpicture}}` (non vengono compilati in Obsidian/Teo).
@@ -282,6 +287,7 @@ Lezione: {lesson_title}
 4. Se esisteva già una sezione `## Chiarimenti e punti critici`, UNISCI i nuovi chiarimenti a quelli già presenti senza perderli ed evitando duplicati.
 5. Se un chiarimento beneficia di un diagramma o grafico esplicativo, NON usare ```` ```tikz ```` e **NON scrivere MAI `![[fig-...svg]]` senza codice**: genera sempre il file SVG completo tramite `<teo-file name="fig-chiarimento-breve.svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 280" width="460" height="280">...</svg></teo-file>` (sfondo bianco `#ffffff`, XML valido con `&amp;` al posto di `&`, frecce `<marker>` e label ad alto contrasto, non racchiuso in blocchi di codice ```` ``` ````); Teo lo salverà automaticamente in `Allegati/` collegandolo con `![[...]]`.
 6. Restituisci SOLO il corpo Markdown completo e aggiornato della nota (SENZA frontmatter YAML `---`).
+7. Se inserisci `[[wikilink]]` ad altre note del corso, usa ESATTAMENTE i nomi file canonici già presenti nella nota o nell'elenco dei prerequisiti senza inventare varianti o usare `:` nel target.
 {notation_block}
 ### NOTA ATTUALE
 ```markdown

@@ -447,13 +447,51 @@ def _get_lesson_or_404(conn, lesson_id: str) -> dict[str, Any]:
     return dict(row)
 
 
-def _get_prior_lessons(conn, course_id: str, position: int) -> list[dict[str, Any]]:
+def _get_prior_lessons(
+    conn,
+    course_id: str,
+    position: int,
+    *,
+    vault_root: Path | None = None,
+    course_folder: str = "",
+) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT id, position, number_prefix, title, status FROM lessons "
+        "SELECT id, position, number_prefix, title, status, obsidian_rel_path FROM lessons "
         "WHERE course_id = ? AND position < ? ORDER BY position ASC, created_at ASC, id ASC",
         (course_id, position),
     ).fetchall()
-    return [dict(r) for r in rows]
+    root = vault_root.expanduser().resolve() if vault_root and vault_root.is_dir() else None
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        rel = (d.get("obsidian_rel_path") or "").strip()
+        stem = ""
+        if rel:
+            if root is not None:
+                try:
+                    p = obsidian.safe_vault_path(root, rel)
+                    if p.is_file():
+                        stem = p.stem
+                except ValueError:
+                    pass
+            else:
+                stem = Path(rel).stem
+        if not stem and root is not None and course_folder.strip():
+            try:
+                match = obsidian.find_existing_lesson_note(
+                    root,
+                    course_folder,
+                    "",
+                    d.get("number_prefix") or "",
+                    d.get("title") or "",
+                )
+                if match is not None:
+                    stem = match.stem
+            except Exception:
+                pass
+        d["obsidian_stem"] = stem
+        result.append(d)
+    return result
 
 
 def _sync_course_notation_from_vault(
@@ -1315,9 +1353,15 @@ def api_get_lesson_detail(lesson_id: str):
                 (lesson_id,),
             ).fetchall()
         ]
-        prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
-        summary = _format_lesson_summary(conn, lesson)
         root = _vault_root(conn)
+        prior = _get_prior_lessons(
+            conn,
+            lesson["course_id"],
+            lesson["position"],
+            vault_root=root,
+            course_folder=course.get("obsidian_folder") or "",
+        )
+        summary = _format_lesson_summary(conn, lesson)
         summary["obsidian_missing"] = _is_obsidian_note_missing(
             root, root.is_dir(), summary.get("obsidian_rel_path")
         )
@@ -1782,7 +1826,13 @@ async def api_repair_lesson_svgs(lesson_id: str, payload: RepairSvgsRequest):
             lesson = _get_lesson_or_404(conn, lesson_id)
             course = _get_course_or_404(conn, lesson["course_id"])
             root = _vault_root(conn)
-            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            prior = _get_prior_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
             course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
             model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
             content_md = lesson.get("content_md") or ""
@@ -1822,7 +1872,13 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             lesson = _get_lesson_or_404(conn, lesson_id)
             course = _get_course_or_404(conn, lesson["course_id"])
             root = _vault_root(conn)
-            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            prior = _get_prior_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
             sources_text = _collect_sources_text(conn, lesson_id, root)
             course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
             model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
@@ -1835,8 +1891,13 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                 if payload.save_to_obsidian is not None
                 else get_setting(conn, "auto_save_obsidian", "true") == "true"
             )
+            clean_existing_md, _ = vault_maintenance.normalize_wikilinks_text(
+                lesson.get("content_md") or "",
+                root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
             existing_missing_svgs = obsidian.find_missing_attachments(
-                root, course.get("obsidian_folder") or "", lesson.get("content_md") or "", only_exts={".svg"}
+                root, course.get("obsidian_folder") or "", clean_existing_md, only_exts={".svg"}
             )
         return (
             lesson,
@@ -1849,6 +1910,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             auto_save,
             root,
             existing_missing_svgs,
+            clean_existing_md,
         )
 
     (
@@ -1862,6 +1924,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         auto_save,
         root,
         existing_missing_svgs,
+        clean_existing_md,
     ) = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_theory_prompt(
@@ -1870,7 +1933,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         lesson_number=lesson.get("number_prefix") or "",
         prior_lessons=prior,
         sources_text=sources_text,
-        existing_md=lesson.get("content_md") or "",
+        existing_md=clean_existing_md,
         user_instructions=payload.instructions,
         mode=payload.mode,
         course_notation=course_notation,
@@ -1886,6 +1949,11 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             course_folder=course.get("obsidian_folder") or "",
             course_name=course["name"],
             markdown_text=body_clean,
+        )
+        body_clean, _ = vault_maintenance.normalize_wikilinks_text(
+            body_clean,
+            root,
+            course_folder=course.get("obsidian_folder") or "",
         )
         obs_res = None
         notation_update: dict[str, Any] = {
@@ -2046,7 +2114,13 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
             lesson = _get_lesson_or_404(conn, lesson_id)
             course = _get_course_or_404(conn, lesson["course_id"])
             root = _vault_root(conn)
-            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            prior = _get_prior_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
             sources_text = _collect_sources_text(conn, lesson_id, root, max_total_chars=28000)
             course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
             history = [
@@ -2212,16 +2286,27 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                 )
             model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
             root = _vault_root(conn)
-            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            prior = _get_prior_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
             course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
-        return lesson, course, doubts, chat_history, course_notation, model, root
+            clean_lesson_md, _ = vault_maintenance.normalize_wikilinks_text(
+                lesson.get("content_md") or "",
+                root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
+        return lesson, course, doubts, chat_history, course_notation, model, root, clean_lesson_md
 
-    lesson, course, doubts, chat_history, course_notation, model, root = await asyncio.to_thread(_prepare)
+    lesson, course, doubts, chat_history, course_notation, model, root, clean_lesson_md = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_integrate_doubts_prompt(
         course_name=course["name"],
         lesson_title=lesson["title"],
-        lesson_md=lesson.get("content_md") or "",
+        lesson_md=clean_lesson_md,
         doubts=doubts,
         chat_history=chat_history,
         course_notation=course_notation,
@@ -2234,6 +2319,11 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
             course_folder=course.get("obsidian_folder") or "",
             course_name=course["name"],
             markdown_text=body_clean,
+        )
+        body_clean, _ = vault_maintenance.normalize_wikilinks_text(
+            body_clean,
+            root,
+            course_folder=course.get("obsidian_folder") or "",
         )
         obs_res = None
         with get_db() as conn:
@@ -2351,7 +2441,13 @@ async def api_generate_quiz(lesson_id: str, payload: QuizGenerateRequest):
             lesson = _get_lesson_or_404(conn, lesson_id)
             course = _get_course_or_404(conn, lesson["course_id"])
             root = _vault_root(conn)
-            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            prior = _get_prior_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
             sources_text = _collect_sources_text(conn, lesson_id, root, max_total_chars=26000)
             course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
             model = (
@@ -2473,7 +2569,14 @@ async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
             qrow = dict(qrow)
             lesson = _get_lesson_or_404(conn, qrow["lesson_id"])
             course = _get_course_or_404(conn, lesson["course_id"])
-            prior = _get_prior_lessons(conn, lesson["course_id"], lesson["position"])
+            root = _vault_root(conn)
+            prior = _get_prior_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
 
             if payload.attempt_id is not None:
                 att_row = conn.execute(
@@ -2507,7 +2610,7 @@ async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
                 "VALUES (?, ?, 'user', ?, 0, ?, ?)",
                 (user_msg_id, lesson["id"], f"[Quiz: {qrow['title']}] {user_q}", model, now_iso()),
             )
-            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior)
+            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
         return qrow, lesson, course, prior, questions, user_answers, course_notation, model, user_msg_id
 
     qrow, lesson, course, prior, questions, user_answers, course_notation, model, user_msg_id = await asyncio.to_thread(_prepare)

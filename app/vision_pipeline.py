@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import agy_client, config, figures, image_optimizer, notation, obsidian, pdf_utils, sync_client
+from . import agy_client, config, figures, image_optimizer, notation, obsidian, pdf_utils, sync_client, vault_maintenance
 from .db import get_db, get_setting, new_id, now_iso
 
 logger = logging.getLogger("teo.vision")
@@ -214,7 +214,7 @@ def _load_course_context(conn, course_id: str | None, course_name: str, vault_ro
     if vault_root.is_dir():
         try:
             notes = obsidian.list_vault_notes(vault_root, folder=folder_rel, recursive=False)
-            existing_titles = [n["name"][:-3] if n["name"].endswith(".md") else n["name"] for n in notes[:40]]
+            existing_titles = [n["name"][:-3] if n["name"].endswith(".md") else n["name"] for n in notes[:200]]
         except Exception:
             pass
 
@@ -657,6 +657,7 @@ def save_capture_job_to_vault(
                     note_index=idx,
                 )
                 md = figures.inject_figures_into_markdown(md, saved_figs)
+                md, _ = vault_maintenance.normalize_wikilinks_text(md, vault_root, course_folder=folder_rel)
                 t = str(n.get("title") or "").strip()
                 combined_parts.append(f"## {t}\n\n{md}" if (t and len(notes) > 1) else md)
 
@@ -713,6 +714,7 @@ def save_capture_job_to_vault(
                     note_index=idx,
                 )
                 md = figures.inject_figures_into_markdown(md, saved_figs)
+                md, _ = vault_maintenance.normalize_wikilinks_text(md, vault_root, course_folder=folder_rel)
 
                 raw_aliases = n.get("aliases") if isinstance(n.get("aliases"), list) else []
                 clean_aliases = list(
@@ -770,8 +772,6 @@ def save_capture_job_to_vault(
         )
 
     try:
-        from . import vault_maintenance
-
         if vault_paths:
             vault_maintenance.rebuild_subject_index(vault_root, folder_rel, course_name)
     except Exception:
@@ -966,7 +966,13 @@ class CaptureWorker:
             all_links: list[dict[str, Any]] = []
             seen_link_targets: set[str] = set()
             for n in notes:
-                _, n_links = verify_wikilinks(n.get("markdown") or "", vault_root)
+                norm_md, _ = vault_maintenance.normalize_wikilinks_text(
+                    n.get("markdown") or "",
+                    vault_root,
+                    course_folder=ctx["folder_rel"],
+                )
+                n["markdown"] = norm_md
+                _, n_links = verify_wikilinks(norm_md, vault_root)
                 for lk in n_links:
                     if lk["target"] not in seen_link_targets:
                         seen_link_targets.add(lk["target"])

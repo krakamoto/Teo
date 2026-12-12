@@ -25,6 +25,7 @@ import app.config as app_config  # noqa: E402
 import app.db as app_db  # noqa: E402
 import app.main as app_main  # noqa: E402
 import app.obsidian as obsidian  # noqa: E402
+import app.prompts as app_prompts  # noqa: E402
 import app.vault_maintenance as vault_maintenance  # noqa: E402
 from test_m1_foundation import ASGITestClient  # noqa: E402
 
@@ -549,3 +550,68 @@ class M3VaultAndWebdavTests(unittest.TestCase):
         self.assertEqual(updated_row["number_prefix"], "001")
         self.assertEqual(updated_row["obsidian_rel_path"], "Uni/Meccanica/001 Dinamica - equazioni cardinali.md")
         self.assertTrue((self.vault_dir / updated_row["obsidian_rel_path"]).is_file())
+
+    def test_normalize_wikilinks_text_code_safe_and_course_scoped(self) -> None:
+        corso_a = self.vault_dir / "Uni" / "Scienza"
+        corso_b = self.vault_dir / "Uni" / "Analisi"
+        corso_a.mkdir(parents=True, exist_ok=True)
+        corso_b.mkdir(parents=True, exist_ok=True)
+
+        (corso_a / "002 Introduzione ai tensori.md").write_text("---\ntitle: 'Introduzione'\n---\n", encoding="utf-8")
+        (corso_b / "001 Introduzione ai limiti.md").write_text("---\ntitle: 'Introduzione'\n---\n", encoding="utf-8")
+        (corso_a / "011 Deformazioni - infinitesime.md").write_text("---\ntitle: 'Deformazioni - infinitesime'\n---\n", encoding="utf-8")
+        (corso_a / "026 Il problema elastico formulazione forte.md").write_text("---\ntitle: 'Il problema elastico - formulazione forte'\n---\n", encoding="utf-8")
+
+        md = (
+            "Vedi [[011 Deformazioni: infinitesime#Caso 1|deformazioni]], "
+            "[[026 Il problema elastico - formulazione forte]], "
+            "[[Introduzione]] e ![[011 Deformazioni: infinitesime]].\n"
+            "Inline `[[011 Deformazioni: infinitesime]]` non va toccato.\n"
+            "```\n[[026 Il problema elastico - formulazione forte]]\n```\n"
+        )
+        normalized, updates = vault_maintenance.normalize_wikilinks_text(
+            md, self.vault_dir, course_folder="Uni/Scienza"
+        )
+        self.assertEqual(len(updates), 3)
+        self.assertIn("[[011 Deformazioni - infinitesime#Caso 1|deformazioni]]", normalized)
+        self.assertIn("[[026 Il problema elastico formulazione forte]]", normalized)
+        # Course folder takes precedence over another course with the same YAML title 'Introduzione'
+        self.assertIn("[[002 Introduzione ai tensori]]", normalized)
+        # Embed and code blocks remain untouched
+        self.assertIn("![[011 Deformazioni: infinitesime]]", normalized)
+        self.assertIn("`[[011 Deformazioni: infinitesime]]`", normalized)
+        self.assertIn("```\n[[026 Il problema elastico - formulazione forte]]\n```", normalized)
+
+    def test_get_prior_lessons_and_prompt_use_real_obsidian_stem(self) -> None:
+        subj = self.vault_dir / "Uni" / "Scienza"
+        subj.mkdir(parents=True, exist_ok=True)
+        # Disk file has no '-' while DB title has '-'
+        (subj / "001 Tensori prodotto diadico.md").write_text(
+            "---\ntitle: 'Tensori - prodotto diadico'\n---\n", encoding="utf-8"
+        )
+        with app_db.get_db() as conn:
+            cid = app_db.new_id()
+            l1 = app_db.new_id()
+            l2 = app_db.new_id()
+            ts = app_db.now_iso()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, '', ?)",
+                (cid, "Scienza", "Uni/Scienza", ts),
+            )
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, created_at, updated_at) "
+                "VALUES (?, ?, 1, '001', 'Tensori - prodotto diadico', 'completata', 'Uni/Scienza/001 Tensori prodotto diadico.md', ?, ?)",
+                (l1, cid, ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, created_at, updated_at) "
+                "VALUES (?, ?, 2, '002', 'Seconda lezione', 'da_fare', '', ?, ?)",
+                (l2, cid, ts, ts),
+            )
+            prior = app_main._get_prior_lessons(
+                conn, cid, 2, vault_root=self.vault_dir, course_folder="Uni/Scienza"
+            )
+        self.assertEqual(len(prior), 1)
+        self.assertEqual(prior[0]["obsidian_stem"], "001 Tensori prodotto diadico")
+        formatted = app_prompts._format_prior_lessons(prior)
+        self.assertEqual(formatted, "- [[001 Tensori prodotto diadico]] (stato: completata)")
