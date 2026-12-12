@@ -583,3 +583,89 @@ class M2VisionCaptureTests(unittest.TestCase):
         self.assertNotIn("PARTE CORRENTE: 1/2", prompt)
         self.assertIn("NON inserire nel titolo delle note", prompt)
         self.assertIn("Titoli puliti", prompt)
+        self.assertIn("Obsidian", prompt)
+
+    def test_vision_pipeline_sanitizes_colons_and_unsafe_chars_in_titles(self) -> None:
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Tensori: prodotto diadico"),
+            "Tensori - prodotto diadico",
+        )
+        self.assertEqual(
+            vision_pipeline._clean_note_title("Parte 1: Analisi [a|b] #1?"),
+            "Analisi a b 1",
+        )
+        merged = vision_pipeline._merge_chunk_results(
+            [
+                {
+                    "title": "Dinamica: parte 1/2",
+                    "notes": [
+                        {
+                            "title": "Sistema massa-molla-smorzatore: caso critico",
+                            "markdown": "Contenuto",
+                        }
+                    ],
+                }
+            ],
+            "Dinamica",
+        )
+        self.assertEqual(merged["title"], "Dinamica")
+        self.assertEqual(
+            merged["notes"][0]["title"],
+            "Sistema massa-molla-smorzatore - caso critico",
+        )
+
+        course_folder = "Uni/Meccanica"
+        (self.vault_dir / course_folder).mkdir(parents=True, exist_ok=True)
+        with app_db.get_db() as conn:
+            cid = app_db.new_id()
+            ts = app_db.now_iso()
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) VALUES (?, ?, ?, '', ?)",
+                (cid, "Meccanica", course_folder, ts),
+            )
+            job_id = app_db.new_id()
+            result_obj = {
+                "title": "Statica: principi",
+                "notes": [
+                    {
+                        "title": "Equilibrio: condizioni di Cauchy",
+                        "markdown": "Corpo nota",
+                        "aliases": ["Equilibrio: Cauchy", "Statica/Equilibrio"],
+                    }
+                ],
+            }
+            conn.execute(
+                "INSERT INTO capture_jobs ("
+                "id, status, course_id, course_name, requested_title, result_json, markdown, created_at, updated_at"
+                ") VALUES (?, 'completed', ?, ?, ?, ?, '', ?, ?)",
+                (job_id, cid, "Meccanica", "Statica: principi", json.dumps(result_obj), ts, ts),
+            )
+
+        res = vision_pipeline.save_capture_job_to_vault(job_id)
+        self.assertTrue(res["ok"])
+        rel = res["vault_paths"][0]
+        self.assertNotIn(":", rel)
+        self.assertEqual(Path(rel).name, "001 Equilibrio - condizioni di Cauchy.md")
+        written = (self.vault_dir / rel).read_text(encoding="utf-8")
+        self.assertIn("title: Equilibrio - condizioni di Cauchy", written)
+        self.assertIn("- Equilibrio - Cauchy", written)
+        self.assertIn("- Statica Equilibrio", written)
+        with app_db.get_db() as conn:
+            lrow = conn.execute("SELECT title, obsidian_rel_path FROM lessons WHERE id = ?", (res["saved_lesson_ids"][0],)).fetchone()
+        self.assertEqual(lrow["title"], "Equilibrio - condizioni di Cauchy")
+        self.assertEqual(lrow["obsidian_rel_path"], rel)
+
+        # PUT /api/jobs/{job_id}/markdown also sanitizes note titles
+        with app_db.get_db() as conn:
+            job2_id = app_db.new_id()
+            conn.execute(
+                "INSERT INTO capture_jobs (id, status, course_id, course_name, result_json, markdown, created_at, updated_at) "
+                "VALUES (?, 'completed', ?, ?, ?, '', ?, ?)",
+                (job2_id, cid, "Meccanica", json.dumps({"notes": [{"title": "Init", "markdown": "A"}]}), ts, ts),
+            )
+        put_res = self.client.put(
+            f"/api/jobs/{job2_id}/markdown",
+            json_body={"notes": [{"title": "Titolo: con due punti?", "markdown": "Nuovo md"}]},
+        )
+        self.assertEqual(put_res.status_code, 200)
+        self.assertEqual(put_res.json()["job"]["notes"][0]["title"], "Titolo - con due punti")

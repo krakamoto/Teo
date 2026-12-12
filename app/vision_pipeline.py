@@ -151,7 +151,7 @@ _PART_TITLE_PATTERNS = (
 
 
 def _clean_note_title(title: str) -> str:
-    """Strip internal chunk/part labels (e.g. 'Parte 1/2') from generated note titles."""
+    """Strip internal chunk/part labels and Obsidian-unsafe characters from generated note titles."""
     cleaned = str(title or "").strip()
     if not cleaned:
         return ""
@@ -160,7 +160,9 @@ def _clean_note_title(title: str) -> str:
         prev = cleaned
         for pat in _PART_TITLE_PATTERNS:
             cleaned = pat.sub("", cleaned).strip()
-    return cleaned or str(title or "").strip()
+    if not cleaned:
+        cleaned = str(title or "").strip()
+    return obsidian.sanitize_obsidian_title(cleaned, fallback="")
 
 
 def _resolve_unique_note_path(folder: Path, prefix: str, title: str) -> Path:
@@ -302,7 +304,7 @@ def build_capture_vision_prompt(
             "`bbox` normalizzato `[0..1]` (`x`, `y`, `width`, `height`). Puoi inserire il segnaposto `[FIGURA N]` nel Markdown.",
             "5. Inserisci in `analyzedImageIndexes` tutti gli `imageIndex` delle immagini effettivamente lette.",
             "6. Rispondi SOLO con JSON valido conforme allo schema richiesto.",
-            "7. Titoli puliti: assegna a ogni nota un titolo descrittivo dell'argomento trattato, SENZA prefissi numerici (es. '001') e SENZA diciture o suffissi di suddivisione del caricamento come 'Parte 1', 'Parte 1/2', '(Parte 1)', '(Lezione N - Parte 1)', 'Part 1/2' o 'Blocco 1/2'.",
+            "7. Titoli puliti: assegna a ogni nota un titolo descrittivo dell'argomento trattato, SENZA prefissi numerici (es. '001'), SENZA diciture o suffissi di suddivisione del caricamento come 'Parte 1', 'Parte 1/2', '(Parte 1)', '(Lezione N - Parte 1)', 'Part 1/2' o 'Blocco 1/2', e SENZA caratteri non ammessi da Obsidian nei nomi file (\\ / : * ? \" < > | # ^ [ ]); usa ' - ' oppure una virgola al posto di ':'.",
         ]
     )
     return "\n".join(lines)
@@ -539,7 +541,7 @@ async def extract_source_vision_markdown(
                 )
                 saved_figs.extend(cropped)
                 md = figures.inject_figures_into_markdown(md, cropped)
-            title = str(n.get("title") or "").strip()
+            title = _clean_note_title(str(n.get("title") or ""))
             if title and len(notes) > 1:
                 parts_md.append(f"## {title}\n\n{md}")
             elif md:
@@ -605,9 +607,10 @@ def save_capture_job_to_vault(
         result_obj = json.loads(job["result_json"]) if job.get("result_json") else {}
         notes = result_obj.get("notes") or []
         if not notes:
+            fallback_title = _clean_note_title(job.get("requested_title") or course_name or "Appunti") or "Appunti"
             notes = [
                 {
-                    "title": job.get("requested_title") or course_name or "Appunti",
+                    "title": fallback_title,
                     "summary": "",
                     "markdown": job.get("markdown") or "",
                     "tags": json.loads(job.get("user_tags_json") or "[]"),
@@ -711,13 +714,23 @@ def save_capture_job_to_vault(
                 )
                 md = figures.inject_figures_into_markdown(md, saved_figs)
 
+                raw_aliases = n.get("aliases") if isinstance(n.get("aliases"), list) else []
+                clean_aliases = list(
+                    dict.fromkeys(
+                        ca
+                        for a in raw_aliases
+                        if (ca := obsidian.sanitize_obsidian_title(str(a or ""), fallback=""))
+                    )
+                )
+                if not clean_aliases:
+                    clean_aliases = [note_title]
                 note_tags = list(dict.fromkeys(["lezione", "appunti", slug_course, "teo", *user_tags, *(n.get("tags") or [])]))
                 meta: dict[str, Any] = {
                     "title": note_title,
                     "course": course_name,
                     "subject": course_name,
                     "tags": note_tags,
-                    "aliases": n.get("aliases") or [note_title],
+                    "aliases": clean_aliases,
                     "source": "Teo",
                     "created": now_str,
                     "updated": now_str,

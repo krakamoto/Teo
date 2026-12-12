@@ -933,6 +933,8 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
 
         for n in notes:
             note_data = obsidian.read_vault_note(root, n["rel_path"])
+            clean_title = obsidian.sanitize_obsidian_title(note_data["title"])
+            clean_prefix = obsidian.sanitize_filename(n["number_prefix"], fallback="") if n["number_prefix"] else ""
             raw_status = str(note_data["meta"].get("status") or "").strip().lower()
             if raw_status in ("completata", "done", "fatto"):
                 mapped_status = "completata"
@@ -950,7 +952,7 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
                 if payload.sync_content or not (existing_lesson["content_md"] or "").strip():
                     conn.execute(
                         "UPDATE lessons SET title = ?, number_prefix = ?, content_md = ?, updated_at = ? WHERE id = ?",
-                        (note_data["title"], n["number_prefix"], note_data["body"], now_iso(), existing_lesson["id"]),
+                        (clean_title, clean_prefix, note_data["body"], now_iso(), existing_lesson["id"]),
                     )
                 updated_count += 1
             else:
@@ -962,8 +964,8 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
                         new_id(),
                         course_id,
                         next_pos,
-                        n["number_prefix"],
-                        note_data["title"],
+                        clean_prefix,
+                        clean_title,
                         mapped_status,
                         n["rel_path"],
                         note_data["body"],
@@ -1246,8 +1248,12 @@ async def api_generate_course_notation(course_id: str, payload: CourseNotationGe
 
 @app.post("/api/courses/{course_id}/lessons")
 def api_create_lesson(course_id: str, payload: LessonCreate):
-    if not payload.title.strip():
-        raise HTTPException(status_code=400, detail="Il titolo della lezione è obbligatorio")
+    clean_title = obsidian.sanitize_obsidian_title(payload.title, fallback="")
+    if not clean_title:
+        raise HTTPException(
+            status_code=400,
+            detail="Il titolo della lezione è obbligatorio e non può contenere solo caratteri non validi per Obsidian",
+        )
     with get_db() as conn:
         course = _get_course_or_404(conn, course_id)
         if payload.position is None:
@@ -1259,7 +1265,7 @@ def api_create_lesson(course_id: str, payload: LessonCreate):
         else:
             pos = payload.position
 
-        prefix = payload.number_prefix.strip()
+        prefix = obsidian.sanitize_filename(payload.number_prefix, fallback="") if payload.number_prefix.strip() else ""
         if not prefix:
             prefix = f"{pos:03d}"
 
@@ -1270,7 +1276,7 @@ def api_create_lesson(course_id: str, payload: LessonCreate):
             try:
                 root = _vault_root(conn)
                 match = obsidian.find_existing_lesson_note(
-                    root, course["obsidian_folder"], "", prefix, payload.title.strip()
+                    root, course["obsidian_folder"], "", prefix, clean_title
                 )
                 if match:
                     rel_path = str(match.relative_to(root.expanduser().resolve()))
@@ -1284,7 +1290,7 @@ def api_create_lesson(course_id: str, payload: LessonCreate):
         conn.execute(
             "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (lid, course_id, pos, prefix, payload.title.strip(), payload.status, rel_path, content_md, ts, ts),
+            (lid, course_id, pos, prefix, clean_title, payload.status, rel_path, content_md, ts, ts),
         )
         lesson = _format_lesson_summary(conn, _get_lesson_or_404(conn, lid))
     sync_client.schedule_push()
@@ -1332,8 +1338,20 @@ def api_get_lesson_detail(lesson_id: str):
 def api_update_lesson(lesson_id: str, payload: LessonUpdate):
     with get_db() as conn:
         lesson = _get_lesson_or_404(conn, lesson_id)
-        title = payload.title.strip() if payload.title is not None else lesson["title"]
-        prefix = payload.number_prefix.strip() if payload.number_prefix is not None else lesson["number_prefix"]
+        if payload.title is not None:
+            title = obsidian.sanitize_obsidian_title(payload.title, fallback="")
+            if not title:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Il titolo della lezione non può essere vuoto o contenere solo caratteri non validi per Obsidian",
+                )
+        else:
+            title = lesson["title"]
+        if payload.number_prefix is not None:
+            raw_prefix = payload.number_prefix.strip()
+            prefix = obsidian.sanitize_filename(raw_prefix, fallback="") if raw_prefix else ""
+        else:
+            prefix = lesson["number_prefix"]
         status = payload.status if payload.status is not None else lesson["status"]
         content_md = payload.content_md if payload.content_md is not None else lesson["content_md"]
         rel_path = payload.obsidian_rel_path.strip() if payload.obsidian_rel_path is not None else lesson["obsidian_rel_path"]
@@ -1634,19 +1652,20 @@ def _save_lesson_obsidian_sync(conn, lesson_id: str) -> dict[str, Any]:
                 "UPDATE lessons SET content_md = ?, updated_at = ? WHERE id = ?",
                 (content_md, now_iso(), lesson_id),
             )
+    clean_title = obsidian.sanitize_obsidian_title(lesson["title"])
     res = obsidian.save_lesson_to_vault(
         vault_root=root,
         course_name=course["name"],
         course_folder=course.get("obsidian_folder") or "",
         obsidian_rel_path=lesson.get("obsidian_rel_path") or "",
         number_prefix=lesson.get("number_prefix") or "",
-        title=lesson["title"],
+        title=clean_title,
         status=lesson["status"],
         content_md=content_md,
     )
     conn.execute(
-        "UPDATE lessons SET obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
-        (res["rel_path"], now_iso(), lesson_id),
+        "UPDATE lessons SET title = ?, obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
+        (clean_title, res["rel_path"], now_iso(), lesson_id),
     )
     return res
 
@@ -1678,9 +1697,10 @@ def api_reload_lesson_obsidian(lesson_id: str):
             raise HTTPException(status_code=404, detail="Nessuna nota Obsidian collegata o corrispondente trovata")
         rel_path = str(match.relative_to(root.expanduser().resolve()))
         note = obsidian.read_vault_note(root, rel_path)
+        clean_title = obsidian.sanitize_obsidian_title(note["title"])
         conn.execute(
             "UPDATE lessons SET content_md = ?, obsidian_rel_path = ?, title = ?, updated_at = ? WHERE id = ?",
-            (note["body"], rel_path, note["title"], now_iso(), lesson_id),
+            (note["body"], rel_path, clean_title, now_iso(), lesson_id),
         )
         updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
     return {"lesson": updated}
@@ -2596,6 +2616,16 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
         raise HTTPException(status_code=500, detail=f"Errore generazione scaletta: {exc}")
 
     proposed = data.get("lessons") if isinstance(data, dict) else []
+    if isinstance(proposed, list):
+        for item in proposed:
+            if not isinstance(item, dict):
+                continue
+            raw_title = str(item.get("title") or "").strip()
+            if raw_title:
+                item["title"] = obsidian.sanitize_obsidian_title(raw_title, fallback="Lezione")
+            raw_prefix = str(item.get("number_prefix") or "").strip()
+            if raw_prefix:
+                item["number_prefix"] = obsidian.sanitize_filename(raw_prefix, fallback="")
 
     def _create_lessons():
         created = []
@@ -2606,8 +2636,11 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
                 ).fetchone()["m"]
                 pos = int(max_pos) + 1
                 for item in proposed:
-                    title = str(item.get("title") or "").strip()
-                    prefix = str(item.get("number_prefix") or f"{pos:03d}").strip()
+                    title = obsidian.sanitize_obsidian_title(str(item.get("title") or ""), fallback="")
+                    raw_prefix = str(item.get("number_prefix") or "").strip()
+                    prefix = (
+                        obsidian.sanitize_filename(raw_prefix, fallback="") if raw_prefix else f"{pos:03d}"
+                    ) or f"{pos:03d}"
                     if not title:
                         continue
                     existing = None

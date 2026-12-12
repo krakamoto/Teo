@@ -55,11 +55,26 @@ def normalize_title(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def sanitize_filename(name: str) -> str:
-    """Remove filesystem-unsafe characters from a note title."""
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', " ", name or "").strip()
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    return cleaned or "Lezione"
+_OBSIDIAN_UNSAFE_CHARS_RE = re.compile(r'[\\/:*?"<>|#^\[\]\x00-\x1f]+')
+
+
+def sanitize_obsidian_title(title: str, *, fallback: str = "Lezione") -> str:
+    """Sanitize a note title so it is valid for Obsidian filenames and wikilinks."""
+    text = str(title or "").strip()
+    if not text:
+        return fallback
+    text = re.sub(r"\s*[–—-]\s*:+\s*|\s*:+\s*[–—-]\s*", " - ", text)
+    text = re.sub(r"\s*:+\s*", " - ", text)
+    text = _OBSIDIAN_UNSAFE_CHARS_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s+-(?:\s+-)+\s+", " - ", text)
+    text = text.strip(" .-–—")
+    return text or fallback
+
+
+def sanitize_filename(name: str, *, fallback: str = "Lezione") -> str:
+    """Remove Obsidian- and filesystem-unsafe characters from a note title or filename."""
+    return sanitize_obsidian_title(name, fallback=fallback)
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -361,6 +376,7 @@ def save_lesson_to_vault(
         raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
 
     _, body_clean = parse_frontmatter(content_md or "")
+    clean_title = sanitize_obsidian_title(title)
     now_str = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     existing_path = find_existing_lesson_note(
@@ -368,18 +384,27 @@ def save_lesson_to_vault(
         course_folder=course_folder,
         obsidian_rel_path=obsidian_rel_path,
         number_prefix=number_prefix,
-        title=title,
+        title=clean_title,
     )
 
     backup_path_str: str | None = None
     if existing_path is not None:
         backup_path = backup_vault_file(root, existing_path)
         backup_path_str = str(backup_path)
+        if _OBSIDIAN_UNSAFE_CHARS_RE.search(existing_path.stem):
+            old_prefix, old_stem_title = split_prefix_and_title(existing_path.stem)
+            safe_stem_prefix = sanitize_filename(old_prefix, fallback="") if old_prefix else ""
+            safe_stem_title = sanitize_filename(old_stem_title or clean_title)
+            new_name = f"{safe_stem_prefix} {safe_stem_title}.md" if safe_stem_prefix else f"{safe_stem_title}.md"
+            sanitized_path = existing_path.parent / new_name
+            if sanitized_path != existing_path and not sanitized_path.exists():
+                os.replace(existing_path, sanitized_path)
+                existing_path = sanitized_path
         old_raw = existing_path.read_text(encoding="utf-8", errors="replace")
         old_meta, _ = parse_frontmatter(old_raw)
 
         meta: dict[str, Any] = dict(old_meta)
-        meta["title"] = title
+        meta["title"] = clean_title
         if "course" not in meta or not meta["course"]:
             meta["course"] = course_name
         if "subject" not in meta or not meta["subject"]:
@@ -414,17 +439,17 @@ def save_lesson_to_vault(
     target_dir = safe_vault_path(root, folder_rel)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    safe_title = sanitize_filename(title)
-    filename = f"{number_prefix} {safe_title}.md" if number_prefix else f"{safe_title}.md"
+    safe_prefix = sanitize_filename(number_prefix, fallback="") if (number_prefix or "").strip() else ""
+    filename = f"{safe_prefix} {clean_title}.md" if safe_prefix else f"{clean_title}.md"
     new_path = safe_vault_path(root, f"{folder_rel}/{filename}")
 
     slug_course = re.sub(r"[^a-z0-9]+", "-", course_name.lower()).strip("-") or "corso"
     meta = {
-        "title": title,
+        "title": clean_title,
         "course": course_name,
         "subject": course_name,
         "tags": ["lezione", "appunti", slug_course, "teo"],
-        "aliases": [title],
+        "aliases": [clean_title],
         "source": "Teo",
         "created": now_str,
         "updated": now_str,

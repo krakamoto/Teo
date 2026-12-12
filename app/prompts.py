@@ -431,7 +431,7 @@ Regole:
 
 Restituisci un JSON con una lista `lessons`, ciascuna con:
 - `number_prefix`: stringa a 3 cifre progressiva ("001", "002", ...)
-- `title`: titolo chiaro e conciso della lezione in italiano
+- `title`: titolo chiaro e conciso della lezione in italiano, compatibile con i nomi file di Obsidian (NON usare mai `:` né `\\ / * ? " < > | # ^ [ ]`; usa ` - ` o una virgola al posto di `:`)
 - `summary`: breve descrizione di 1-2 righe degli argomenti trattati e dei prerequisiti
 
 ### REGISTRO LEZIONI / MATERIALE DEL CORSO

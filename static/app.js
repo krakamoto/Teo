@@ -2751,18 +2751,26 @@ function openNewLessonModal() {
   $("nl-submit").onclick = async () => {
     const title = $("nl-title").value.trim();
     if (!title) return toast("Inserisci un titolo", "err");
-    const res = await api(`/api/courses/${state.currentCourse.id}/lessons`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        number_prefix: $("nl-prefix").value.trim(),
-      }),
-    });
-    closeModal();
-    await selectCourse(state.currentCourse.id);
-    await openLesson(res.lesson.id, "sources");
-    toast("Lezione creata");
+    try {
+      const res = await api(`/api/courses/${state.currentCourse.id}/lessons`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title,
+          number_prefix: $("nl-prefix").value.trim(),
+        }),
+      });
+      closeModal();
+      await selectCourse(state.currentCourse.id);
+      await openLesson(res.lesson.id, "sources");
+      if (res.lesson?.title && res.lesson.title !== title) {
+        toast(`Lezione creata come "${res.lesson.title}" (titolo adattato per Obsidian)`);
+      } else {
+        toast("Lezione creata");
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    }
   };
 }
 

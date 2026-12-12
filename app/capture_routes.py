@@ -169,6 +169,7 @@ async def api_upload_capture(
     eff_course_id = course_id.strip() or None
     eff_lesson_id = lesson_id.strip() or None
     eff_course_name = course.strip()
+    clean_requested_title = obsidian.sanitize_obsidian_title(title, fallback="") if title.strip() else ""
 
     with get_db() as conn:
         if eff_course_id and not eff_course_name:
@@ -196,7 +197,7 @@ async def api_upload_capture(
                 eff_lesson_id,
                 eff_course_name,
                 lesson_date.strip(),
-                title.strip(),
+                clean_requested_title,
                 user_notes.strip(),
                 model.strip(),
                 json.dumps(_parse_tags(tags), ensure_ascii=False),
@@ -302,7 +303,8 @@ def api_update_job_markdown(job_id: str, payload: MarkdownUpdatePayload):
             updated_notes: list[dict[str, Any]] = []
             for idx, item in enumerate(payload.notes[:6]):
                 base = dict(notes[idx]) if idx < len(notes) else {}
-                base["title"] = str(item.get("title") or base.get("title") or f"Nota {idx + 1}").strip()
+                raw_t = str(item.get("title") or base.get("title") or f"Nota {idx + 1}").strip()
+                base["title"] = obsidian.sanitize_obsidian_title(raw_t, fallback=f"Nota {idx + 1}")
                 base["markdown"] = str(item.get("markdown") or "")
                 updated_notes.append(base)
             notes = updated_notes
@@ -320,7 +322,10 @@ def api_update_job_markdown(job_id: str, payload: MarkdownUpdatePayload):
             if notes:
                 notes[0]["markdown"] = payload.markdown
             else:
-                notes = [{"title": job.get("requested_title") or "Appunti", "markdown": payload.markdown}]
+                fallback_title = obsidian.sanitize_obsidian_title(
+                    job.get("requested_title") or "Appunti", fallback="Appunti"
+                )
+                notes = [{"title": fallback_title, "markdown": payload.markdown}]
         else:
             raise HTTPException(status_code=400, detail="Specifica 'markdown' o 'notes'.")
 

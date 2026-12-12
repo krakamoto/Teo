@@ -445,7 +445,8 @@ def renumber_notes(
 
     for idx, (_, old_path, clean_title) in enumerate(numbered_files, start=1):
         new_prefix = f"{idx:03d}"
-        new_name = f"{new_prefix} {clean_title}.md"
+        safe_title = obsidian.sanitize_filename(clean_title)
+        new_name = f"{new_prefix} {safe_title}.md"
         if old_path.name == new_name:
             continue
         new_path = target_dir / new_name
@@ -600,9 +601,8 @@ def realign_course_lessons(
         old_path = existing_source_paths.get(lesson["id"])
         if old_path is not None:
             old_stem = old_path.stem
-            _, clean_title = obsidian.split_prefix_and_title(old_stem)
-            if not clean_title:
-                clean_title = obsidian.sanitize_filename(lesson.get("title") or "Lezione")
+            _, raw_clean_title = obsidian.split_prefix_and_title(old_stem)
+            clean_title = obsidian.sanitize_filename(raw_clean_title or lesson.get("title") or "Lezione")
             new_name = f"{new_prefix} {clean_title}.md"
             new_path = old_path.parent / new_name
             candidate_rel = str(new_path.relative_to(root))
