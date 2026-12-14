@@ -17,6 +17,7 @@ from .db import get_db, get_setting, new_id, now_iso
 router = APIRouter()
 
 ALLOWED_UPLOAD_EXTENSIONS = vision_pipeline.IMAGE_EXTENSIONS | {".pdf"}
+UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 class MarkdownUpdatePayload(BaseModel):
@@ -122,7 +123,8 @@ async def api_upload_capture(
             detail=f"Troppi file in un solo caricamento (massimo {config.MAX_FILES_PER_UPLOAD}).",
         )
 
-    max_bytes = config.MAX_UPLOAD_MB * 1024 * 1024
+    limit_mb = int(config.CAPTURE_MAX_UPLOAD_MB)
+    max_bytes = limit_mb * 1024 * 1024 if limit_mb > 0 else None
     job_id = new_id()
     orig_dir = config.CAPTURE_DIR / job_id / "originals"
     orig_dir.mkdir(parents=True, exist_ok=True)
@@ -139,26 +141,43 @@ async def api_upload_capture(
                     status_code=400,
                     detail=f"Formato file non supportato: {orig_name}",
                 )
-            data = await up.read()
-            if not data:
-                raise HTTPException(status_code=400, detail=f"File vuoto: {orig_name}")
-            if len(data) > max_bytes:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"Il file '{orig_name}' supera il limite di {config.MAX_UPLOAD_MB} MB.",
-                )
 
             safe_stem = obsidian.sanitize_filename(Path(orig_name).stem)
             dest = orig_dir / f"{idx:03d}_{safe_stem}{ext}"
-            dest.write_bytes(data)
-            mime = up.content_type or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+            total_bytes = 0
+            try:
+                with dest.open("wb") as out_fh:
+                    while True:
+                        chunk = await up.read(UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if max_bytes is not None and total_bytes > max_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Il file '{orig_name}' supera il limite di {limit_mb} MB.",
+                            )
+                        out_fh.write(chunk)
+            finally:
+                close_fn = getattr(up, "close", None)
+                if callable(close_fn):
+                    await close_fn()
+
+            if total_bytes == 0:
+                raise HTTPException(status_code=400, detail=f"File vuoto: {orig_name}")
+
+            mime = (
+                getattr(up, "content_type", None)
+                or mimetypes.guess_type(orig_name)[0]
+                or "application/octet-stream"
+            )
             source_files.append(
                 {
                     "index": idx,
                     "originalName": orig_name,
                     "path": str(dest),
                     "mimeType": mime,
-                    "size": len(data),
+                    "size": total_bytes,
                 }
             )
             original_names.append(orig_name)

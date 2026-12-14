@@ -104,7 +104,8 @@ WEBDAV_MAX_UPLOAD_MB = _env_int("WEBDAV_MAX_UPLOAD_MB", 50, min_val=1)
 WEBDAV_ROOT = os.environ.get("WEBDAV_ROOT", "").strip()
 
 # Uploads, image preparation & PDF hybrid pipeline
-MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 20, min_val=1)
+MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 500, min_val=0)
+CAPTURE_MAX_UPLOAD_MB = _env_int("CAPTURE_MAX_UPLOAD_MB", MAX_UPLOAD_MB, min_val=0)
 MAX_FILES_PER_UPLOAD = _env_int("MAX_FILES_PER_UPLOAD", 50, min_val=1)
 IMAGE_MAX_SIDE = _env_int("IMAGE_MAX_SIDE", 1600, min_val=512)
 IMAGE_JPEG_QUALITY = _env_int("IMAGE_JPEG_QUALITY", 88, min_val=40, max_val=100)

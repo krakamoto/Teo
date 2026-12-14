@@ -21,6 +21,7 @@ if str(TEO_ROOT) not in sys.path:
 _BOOT_TMP_DIR = Path(tempfile.mkdtemp(dir="/tmp", prefix="teo_m2_boot_"))
 os.environ["TEO_DB_PATH"] = str(_BOOT_TMP_DIR / "boot.db")
 
+import app.capture_routes as capture_routes  # noqa: E402
 import app.config as app_config  # noqa: E402
 import app.db as app_db  # noqa: E402
 import app.figures as figures  # noqa: E402
@@ -716,3 +717,73 @@ class M2VisionCaptureTests(unittest.TestCase):
             ).fetchone()["content_md"]
         self.assertIn("[[001 Tensori prodotto diadico|tensori]]", db_md)
         self.assertIn("[[011 Deformazioni - infinitesime#Sezione 1]]", db_md)
+
+    def test_capture_upload_allows_over_20mb_and_respects_capture_limit(self) -> None:
+        self.assertEqual(app_config.MAX_UPLOAD_MB, 500)
+        self.assertEqual(app_config.CAPTURE_MAX_UPLOAD_MB, 500)
+
+        class FakeStreamingUpload:
+            def __init__(self, filename: str, total_bytes: int, content_type: str = "application/pdf") -> None:
+                self.filename = filename
+                self.content_type = content_type
+                self._remaining = total_bytes
+                self.closed = False
+
+            async def read(self, size: int = -1) -> bytes:
+                if self._remaining <= 0:
+                    return b""
+                n = self._remaining if size < 0 else min(size, self._remaining)
+                self._remaining -= n
+                return b"x" * n
+
+            async def close(self) -> None:
+                self.closed = True
+
+        async def _call_upload(upload_files: list[FakeStreamingUpload]) -> dict:
+            return await capture_routes.api_upload_capture(
+                files=upload_files,
+                course_id="",
+                course="Fisica",
+                lesson_id="",
+                lesson_date="",
+                title="",
+                tags="",
+                user_notes="",
+                model="",
+            )
+
+        big_size = 21 * 1024 * 1024
+        big_up = FakeStreamingUpload("appunti_grandi.pdf", big_size)
+        res = asyncio.run(_call_upload([big_up]))
+        self.assertTrue(res["ok"])
+        self.assertTrue(big_up.closed)
+        job = res["job"]
+        self.assertEqual(job["files"][0]["size"], big_size)
+        orig_files = list((self.capture_dir / job["id"] / "originals").iterdir())
+        self.assertEqual(len(orig_files), 1)
+        self.assertEqual(orig_files[0].stat().st_size, big_size)
+        with app_db.get_db() as conn:
+            row = conn.execute("SELECT status FROM capture_jobs WHERE id = ?", (job["id"],)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], "uploaded")
+
+        # Cleanup the 21 MB file before the next checks
+        shutil.rmtree(self.capture_dir / job["id"], ignore_errors=True)
+
+        # Enforce CAPTURE_MAX_UPLOAD_MB when set to 1 MB and clean up job directory on 413
+        with mock.patch.object(app_config, "CAPTURE_MAX_UPLOAD_MB", 1):
+            oversize_up = FakeStreamingUpload("troppo_grande.pdf", 1024 * 1024 + 10)
+            with self.assertRaises(capture_routes.HTTPException) as ctx:
+                asyncio.run(_call_upload([oversize_up]))
+            self.assertEqual(ctx.exception.status_code, 413)
+            self.assertTrue(oversize_up.closed)
+            leftovers = list(self.capture_dir.iterdir()) if self.capture_dir.exists() else []
+            self.assertEqual(leftovers, [])
+
+        # Setting CAPTURE_MAX_UPLOAD_MB = 0 disables the per-file size limit
+        with mock.patch.object(app_config, "CAPTURE_MAX_UPLOAD_MB", 0):
+            unlimited_up = FakeStreamingUpload("illimitato.pdf", 2 * 1024 * 1024)
+            res_unlim = asyncio.run(_call_upload([unlimited_up]))
+            self.assertTrue(res_unlim["ok"])
+            self.assertEqual(res_unlim["job"]["files"][0]["size"], 2 * 1024 * 1024)
+            self.assertTrue(unlimited_up.closed)

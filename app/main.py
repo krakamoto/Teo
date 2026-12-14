@@ -1526,23 +1526,31 @@ async def api_upload_source_pdf(
     ensure_dirs()
     safe_name = obsidian.sanitize_filename(Path(file.filename).stem) + ext
     dest = UPLOADS_DIR / f"lesson_{lesson_id[:8]}_{uuid.uuid4().hex[:8]}_{safe_name}"
-    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
+    limit_mb = int(MAX_UPLOAD_MB)
+    max_bytes = limit_mb * 1024 * 1024 if limit_mb > 0 else None
     total = 0
-    chunks: list[bytes] = []
-    while True:
-        chunk = await file.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Il file supera il limite di {MAX_UPLOAD_MB} MB.",
-            )
-        chunks.append(chunk)
-    if total == 0:
-        raise HTTPException(status_code=400, detail="Il file caricato è vuoto")
-    dest.write_bytes(b"".join(chunks))
+    try:
+        with dest.open("wb") as out_fh:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Il file supera il limite di {limit_mb} MB.",
+                    )
+                out_fh.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Il file caricato è vuoto")
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        close_fn = getattr(file, "close", None)
+        if callable(close_fn):
+            await close_fn()
 
     source_type = "pdf_upload" if is_pdf else "image_upload"
     stored_path = _store_source_path(source_type, dest)
