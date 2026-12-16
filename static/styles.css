@@ -2471,3 +2471,34 @@ h1, h2, h3, h4 {
   justify-content: space-between;
   gap: 8px;
 }
+.seq-queue-range-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.seq-queue-range-row .input {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+.seq-queue-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.seq-queue-banner-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.seq-queue-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}

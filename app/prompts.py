@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 from .notation import filter_notation_for_lesson
@@ -12,7 +13,8 @@ THEORY_EXPANSION_LEVELS: dict[str, dict[str, str]] = {
             "della nota esistente o delle fonti originali (al massimo +20–30%). Migliora chiarezza, fluidità e "
             "formattazione LaTeX, e aggiungi brevi spiegazioni o piccoli esempi concreti *solo dove mancano o un "
             "passaggio risulta oscuro*. **VIETATO** aggiungere nuove dimostrazioni, nuovi teoremi, nuove sezioni "
-            "teoriche o digressioni non presenti nelle fonti/nota originale."
+            "teoriche o digressioni non presenti nelle fonti/nota originale. Non riderivare concetti o dimostrazioni "
+            "già svolti nelle lezioni precedenti (limita eventuali richiami a 2–3 righe con `[[wikilink]]`)."
         ),
     },
     "bilanciato": {
@@ -20,9 +22,11 @@ THEORY_EXPANSION_LEVELS: dict[str, dict[str, str]] = {
         "rule": (
             "**ESPANSIONE BILANCIATA (SPIEGAZIONI ED ESEMPI)**: Sviluppa in modo chiaro il significato "
             "fisico/geometrico, esplicita i passaggi algebrici intermedi saltati nelle fonti e inserisci esempi "
-            "concreti chiarificatori. Mantieni però rigorosamente il perimetro degli argomenti delle fonti: "
-            "**NON** introdurre lunghe dimostrazioni formali o approfondimenti estranei non presenti nelle fonti "
-            "(ammesse solo brevi verifiche dirette di 2–4 passaggi)."
+            "concreti chiarificatori. Mantieni però rigorosamente il perimetro degli argomenti della nota esistente "
+            "o delle fonti: **NON** introdurre lunghe dimostrazioni formali o approfondimenti estranei non presenti "
+            "nelle fonti/nota (ammesse solo brevi verifiche dirette di 2–4 passaggi), e **NON** riderivare né "
+            "rispiegare per esteso concetti o teoremi già svolti nelle lezioni precedenti (richiama solo il risultato "
+            "necessario in 2–4 righe con `[[wikilink]]`)."
         ),
     },
     "esteso": {
@@ -90,6 +94,171 @@ SYLLABUS_JSON_SCHEMA: dict[str, Any] = {
 }
 
 
+_FRONTMATTER_RE = re.compile(r"^---\s*\n.*?\n---\s*\n?", re.DOTALL)
+_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+_DISPLAY_MATH_RE = re.compile(r"\$\$([\s\S]*?)\$\$")
+_DELTA_BLOCK_RE = re.compile(r"<teo-notation-delta>[\s\S]*?</teo-notation-delta>", re.IGNORECASE)
+
+
+def _strip_frontmatter_and_deltas(content_md: str) -> str:
+    text = (content_md or "").lstrip("\ufeff")
+    text = _FRONTMATTER_RE.sub("", text, count=1)
+    text = _DELTA_BLOCK_RE.sub("", text)
+    return text.strip()
+
+
+def extract_lesson_outline(content_md: str, max_chars: int = 1600) -> str:
+    """Extract a compact deterministic outline (headings + closing checkpoint) from lesson Markdown."""
+    body = _strip_frontmatter_and_deltas(content_md)
+    if not body:
+        return ""
+
+    headings: list[tuple[int, str]] = []
+    in_code = False
+    for raw in body.splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        m = _HEADING_RE.match(s)
+        if m:
+            headings.append((len(m.group(1)), m.group(2).strip()))
+
+    if len(headings) > 1 and headings[0][0] == 1 and any(lvl >= 2 for lvl, _ in headings[1:]):
+        headings = headings[1:]
+
+    last_formula = ""
+    for m in _DISPLAY_MATH_RE.finditer(body):
+        eq = re.sub(r"\s+", " ", m.group(1)).strip()
+        if eq and len(eq) <= 260:
+            last_formula = f"$${eq}$$"
+
+    closing_lines: list[str] = []
+    in_code = False
+    for raw in body.splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not s:
+            continue
+        if s == "---" or s.startswith("#") or s.startswith("![[") or s.startswith("!["):
+            continue
+        if s in ("$$", r"\[", r"\]"):
+            continue
+        cleaned = s.lstrip("> ").strip()
+        if cleaned.startswith("[!") and "]" in cleaned:
+            cleaned = cleaned.split("]", 1)[1].strip()
+        if cleaned:
+            closing_lines.append(cleaned)
+
+    closing_text = ""
+    if closing_lines:
+        tail = " ".join(closing_lines[-2:])
+        tail = re.sub(r"\s+", " ", tail).strip()
+        if len(tail) > 320:
+            tail = tail[:317].rstrip() + "..."
+        closing_text = tail
+
+    parts: list[str] = []
+    if headings:
+        parts.append("Sezioni:")
+        for lvl, title in headings:
+            indent = "  " * max(0, lvl - 2)
+            parts.append(f"{indent}- {'#' * lvl} {title}")
+    if last_formula or closing_text:
+        checkpoint_bits: list[str] = []
+        if closing_text:
+            checkpoint_bits.append(closing_text)
+        if last_formula and last_formula not in closing_text:
+            checkpoint_bits.append(f"Formula finale: {last_formula}")
+        parts.append("Punto di arrivo: " + " | ".join(checkpoint_bits))
+
+    if not parts:
+        snippet = re.sub(r"\s+", " ", body).strip()
+        if len(snippet) > max_chars:
+            return snippet[: max(0, max_chars - 3)].rstrip() + "..."
+        return snippet
+
+    out_lines: list[str] = []
+    used = 0
+    for idx, line in enumerate(parts):
+        add_len = len(line) + (1 if out_lines else 0)
+        has_more = idx < len(parts) - 1
+        reserve = 4 if has_more else 0
+        if used + add_len + reserve > max_chars:
+            if not out_lines:
+                return line[: max(0, max_chars - 3)].rstrip() + "..."
+            out_lines.append("...")
+            break
+        out_lines.append(line)
+        used += add_len
+    return "\n".join(out_lines)
+
+
+def _format_recent_prior_outlines(
+    recent_prior: list[dict[str, Any]] | None,
+    max_total_chars: int = 2400,
+) -> str:
+    if not recent_prior:
+        return ""
+    non_empty = [item for item in recent_prior if (item.get("content_md") or "").strip()]
+    if not non_empty:
+        return ""
+
+    selected = non_empty[-2:]
+    budgets = [min(1600, max_total_chars)] if len(selected) == 1 else [
+        min(800, max_total_chars // 3),
+        min(1600, max_total_chars - min(800, max_total_chars // 3)),
+    ]
+
+    blocks: list[str] = []
+    for item, cap in zip(selected, budgets):
+        outline = extract_lesson_outline(item.get("content_md") or "", max_chars=max(300, cap - 80))
+        if not outline:
+            continue
+        stem = (item.get("obsidian_stem") or "").strip()
+        if stem:
+            hdr = f"#### [[{stem}]]"
+        else:
+            pref = f"{item['number_prefix']} " if item.get("number_prefix") else ""
+            hdr = f"#### {pref}{item.get('title', '')}".strip()
+        blocks.append(f"{hdr}\n{outline}")
+
+    if not blocks:
+        return ""
+    return (
+        "\n### CONTENUTO GIÀ SVOLTO NELLE ULTIME LEZIONI PRECEDENTI (NON RIPETERE)\n"
+        "Gli scheletri seguenti mostrano esattamente ciò che è già stato trattato nelle lezioni immediatamente "
+        "precedenti. Considera questi risultati acquisiti: usa al più un richiamo sintetico di 2–4 righe con "
+        "`[[wikilink]]`, SENZA riderivare passaggi né duplicare sezioni, esempi o figure già presenti.\n"
+        + "\n\n".join(blocks)
+        + "\n"
+    )
+
+
+def _format_upcoming_lessons(upcoming_lessons: list[dict[str, Any]] | None) -> str:
+    if not upcoming_lessons:
+        return ""
+    lines: list[str] = []
+    for item in upcoming_lessons:
+        pref = f"{item['number_prefix']} " if item.get("number_prefix") else ""
+        title = (item.get("title") or "").strip()
+        if title:
+            lines.append(f"- {pref}{title}")
+    if not lines:
+        return ""
+    return (
+        "\n### CONFINE SUPERIORE — PROSSIME LEZIONI DEL CORSO (NON SVILUPPARE QUI)\n"
+        "Gli argomenti seguenti saranno trattati nelle lezioni immediatamente successive:\n"
+        + "\n".join(lines)
+        + "\nNON dimostrare, sviluppare o assorbire questi argomenti nella nota corrente; fermati prima di questo "
+        "confine (se utile motivare il collegamento, usa al massimo un breve callout `> [!info] Anticipazione:` di 1–2 righe).\n"
+    )
+
+
 def _format_prior_lessons(prior_lessons: list[dict[str, Any]]) -> str:
     if not prior_lessons:
         return "Nessuna lezione precedente: questa è la prima lezione del corso, parti dai fondamentali."
@@ -127,9 +296,13 @@ def build_theory_prompt(
     course_notation: str = "",
     expansion_level: str = DEFAULT_THEORY_EXPANSION,
     missing_svgs: list[str] | None = None,
+    recent_prior_outlines: list[dict[str, Any]] | None = None,
+    upcoming_lessons: list[dict[str, Any]] | None = None,
 ) -> str:
     prior_block = _format_prior_lessons(prior_lessons)
     notation_block = _format_notation_block(course_notation)
+    recent_prior_block = _format_recent_prior_outlines(recent_prior_outlines)
+    upcoming_block = _format_upcoming_lessons(upcoming_lessons)
     norm_expansion = normalize_expansion_level(expansion_level)
     expansion_rule = THEORY_EXPANSION_LEVELS[norm_expansion]["rule"]
     prefix_label = f"{lesson_number} " if lesson_number else ""
@@ -160,6 +333,20 @@ def build_theory_prompt(
         else "Scrivi o rigenera la nota completa di teoria per questa lezione."
     )
 
+    if sources_text.strip():
+        authorized_sources_body = sources_text
+    elif existing_md.strip():
+        authorized_sources_body = (
+            "(Nessuna fonte esterna allegata: usa il CONTENUTO ATTUALE DELLA NOTA qui sotto come fonte e perimetro "
+            "vincolante; migliora chiarezza, passaggi intermedi ed esempi SENZA sforare negli argomenti già svolti "
+            "nelle lezioni precedenti o riservati alle lezioni successive.)"
+        )
+    else:
+        authorized_sources_body = (
+            "(Nessuna fonte esterna allegata: sviluppa rigorosamente l'argomento indicato nel titolo rispettando "
+            "i prerequisiti sopra e fermandoti prima degli argomenti delle lezioni successive.)"
+        )
+
     return f"""Sei un docente universitario di Ingegneria Spaziale paziente, rigoroso e didattico.
 Corso: {course_name}
 Lezione corrente: {prefix_label}{lesson_title}
@@ -167,11 +354,12 @@ Compito: {mode_desc}
 
 ### REGOLE PEDAGOGICHE INDEROGABILI
 1. {expansion_rule}
-2. **ORDINE CRONOLOGICO E PREREQUISITI STRETTI**:
+2. **ORDINE CRONOLOGICO, PREREQUISITI STRETTI E ANTI-RIDONDANZA**:
    Le UNICI lezioni già affrontate dallo studente finora sono queste:
 {prior_block}
 
    NON dare MAI per scontati concetti, definizioni, teoremi o oggetti matematici/fisici appartenenti a lezioni future che non compaiono nell'elenco sopra o nelle fonti di questa lezione.
+   Allo stesso modo, NON rispiegare né riderivare per esteso concetti, formule o esempi già svolti nelle lezioni precedenti: richiama il risultato necessario in 2–4 righe con `[[wikilink]]`.
 3. **ANTICIPAZIONI ESPLICITE**: Se ha senso collegare l'argomento corrente a un'applicazione futura per motivare lo studio (es. citare il tensore degli sforzi mentre si spiegano le basi di algebra lineare), NON usarlo nei passaggi formali e inseriscilo solo come breve callout Obsidian:
    > [!info] Anticipazione: <nome concetto>
    > <spiegazione intuitiva di 1-2 righe su cos'è e perché servirà più avanti>
@@ -200,9 +388,9 @@ Compito: {mode_desc}
      ```
    - Puoi inserire anche brevi regole generali (`- ...`) dentro `<teo-notation-delta>` solo se la notazione ufficiale è vuota o manca una regola tipografica essenziale.
    - NON ripetere simboli già presenti nella notazione ufficiale e NON includere simboli di lezioni future. Se non ci sono novità, NON emettere `<teo-notation-delta>`.
-{notation_block}
+{notation_block}{recent_prior_block}{upcoming_block}
 ### FONTI AUTORIZZATE PER QUESTA LEZIONE
-{sources_text if sources_text.strip() else "(Nessuna fonte esterna allegata: sviluppa rigorosamente l'argomento indicato nel titolo rispettando i prerequisiti sopra.)"}
+{authorized_sources_body}
 {existing_block}{missing_svg_block}{extra_block}"""
 
 

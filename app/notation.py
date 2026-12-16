@@ -46,28 +46,65 @@ def _normalize_lesson_tag(tag: str) -> str:
     return raw
 
 
+def _count_unescaped_math_delimiters(text: str) -> int:
+    """Count unescaped `$` / `$$` math delimiters in a table line."""
+    count = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$":
+            count += 1
+            if i + 1 < n and text[i + 1] == "$":
+                i += 2
+            else:
+                i += 1
+            continue
+        i += 1
+    return count
+
+
 def _split_table_row(line: str) -> list[str]:
-    """Split a Markdown table row into cells, preserving escaped pipes."""
+    """Split a Markdown table row into cells, preserving escaped pipes and math-enclosed pipes."""
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
     if s.endswith("|") and not s.endswith(r"\|"):
         s = s[:-1]
+    delim_count = _count_unescaped_math_delimiters(s)
+    track_math = delim_count >= 2 and delim_count % 2 == 0
     cells: list[str] = []
     buf: list[str] = []
-    escaped = False
-    for ch in s:
-        if escaped:
+    in_math = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
             buf.append(ch)
-            escaped = False
-        elif ch == "\\":
+            if i + 1 < n:
+                buf.append(s[i + 1])
+            i += 2
+            continue
+        if track_math and ch == "$":
+            in_math = not in_math
             buf.append(ch)
-            escaped = True
-        elif ch == "|":
+            if i + 1 < n and s[i + 1] == "$":
+                buf.append("$")
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "|" and not in_math:
             cells.append("".join(buf).strip())
             buf = []
-        else:
-            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
     cells.append("".join(buf).strip())
     return cells
 
@@ -174,12 +211,29 @@ def render_notation(parsed: dict[str, Any], course_name: str = "") -> str:
     return "\n".join(parts).rstrip() + "\n"
 
 
+_LATEX_TOKEN_RE = re.compile(r"\\(?:mathbf|boldsymbol|mathbb|mathcal|mathrm|widetilde|tilde|hat|bar)\{[^}]+\}|\\[A-Za-z]+")
+
+
+def _symbol_matches_focus(symbol: str, focus_text: str) -> bool:
+    """Return True if a symbol (or one of its specific LaTeX tokens) appears in focus_text."""
+    if not focus_text:
+        return False
+    norm = _normalize_symbol_key(symbol)
+    if len(norm) >= 2 and norm in focus_text:
+        return True
+    for tok in _LATEX_TOKEN_RE.findall(norm):
+        if len(tok) >= 3 and tok in focus_text:
+            return True
+    return False
+
+
 def filter_notation_for_lesson(
     notation_md: str,
     lesson_prefix: str = "",
     prior_prefixes: set[str] | None = None,
     lesson_position: int | None = None,
-    max_chars: int = 6000,
+    max_chars: int = 9000,
+    focus_text: str = "",
 ) -> str:
     """Filter notation for lesson N, excluding any symbols introduced in future lessons."""
     if not (notation_md or "").strip():
@@ -230,15 +284,38 @@ def filter_notation_for_lesson(
     if len(rendered) <= max_chars:
         return rendered
 
-    # Trim symbol rows from the tail if needed to honor max_chars cleanly
-    trimmed_symbols = list(filtered_symbols)
-    while trimmed_symbols and len(rendered) > max_chars:
-        trimmed_symbols.pop()
-        filtered_parsed["symbols"] = trimmed_symbols
-        rendered = render_notation(filtered_parsed)
+    # Prioritize keeping global symbols, focus-referenced symbols, and most recent lessons
+    focus = focus_text or ""
+    ranked_indices = sorted(
+        range(len(filtered_symbols)),
+        key=lambda i: (
+            1
+            if (
+                _normalize_lesson_tag(filtered_symbols[i].get("lesson", "globale")) == "globale"
+                or _symbol_matches_focus(filtered_symbols[i].get("symbol", ""), focus)
+            )
+            else 0,
+            int(t) if (t := _normalize_lesson_tag(filtered_symbols[i].get("lesson", "globale"))).isdigit() else -1,
+            i,
+        ),
+    )
 
-    if len(rendered) <= max_chars:
-        return rendered
+    lo, hi = 1, len(filtered_symbols)
+    best_rendered = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        drop_set = set(ranked_indices[:mid])
+        candidate_symbols = [row for idx, row in enumerate(filtered_symbols) if idx not in drop_set]
+        filtered_parsed["symbols"] = candidate_symbols
+        cand = render_notation(filtered_parsed)
+        if len(cand) <= max_chars:
+            best_rendered = cand
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    if best_rendered:
+        return best_rendered
     return rendered[:max_chars].rstrip() + "\n"
 
 

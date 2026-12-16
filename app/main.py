@@ -447,6 +447,39 @@ def _get_lesson_or_404(conn, lesson_id: str) -> dict[str, Any]:
     return dict(row)
 
 
+def _resolve_obsidian_stem(
+    lesson_row: dict[str, Any],
+    root: Path | None,
+    course_folder: str = "",
+) -> str:
+    rel = (lesson_row.get("obsidian_rel_path") or "").strip()
+    stem = ""
+    if rel:
+        if root is not None:
+            try:
+                p = obsidian.safe_vault_path(root, rel)
+                if p.is_file():
+                    stem = p.stem
+            except ValueError:
+                pass
+        else:
+            stem = Path(rel).stem
+    if not stem and root is not None and course_folder.strip():
+        try:
+            match = obsidian.find_existing_lesson_note(
+                root,
+                course_folder,
+                "",
+                lesson_row.get("number_prefix") or "",
+                lesson_row.get("title") or "",
+            )
+            if match is not None:
+                stem = match.stem
+        except Exception:
+            pass
+    return stem
+
+
 def _get_prior_lessons(
     conn,
     course_id: str,
@@ -464,34 +497,48 @@ def _get_prior_lessons(
     result: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
-        rel = (d.get("obsidian_rel_path") or "").strip()
-        stem = ""
-        if rel:
-            if root is not None:
-                try:
-                    p = obsidian.safe_vault_path(root, rel)
-                    if p.is_file():
-                        stem = p.stem
-                except ValueError:
-                    pass
-            else:
-                stem = Path(rel).stem
-        if not stem and root is not None and course_folder.strip():
-            try:
-                match = obsidian.find_existing_lesson_note(
-                    root,
-                    course_folder,
-                    "",
-                    d.get("number_prefix") or "",
-                    d.get("title") or "",
-                )
-                if match is not None:
-                    stem = match.stem
-            except Exception:
-                pass
-        d["obsidian_stem"] = stem
+        d["obsidian_stem"] = _resolve_obsidian_stem(d, root, course_folder)
         result.append(d)
     return result
+
+
+def _get_recent_prior_lessons_content(
+    conn,
+    course_id: str,
+    position: int,
+    *,
+    vault_root: Path | None = None,
+    course_folder: str = "",
+    limit: int = 2,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, position, number_prefix, title, status, obsidian_rel_path, content_md FROM lessons "
+        "WHERE course_id = ? AND position < ? AND TRIM(COALESCE(content_md, '')) != '' "
+        "ORDER BY position DESC, created_at DESC, id DESC LIMIT ?",
+        (course_id, position, max(1, int(limit))),
+    ).fetchall()
+    root = vault_root.expanduser().resolve() if vault_root and vault_root.is_dir() else None
+    result: list[dict[str, Any]] = []
+    for r in reversed(rows):
+        d = dict(r)
+        d["obsidian_stem"] = _resolve_obsidian_stem(d, root, course_folder)
+        result.append(d)
+    return result
+
+
+def _get_upcoming_lessons(
+    conn,
+    course_id: str,
+    position: int,
+    *,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, position, number_prefix, title FROM lessons "
+        "WHERE course_id = ? AND position > ? ORDER BY position ASC, created_at ASC, id ASC LIMIT ?",
+        (course_id, position, max(1, int(limit))),
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def _sync_course_notation_from_vault(
@@ -536,6 +583,7 @@ def _get_filtered_notation_for_lesson(
     lesson: dict[str, Any],
     prior: list[dict[str, Any]],
     root: Path | None = None,
+    focus_text: str = "",
 ) -> str:
     """Return chronologically filtered notation for lesson N (only symbols <= N)."""
     synced_course = _sync_course_notation_from_vault(conn, course, root=root)
@@ -555,6 +603,7 @@ def _get_filtered_notation_for_lesson(
         lesson_prefix=lesson.get("number_prefix") or "",
         prior_prefixes=prior_prefixes,
         lesson_position=lesson.get("position"),
+        focus_text=focus_text,
     )
 
 
@@ -1880,15 +1929,42 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             lesson = _get_lesson_or_404(conn, lesson_id)
             course = _get_course_or_404(conn, lesson["course_id"])
             root = _vault_root(conn)
+            course_folder = course.get("obsidian_folder") or ""
             prior = _get_prior_lessons(
                 conn,
                 lesson["course_id"],
                 lesson["position"],
                 vault_root=root,
-                course_folder=course.get("obsidian_folder") or "",
+                course_folder=course_folder,
+            )
+            recent_prior = _get_recent_prior_lessons_content(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course_folder,
+                limit=2,
+            )
+            upcoming = _get_upcoming_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                limit=3,
             )
             sources_text = _collect_sources_text(conn, lesson_id, root)
-            course_notation = _get_filtered_notation_for_lesson(conn, course, lesson, prior, root=root)
+            clean_existing_md, _ = vault_maintenance.normalize_wikilinks_text(
+                lesson.get("content_md") or "",
+                root,
+                course_folder=course_folder,
+            )
+            course_notation = _get_filtered_notation_for_lesson(
+                conn,
+                course,
+                lesson,
+                prior,
+                root=root,
+                focus_text=f"{sources_text}\n{clean_existing_md}",
+            )
             model = payload.model.strip() or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
             raw_exp = payload.expansion_level.strip().lower() or get_setting(
                 conn, "theory_expansion", prompts.DEFAULT_THEORY_EXPANSION
@@ -1899,18 +1975,15 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                 if payload.save_to_obsidian is not None
                 else get_setting(conn, "auto_save_obsidian", "true") == "true"
             )
-            clean_existing_md, _ = vault_maintenance.normalize_wikilinks_text(
-                lesson.get("content_md") or "",
-                root,
-                course_folder=course.get("obsidian_folder") or "",
-            )
             existing_missing_svgs = obsidian.find_missing_attachments(
-                root, course.get("obsidian_folder") or "", clean_existing_md, only_exts={".svg"}
+                root, course_folder, clean_existing_md, only_exts={".svg"}
             )
         return (
             lesson,
             course,
             prior,
+            recent_prior,
+            upcoming,
             sources_text,
             course_notation,
             model,
@@ -1925,6 +1998,8 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         lesson,
         course,
         prior,
+        recent_prior,
+        upcoming,
         sources_text,
         course_notation,
         model,
@@ -1947,6 +2022,8 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         course_notation=course_notation,
         expansion_level=expansion_level,
         missing_svgs=existing_missing_svgs,
+        recent_prior_outlines=recent_prior,
+        upcoming_lessons=upcoming,
     )
 
     def _save_result(new_md: str):

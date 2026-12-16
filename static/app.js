@@ -21,6 +21,7 @@ const state = {
   courseAlignment: null,
   syncStatus: null,
   syncBusy: false,
+  sequentialQueues: new Map(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -853,6 +854,11 @@ function renderCourseHome() {
   $("btn-sync-course").disabled = !c.obsidian_folder;
 
   const total = state.lessons.length;
+  const seqBtn = $("btn-sequential-queue");
+  if (seqBtn) {
+    seqBtn.disabled = total === 0;
+  }
+  renderCourseSequentialQueueBanner();
   const realignBtn = $("btn-realign-course");
   const realignBadge = $("btn-realign-badge");
   if (realignBtn) {
@@ -951,6 +957,442 @@ async function moveLesson(index, delta) {
     await selectCourse(state.currentCourse.id);
   } catch (err) {
     toast(err.message, "err");
+  }
+}
+
+function renderCourseSequentialQueueBanner() {
+  const banner = $("course-seq-queue-banner");
+  const courseId = state.currentCourse?.id;
+  if (!banner) return;
+  const q = courseId ? state.sequentialQueues.get(courseId) : null;
+  if (!q) {
+    banner.className = "status-banner hidden";
+    banner.innerHTML = "";
+    return;
+  }
+
+  if (q.running) {
+    const elapsed = formatElapsedIt((Date.now() - q.startedAt) / 1000);
+    const cur = q.currentLesson;
+    const curTitle = cur ? `${cur.number_prefix || String(cur.position || "").padStart(3, "0")} ${cur.title}` : "";
+    const meta = [q.phaseLabel, q.metaDetail, `${q.completedCount}/${q.total} ok`];
+    if (q.failedCount > 0) meta.push(`${q.failedCount} errori`);
+    meta.push(elapsed);
+    banner.className = "status-banner quiz-ask-status";
+    banner.innerHTML = `
+      <div class="seq-queue-banner-inner">
+        <div class="seq-queue-banner-left">
+          <span class="spinner"></span>
+          <span><strong>Coda sequenziale (${q.currentIndex + 1}/${q.total}):</strong> ${escapeHtml(curTitle)}</span>
+          <span class="progress-meta">${escapeHtml(meta.filter(Boolean).join(" · "))}</span>
+        </div>
+        <button id="btn-stop-seq-queue" type="button" class="btn btn-ghost btn-xs">Interrompi coda</button>
+      </div>
+    `;
+    const stopBtn = $("btn-stop-seq-queue");
+    if (stopBtn) {
+      stopBtn.onclick = () => {
+        cancelJob(`seq-queue:${courseId}`);
+        toast("Interruzione coda sequenziale richiesta");
+      };
+    }
+    return;
+  }
+
+  const totalElapsed = formatElapsedIt((q.finishedAt - q.startedAt) / 1000);
+  const tokLabel = q.totalTokens > 0 ? ` · ${formatCompactCount(q.totalTokens)} token` : "";
+  const errLabel = q.failedCount > 0 ? `, ${q.failedCount} error${q.failedCount === 1 ? "e" : "i"}` : "";
+  const statusPrefix = q.aborted ? "Coda interrotta" : "Coda sequenziale completata";
+  banner.className = q.failedCount > 0 ? "status-banner quiz-ask-status error" : "status-banner";
+  banner.innerHTML = `
+    <div class="seq-queue-banner-inner">
+      <span>${escapeHtml(`${statusPrefix}: ${q.completedCount}/${q.total} riuscite${errLabel} · ${totalElapsed}${tokLabel}`)}</span>
+      <button id="btn-dismiss-seq-queue" type="button" class="btn btn-ghost btn-xs" title="Chiudi riepilogo">✕</button>
+    </div>
+  `;
+  const dismissBtn = $("btn-dismiss-seq-queue");
+  if (dismissBtn) {
+    dismissBtn.onclick = () => {
+      state.sequentialQueues.delete(courseId);
+      renderCourseSequentialQueueBanner();
+    };
+  }
+}
+
+function openSequentialQueueModal() {
+  if (!state.currentCourse) return;
+  const courseId = state.currentCourse.id;
+  const courseName = state.currentCourse.name;
+  const lessons = [...(state.lessons || [])].sort(
+    (a, b) => (a.position ?? 0) - (b.position ?? 0) || String(a.number_prefix || "").localeCompare(String(b.number_prefix || ""))
+  );
+  if (lessons.length === 0) {
+    return toast("Nessuna lezione disponibile in questo corso", "err");
+  }
+  const jobKey = `seq-queue:${courseId}`;
+  if (state.activeJobs.has(jobKey)) {
+    return toast("È già attiva una coda sequenziale per questo corso");
+  }
+
+  const defaultModel = getSavedModel("theory_model");
+  const defaultExp = getSavedExpansion();
+  const modelOpts = state.models
+    .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === defaultModel ? "selected" : ""}>${escapeHtml(m.label)}</option>`)
+    .join("");
+
+  const lessonLabel = (l, idx) => {
+    const pref = l.number_prefix || String(l.position || idx + 1).padStart(3, "0");
+    return `${pref} ${l.title}`;
+  };
+  const rangeOpts = lessons
+    .map((l, idx) => `<option value="${idx}">${escapeHtml(lessonLabel(l, idx))}</option>`)
+    .join("");
+
+  const rowsHtml = lessons
+    .map((l, idx) => {
+      const pref = l.number_prefix || String(l.position || idx + 1).padStart(3, "0");
+      const statusText = l.status === "completata" ? "Completata" : l.status === "in_corso" ? "In corso" : "Da fare";
+      const statusCls = l.status === "completata" ? "badge-success" : l.status === "in_corso" ? "badge-accent" : "badge-muted";
+      const contentBadge = l.has_content
+        ? '<span class="badge badge-muted">Con bozza</span>'
+        : '<span class="badge badge-warning">Vuota</span>';
+      return `
+        <div class="notation-lesson-opt">
+          <label>
+            <input type="checkbox" class="seq-lesson-cb" value="${escapeHtml(l.id)}" data-idx="${idx}" data-status="${escapeHtml(l.status || "da_fare")}" data-has-content="${l.has_content ? "1" : "0"}" />
+            <span class="title"><strong>${escapeHtml(pref)}</strong> ${escapeHtml(l.title)}</span>
+          </label>
+          <span class="row-gap">${contentBadge}<span class="badge ${statusCls}">${statusText}</span></span>
+        </div>
+      `;
+    })
+    .join("");
+
+  openModal(
+    `Coda sequenziale — ${courseName}`,
+    `
+    <p class="muted small" style="margin-top:0">
+      Elabora le lezioni selezionate una dopo l'altra in ordine cronologico: ogni lezione riceve lo scheletro aggiornato della precedente e la notazione consolidata senza conflitti.
+    </p>
+
+    <div class="notation-lessons-picker">
+      <div class="row-between">
+        <strong>Seleziona lezioni da elaborare</strong>
+        <span id="seq-selected-summary" class="small muted">0 selezionate</span>
+      </div>
+      <div class="seq-queue-range-row">
+        <select id="seq-range-from" class="input input-sm" title="Lezione iniziale">${rangeOpts}</select>
+        <span class="small muted">→</span>
+        <select id="seq-range-to" class="input input-sm" title="Lezione finale">${rangeOpts}</select>
+        <button id="seq-pick-range" type="button" class="btn btn-secondary btn-xs">Seleziona intervallo</button>
+      </div>
+      <div class="notation-picker-actions">
+        <button id="seq-pick-dafare" type="button" class="btn btn-secondary btn-xs">Solo da fare</button>
+        <button id="seq-pick-incorso" type="button" class="btn btn-secondary btn-xs">Solo in corso</button>
+        <button id="seq-pick-draft" type="button" class="btn btn-secondary btn-xs">Con bozza</button>
+        <button id="seq-pick-all" type="button" class="btn btn-secondary btn-xs">Tutte (${lessons.length})</button>
+        <button id="seq-pick-none" type="button" class="btn btn-ghost btn-xs">Nessuna</button>
+      </div>
+      <div class="notation-lessons-list" style="max-height:220px;">${rowsHtml}</div>
+    </div>
+
+    <div class="seq-queue-controls">
+      <div>
+        <label class="small muted" for="seq-model-select">Modello</label>
+        <select id="seq-model-select" class="input input-sm input-full">${modelOpts}</select>
+      </div>
+      <div>
+        <label class="small muted" for="seq-mode-select">Modalità</label>
+        <select id="seq-mode-select" class="input input-sm input-full">
+          <option value="auto" selected>Automatica (migliora se ha contenuto, altrimenti genera)</option>
+          <option value="improve">Migliora nota esistente</option>
+          <option value="generate">Genera / Rigenera completa</option>
+        </select>
+      </div>
+      <div>
+        <label class="small muted" for="seq-expansion-select">Espansione</label>
+        <select id="seq-expansion-select" class="input input-sm input-full">
+          <option value="fedele" ${defaultExp === "fedele" ? "selected" : ""}>Fedele</option>
+          <option value="bilanciato" ${defaultExp === "bilanciato" ? "selected" : ""}>Bilanciata</option>
+          <option value="esteso" ${defaultExp === "esteso" ? "selected" : ""}>Estesa</option>
+        </select>
+      </div>
+    </div>
+
+    <div style="margin-top:10px;">
+      <input id="seq-instructions-input" type="text" class="input input-full" placeholder="Istruzioni opzionali comuni per tutte le lezioni della coda" />
+    </div>
+
+    <div class="notation-footer" style="margin-top:14px;">
+      <label class="checkbox-label">
+        <input id="seq-continue-on-error" type="checkbox" checked />
+        Continua con le lezioni successive in caso di errore
+      </label>
+      <div class="row-gap">
+        <button id="seq-cancel-btn" type="button" class="btn btn-secondary">Annulla</button>
+        <button id="seq-start-btn" type="button" class="btn btn-primary" disabled>Avvia coda sequenziale (0)</button>
+      </div>
+    </div>
+    `,
+    { wide: true }
+  );
+
+  $("seq-range-from").selectedIndex = 0;
+  $("seq-range-to").selectedIndex = Math.max(0, lessons.length - 1);
+
+  const getCheckedLessons = () => {
+    const selectedIds = new Set(
+      Array.from(document.querySelectorAll(".seq-lesson-cb:checked")).map((cb) => cb.value)
+    );
+    return lessons.filter((l) => selectedIds.has(l.id));
+  };
+
+  const refreshSeqSelection = () => {
+    const count = document.querySelectorAll(".seq-lesson-cb:checked").length;
+    if ($("seq-selected-summary")) {
+      $("seq-selected-summary").textContent = `${count} selezionat${count === 1 ? "a" : "e"}`;
+    }
+    const startBtn = $("seq-start-btn");
+    if (startBtn) {
+      startBtn.disabled = count === 0;
+      startBtn.textContent = `Avvia coda sequenziale (${count})`;
+    }
+  };
+
+  document.querySelectorAll(".seq-lesson-cb").forEach((cb) => {
+    cb.onchange = refreshSeqSelection;
+  });
+
+  $("seq-pick-range").onclick = () => {
+    const a = Number($("seq-range-from").value);
+    const b = Number($("seq-range-to").value);
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    document.querySelectorAll(".seq-lesson-cb").forEach((cb) => {
+      const idx = Number(cb.dataset.idx);
+      cb.checked = idx >= lo && idx <= hi;
+    });
+    refreshSeqSelection();
+  };
+  $("seq-pick-dafare").onclick = () => {
+    document.querySelectorAll(".seq-lesson-cb").forEach((cb) => {
+      cb.checked = cb.dataset.status === "da_fare";
+    });
+    refreshSeqSelection();
+  };
+  $("seq-pick-incorso").onclick = () => {
+    document.querySelectorAll(".seq-lesson-cb").forEach((cb) => {
+      cb.checked = cb.dataset.status === "in_corso";
+    });
+    refreshSeqSelection();
+  };
+  $("seq-pick-draft").onclick = () => {
+    document.querySelectorAll(".seq-lesson-cb").forEach((cb) => {
+      cb.checked = cb.dataset.hasContent === "1";
+    });
+    refreshSeqSelection();
+  };
+  $("seq-pick-all").onclick = () => {
+    document.querySelectorAll(".seq-lesson-cb").forEach((cb) => {
+      cb.checked = true;
+    });
+    refreshSeqSelection();
+  };
+  $("seq-pick-none").onclick = () => {
+    document.querySelectorAll(".seq-lesson-cb").forEach((cb) => {
+      cb.checked = false;
+    });
+    refreshSeqSelection();
+  };
+
+  $("seq-cancel-btn").onclick = closeModal;
+  $("seq-start-btn").onclick = () => {
+    const picked = getCheckedLessons();
+    if (picked.length === 0) return;
+    const cfg = {
+      courseId,
+      courseName,
+      lessons: picked,
+      model: $("seq-model-select").value,
+      mode: $("seq-mode-select").value,
+      expansion_level: $("seq-expansion-select").value,
+      instructions: $("seq-instructions-input").value,
+      continueOnError: Boolean($("seq-continue-on-error").checked),
+    };
+    closeModal();
+    runSequentialQueue(cfg);
+  };
+}
+
+async function runSequentialQueue(cfg) {
+  const jobKey = `seq-queue:${cfg.courseId}`;
+  if (state.activeJobs.has(jobKey)) {
+    return toast("È già attiva una coda sequenziale per questo corso");
+  }
+
+  const queueState = {
+    courseId: cfg.courseId,
+    running: true,
+    aborted: false,
+    startedAt: Date.now(),
+    finishedAt: 0,
+    total: cfg.lessons.length,
+    currentIndex: 0,
+    currentLesson: cfg.lessons[0] || null,
+    phaseLabel: "Avvio",
+    metaDetail: "",
+    completedCount: 0,
+    failedCount: 0,
+    totalTokens: 0,
+    failures: [],
+  };
+  state.sequentialQueues.set(cfg.courseId, queueState);
+
+  const updateQueueProgressUi = () => {
+    const cur = queueState.currentLesson;
+    const pref = cur ? cur.number_prefix || String(cur.position || "").padStart(3, "0") : "";
+    const detail = [`${queueState.currentIndex + 1}/${queueState.total} (${pref})`, queueState.phaseLabel, queueState.metaDetail]
+      .filter(Boolean)
+      .join(" · ");
+    setJobProgress(jobKey, { detail });
+    if (state.currentCourse?.id === cfg.courseId) {
+      renderCourseSequentialQueueBanner();
+    }
+  };
+
+  const controller = startJob(jobKey, `Coda: ${cfg.courseName.slice(0, 24)} (${cfg.lessons.length})`, {
+    onTick: updateQueueProgressUi,
+  });
+  updateQueueProgressUi();
+  toast(`Coda sequenziale avviata (${cfg.lessons.length} lezioni)`);
+
+  try {
+    for (let idx = 0; idx < cfg.lessons.length; idx++) {
+      if (controller.signal.aborted) {
+        queueState.aborted = true;
+        break;
+      }
+      const l = cfg.lessons[idx];
+      queueState.currentIndex = idx;
+      queueState.currentLesson = l;
+      queueState.phaseLabel = "Avvio";
+      queueState.metaDetail = "";
+      updateQueueProgressUi();
+
+      if (state.activeJobs.has(`theory:${l.id}`)) {
+        queueState.failedCount += 1;
+        queueState.failures.push({ lesson: l, error: "Generazione già in corso" });
+        toast(`Saltata ${l.title}: generazione già in corso`, "err");
+        if (!cfg.continueOnError) break;
+        continue;
+      }
+
+      const effectiveMode = cfg.mode === "auto" ? (l.has_content ? "improve" : "generate") : cfg.mode;
+      let accLen = 0;
+      let gotDelta = false;
+      let thinkingTokens = 0;
+      let lastUiAt = 0;
+
+      try {
+        await streamSSE(
+          `/api/lessons/${l.id}/generate`,
+          {
+            model: cfg.model,
+            mode: effectiveMode,
+            instructions: cfg.instructions,
+            expansion_level: cfg.expansion_level,
+          },
+          {
+            signal: controller.signal,
+            onEvent(ev) {
+              if (ev.type === "status") {
+                const msg = String(ev.message || "");
+                queueState.phaseLabel = gotDelta || msg.toLowerCase().includes("svg") ? "Riparazione SVG" : "Avvio";
+                updateQueueProgressUi();
+              } else if (ev.type === "progress") {
+                if (Number(ev.thinking_tokens) > 0) {
+                  thinkingTokens = Number(ev.thinking_tokens);
+                }
+                if (!gotDelta) {
+                  queueState.phaseLabel = ev.phase === "thinking" ? "Ragionamento" : "Elaborazione";
+                  queueState.metaDetail = thinkingTokens > 0 ? `${formatCompactCount(thinkingTokens)} tok` : "";
+                  updateQueueProgressUi();
+                }
+              } else if (ev.type === "delta") {
+                const firstDelta = !gotDelta;
+                gotDelta = true;
+                accLen += (ev.text || "").length;
+                queueState.phaseLabel = "Scrittura";
+                queueState.metaDetail = `${formatCompactCount(accLen)} car.`;
+                const now = performance.now();
+                if (firstDelta || now - lastUiAt >= 300) {
+                  lastUiAt = now;
+                  updateQueueProgressUi();
+                }
+              } else if (ev.type === "error") {
+                throw new Error(ev.message);
+              } else if (ev.type === "done") {
+                queueState.completedCount += 1;
+                const usedTok = Number(ev.usage?.total_tokens || 0);
+                if (usedTok > 0) queueState.totalTokens += usedTok;
+
+                if (ev.lesson) {
+                  const cached = state.lessonsByCourseCache.get(cfg.courseId);
+                  if (Array.isArray(cached)) {
+                    const pos = cached.findIndex((x) => x.id === l.id);
+                    if (pos !== -1) cached[pos] = ev.lesson;
+                  }
+                  if (state.currentCourse?.id === cfg.courseId && Array.isArray(state.lessons)) {
+                    const pos = state.lessons.findIndex((x) => x.id === l.id);
+                    if (pos !== -1) state.lessons[pos] = ev.lesson;
+                    if ($("view-course")?.classList.contains("active")) {
+                      renderCourseHome();
+                    }
+                  }
+                  if (isCurrentLesson(l.id)) {
+                    state.currentLessonDetail.lesson = ev.lesson;
+                    state.currentLessonDetail.missing_attachments = Array.isArray(ev.missing_attachments)
+                      ? ev.missing_attachments
+                      : [];
+                    renderLessonWorkspace();
+                  }
+                }
+                if (ev.notation_update?.updated && state.currentCourse?.id === cfg.courseId && ev.notation_update.notation_md) {
+                  state.currentCourse.notation_md = ev.notation_update.notation_md;
+                  state.currentCourse.notation_updated_at = ev.notation_update.notation_updated_at || "";
+                }
+              }
+            },
+          }
+        );
+      } catch (err) {
+        if (err.name === "AbortError" || controller.signal.aborted) {
+          queueState.aborted = true;
+          break;
+        }
+        queueState.failedCount += 1;
+        queueState.failures.push({ lesson: l, error: err.message });
+        toast(`Errore su "${l.title}": ${err.message}`, "err");
+        if (!cfg.continueOnError) break;
+      }
+    }
+  } finally {
+    queueState.running = false;
+    queueState.finishedAt = Date.now();
+    endJob(jobKey);
+    if (state.currentCourse?.id === cfg.courseId) {
+      renderCourseSequentialQueueBanner();
+    }
+    if (typeof refreshUsage === "function") {
+      refreshUsage();
+    }
+    const label = queueState.aborted ? "Coda sequenziale interrotta" : "Coda sequenziale completata";
+    const kind = queueState.failedCount > 0 ? "err" : "ok";
+    toast(
+      `${label}: ${queueState.completedCount}/${queueState.total} riuscite` +
+        (queueState.failedCount > 0 ? `, ${queueState.failedCount} errori` : ""),
+      kind
+    );
   }
 }
 
@@ -3804,6 +4246,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btn-new-lesson").onclick = openNewLessonModal;
   $("btn-realign-course").onclick = openRealignCourseModal;
   $("btn-course-notation").onclick = openCourseNotationModal;
+  if ($("btn-sequential-queue")) {
+    $("btn-sequential-queue").onclick = openSequentialQueueModal;
+  }
   $("btn-propose-syllabus").onclick = openProposeSyllabusModal;
   $("btn-sync-course").onclick = async () => {
     if (!state.currentCourse?.obsidian_folder) return;
