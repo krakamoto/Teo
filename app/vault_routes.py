@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from . import config, vault_maintenance
+from . import config, sync_client, vault_maintenance
 from .db import get_db, get_setting
 
 router = APIRouter()
@@ -85,7 +85,7 @@ def api_vault_renumber(payload: RenumberRequest):
     with get_db() as conn:
         root = _get_vault_root(conn)
         try:
-            return vault_maintenance.renumber_notes(
+            res = vault_maintenance.renumber_notes(
                 root,
                 folder=payload.folder.strip(),
                 dry_run=payload.dry_run,
@@ -93,6 +93,9 @@ def api_vault_renumber(payload: RenumberRequest):
             )
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not payload.dry_run and res.get("updated_db_lessons", 0) > 0:
+        sync_client.schedule_push()
+    return res
 
 
 @router.get("/api/vault/webdav-status")

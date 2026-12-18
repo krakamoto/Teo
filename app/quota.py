@@ -89,15 +89,17 @@ def _capture_statusline_blocking(timeout: float = 30.0) -> dict[str, Any]:
         pass
     cmd = f"cat > {shlex.quote(str(tmp_file))}; echo Teo"
     settings = json.dumps({"statusLine": {"type": "command", "command": cmd}})
+    agy_bin = _agy_bin()
+    data_dir_str = str(DATA_DIR)
 
     pid, fd = pty.fork()
-    if pid == 0:  # child: become the interactive CLI
+    if pid == 0:  # child: minimal pre-resolved exec
         os.environ["TERM"] = "xterm-256color"
         os.environ.setdefault("COLUMNS", "100")
         os.environ.setdefault("LINES", "30")
         try:
-            os.chdir(str(DATA_DIR))
-            os.execvp(_agy_bin(), [_agy_bin(), "--settings", settings])
+            os.chdir(data_dir_str)
+            os.execvp(agy_bin, [agy_bin, "--settings", settings])
         finally:
             os._exit(127)
 
@@ -296,8 +298,9 @@ def _recent_rate_per_hour(key: str, reset_time: str, now: datetime, lookback_min
     pts = []
     for r in rows:
         rt = _parse_utc(r["reset_time"])
-        if target and rt and abs((rt - target).total_seconds()) <= 180:
-            pts.append((_parse_utc(r["ts"]), float(r["remaining_fraction"])))
+        ts_dt = _parse_utc(r["ts"])
+        if target and rt and ts_dt and abs((rt - target).total_seconds()) <= 180:
+            pts.append((ts_dt, float(r["remaining_fraction"])))
     if len(pts) < 2:
         return None
     span_h = (pts[-1][0] - pts[0][0]).total_seconds() / 3600.0

@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+import shutil
 import time
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,6 +21,7 @@ from . import (
     agy_client,
     auth,
     capture_routes,
+    exam_routes,
     notation,
     obsidian,
     pdf_utils,
@@ -63,15 +66,20 @@ async def lifespan(_: FastAPI):
     ensure_dirs()
     init_db()
     _init_sync_settings()
+    sync_client.set_event_loop(asyncio.get_running_loop())
     quota_task = asyncio.create_task(quota.background_loop())
     sync_task = asyncio.create_task(_startup_sync())
     sync_loop_task = asyncio.create_task(sync_client.background_sync_loop())
     vision_pipeline.capture_worker.start()
     yield
     await vision_pipeline.capture_worker.stop()
-    quota_task.cancel()
-    sync_task.cancel()
-    sync_loop_task.cancel()
+    sync_client.set_event_loop(None)
+    tasks = [quota_task, sync_task, sync_loop_task]
+    if quota._pending_task and not quota._pending_task.done():
+        tasks.append(quota._pending_task)
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _init_sync_settings() -> None:
@@ -168,6 +176,7 @@ app.add_middleware(auth.SecurityHeadersMiddleware)
 app.include_router(auth.router)
 app.include_router(sync_routes.router)
 app.include_router(capture_routes.router)
+app.include_router(exam_routes.router)
 app.include_router(vault_routes.router)
 app.include_router(webdav.router)
 app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -185,6 +194,7 @@ class SettingsUpdate(BaseModel):
     chat_model: str | None = None
     quiz_model: str | None = None
     quiz_ask_model: str | None = None
+    exam_model: str | None = None
     fast_model: str | None = None
     vision_model: str | None = None
     theory_expansion: str | None = None
@@ -390,12 +400,13 @@ def _resolve_source_path(
             if not resolved.is_relative_to(u_root):
                 raise ValueError("Percorso upload non valido")
             return resolved
-        if candidate.is_file():
-            return candidate
+        resolved_cand = candidate.resolve()
+        if resolved_cand.is_relative_to(u_root):
+            return resolved_cand
         fallback = (u_root / candidate.name).resolve()
         if fallback.is_relative_to(u_root) and fallback.is_file():
             return fallback
-        return candidate
+        raise ValueError("Percorso upload fuori dalla cartella consentita")
 
     if source_type == "pdf_local":
         candidate = Path(raw).expanduser()
@@ -407,7 +418,12 @@ def _resolve_source_path(
             if not resolved.is_relative_to(m_root):
                 raise ValueError("Percorso materiali non valido")
             return resolved
-        return candidate
+        resolved_cand = candidate.resolve()
+        if materials_root is not None:
+            m_root = materials_root.resolve()
+            if not resolved_cand.is_relative_to(m_root):
+                raise ValueError("Percorso PDF locale fuori dalla cartella Materiali configurata")
+        return resolved_cand
 
     return Path(raw).expanduser()
 
@@ -702,6 +718,7 @@ def serve_index():
     html = index_path.read_text(encoding="utf-8")
     html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={ver}"')
     html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={ver}"')
+    html = html.replace('src="/static/exam.js"', f'src="/static/exam.js?v={ver}"')
     html = html.replace('href="/static/teo-icon.svg"', f'href="/static/teo-icon.svg?v={ver}"')
     html = html.replace('src="/static/teo-icon.svg"', f'src="/static/teo-icon.svg?v={ver}"')
     return HTMLResponse(content=html, headers=NO_CACHE_HEADERS)
@@ -785,6 +802,8 @@ async def api_update_settings(payload: SettingsUpdate):
                 updates.append(("fast_model", quiz_model_val))
         if payload.quiz_ask_model is not None:
             updates.append(("quiz_ask_model", payload.quiz_ask_model.strip()))
+        if payload.exam_model is not None:
+            updates.append(("exam_model", payload.exam_model.strip()))
         if payload.fast_model is not None:
             updates.append(("fast_model", payload.fast_model.strip()))
         if payload.vision_model is not None:
@@ -809,14 +828,25 @@ async def api_update_settings(payload: SettingsUpdate):
             updates.append(("auto_save_capture", cap_val))
         if payload.sync_enabled is not None:
             updates.append(("sync_enabled", payload.sync_enabled.strip().lower()))
+        sync_creds_changed = False
         if payload.sync_server_url is not None:
-            updates.append(("sync_server_url", payload.sync_server_url.strip().rstrip("/")))
+            clean_url = payload.sync_server_url.strip().rstrip("/")
+            if clean_url:
+                parsed = urllib.parse.urlparse(clean_url)
+                if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="URL server sync non valido (usa http:// o https://)",
+                    )
+            updates.append(("sync_server_url", clean_url))
+            sync_creds_changed = True
         if payload.sync_fallback_rclone is not None:
             updates.append(("sync_fallback_rclone", payload.sync_fallback_rclone.strip().rstrip("/")))
         if payload.sync_token is not None:
             tok_val = payload.sync_token.strip()
             if tok_val and "***" not in tok_val:
                 updates.append(("sync_token", tok_val))
+                sync_creds_changed = True
 
         for key, value in updates:
             if _update_setting_if_changed(conn, key, value) and is_syncable_setting(key):
@@ -824,6 +854,8 @@ async def api_update_settings(payload: SettingsUpdate):
 
         raw_settings = get_all_settings(conn)
 
+    if sync_creds_changed:
+        sync_client.reset_auth_pause()
     if syncable_changed:
         sync_client.schedule_push()
 
@@ -849,6 +881,7 @@ def api_quota():
         chat_model = get_setting(conn, "chat_model") or theory_model
         quiz_model = get_setting(conn, "quiz_model") or get_setting(conn, "fast_model", DEFAULT_FAST_MODEL)
         quiz_ask_model = get_setting(conn, "quiz_ask_model") or chat_model
+        exam_model = get_setting(conn, "exam_model") or theory_model
         vision_model = get_setting(conn, "vision_model", DEFAULT_VISION_MODEL) or DEFAULT_VISION_MODEL
     report = quota.build_quota_report()
     report["teo_pools"] = {
@@ -856,6 +889,7 @@ def api_quota():
         "chat": quota.model_pool(chat_model),
         "quiz": quota.model_pool(quiz_model),
         "quiz_ask": quota.model_pool(quiz_ask_model),
+        "exam": quota.model_pool(exam_model),
         "vision": quota.model_pool(vision_model),
     }
     return report
@@ -941,25 +975,37 @@ def api_vault_asset(filename: str = Query(...), course_folder: str = ""):
 @app.get("/api/courses")
 def api_list_courses():
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM courses ORDER BY created_at DESC, id DESC").fetchall()
-        result = []
-        for row in rows:
-            c = dict(row)
-            cid = c["id"]
-            c["total_lessons"] = conn.execute(
-                "SELECT COUNT(*) AS c FROM lessons WHERE course_id = ?", (cid,)
-            ).fetchone()["c"]
-            c["completed_lessons"] = conn.execute(
-                "SELECT COUNT(*) AS c FROM lessons WHERE course_id = ? AND status = 'completata'",
-                (cid,),
-            ).fetchone()["c"]
-            c["pending_doubts"] = conn.execute(
-                "SELECT COUNT(*) AS c FROM lesson_doubts d JOIN lessons l ON l.id = d.lesson_id "
-                "WHERE l.course_id = ? AND d.integrated = 0",
-                (cid,),
-            ).fetchone()["c"]
-            result.append(c)
-    return {"courses": result}
+        rows = conn.execute(
+            """
+            SELECT c.*,
+                   COALESCE(ls.total_lessons, 0) AS total_lessons,
+                   COALESCE(ls.completed_lessons, 0) AS completed_lessons,
+                   COALESCE(db.pending_doubts, 0) AS pending_doubts,
+                   COALESCE(eb.exam_items_count, 0) AS exam_items_count
+            FROM courses c
+            LEFT JOIN (
+                SELECT course_id,
+                       COUNT(*) AS total_lessons,
+                       SUM(CASE WHEN status = 'completata' THEN 1 ELSE 0 END) AS completed_lessons
+                FROM lessons
+                GROUP BY course_id
+            ) ls ON ls.course_id = c.id
+            LEFT JOIN (
+                SELECT l.course_id, COUNT(*) AS pending_doubts
+                FROM lesson_doubts d
+                JOIN lessons l ON l.id = d.lesson_id
+                WHERE d.integrated = 0
+                GROUP BY l.course_id
+            ) db ON db.course_id = c.id
+            LEFT JOIN (
+                SELECT course_id, COUNT(*) AS exam_items_count
+                FROM exam_bank_items
+                GROUP BY course_id
+            ) eb ON eb.course_id = c.id
+            ORDER BY c.created_at DESC, c.id DESC
+            """
+        ).fetchall()
+    return {"courses": [dict(r) for r in rows]}
 
 
 @app.post("/api/courses")
@@ -979,10 +1025,30 @@ def api_create_course(payload: CourseCreate):
 
 @app.delete("/api/courses/{course_id}")
 def api_delete_course(course_id: str):
+    upload_paths_to_unlink: list[Path] = []
+    u_root = UPLOADS_DIR.resolve()
     with get_db() as conn:
         _get_course_or_404(conn, course_id)
+        src_rows = conn.execute(
+            "SELECT s.source_type, s.path FROM lesson_sources s "
+            "JOIN lessons l ON l.id = s.lesson_id "
+            "WHERE l.course_id = ? AND s.source_type IN ('pdf_upload', 'image_upload')",
+            (course_id,),
+        ).fetchall()
+        for sr in src_rows:
+            try:
+                p = _resolve_source_path(sr["source_type"], sr["path"])
+                if p.resolve().is_relative_to(u_root):
+                    upload_paths_to_unlink.append(p)
+            except ValueError:
+                pass
         record_deletion_cascade(conn, "courses", course_id)
         conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+    for p in upload_paths_to_unlink:
+        p.unlink(missing_ok=True)
+    exams_dir = (u_root / "exams" / course_id).resolve()
+    if exams_dir.is_relative_to(u_root) and exams_dir.is_dir():
+        shutil.rmtree(exams_dir, ignore_errors=True)
     sync_client.schedule_push()
     return {"deleted": True}
 
@@ -1064,6 +1130,8 @@ def api_import_obsidian_course(payload: ObsidianImportRequest):
                 imported_count += 1
 
         course = _get_course_or_404(conn, course_id)
+    if imported_count > 0 or updated_count > 0:
+        sync_client.schedule_push()
     return {
         "course": course,
         "imported_count": imported_count,
@@ -1095,14 +1163,63 @@ def api_list_lessons(course_id: str):
         root = _vault_root(conn)
         vault_exists = root.is_dir()
         rows = conn.execute(
-            "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
+            """
+            SELECT l.id, l.course_id, l.position, l.number_prefix, l.title, l.status,
+                   l.obsidian_rel_path, l.created_at, l.updated_at,
+                   CASE WHEN LENGTH(TRIM(COALESCE(l.content_md, ''))) > 0 THEN 1 ELSE 0 END AS has_content,
+                   COALESCE(src.c, 0) AS sources_count,
+                   COALESCE(dbt.pending_c, 0) AS pending_doubts_count,
+                   COALESCE(dbt.total_c, 0) AS total_doubts_count,
+                   COALESCE(qz.c, 0) AS quizzes_count
+            FROM lessons l
+            LEFT JOIN (
+                SELECT lesson_id, COUNT(*) AS c FROM lesson_sources GROUP BY lesson_id
+            ) src ON src.lesson_id = l.id
+            LEFT JOIN (
+                SELECT lesson_id,
+                       SUM(CASE WHEN integrated = 0 THEN 1 ELSE 0 END) AS pending_c,
+                       COUNT(*) AS total_c
+                FROM lesson_doubts
+                GROUP BY lesson_id
+            ) dbt ON dbt.lesson_id = l.id
+            LEFT JOIN (
+                SELECT lesson_id, COUNT(*) AS c FROM quizzes GROUP BY lesson_id
+            ) qz ON qz.lesson_id = l.id
+            WHERE l.course_id = ?
+            ORDER BY l.position ASC, l.created_at ASC, l.id ASC
+            """,
             (course_id,),
         ).fetchall()
+        attempt_rows = conn.execute(
+            """
+            SELECT qa.lesson_id, qa.score, qa.total, qa.created_at, qa.id
+            FROM quiz_attempts qa
+            JOIN lessons l ON l.id = qa.lesson_id
+            WHERE l.course_id = ?
+            ORDER BY qa.lesson_id ASC,
+                     CAST(qa.score AS REAL) / CASE WHEN qa.total > 0 THEN qa.total ELSE 1 END DESC,
+                     qa.created_at DESC,
+                     qa.id DESC
+            """,
+            (course_id,),
+        ).fetchall()
+        best_by_lesson: dict[str, dict[str, Any]] = {}
+        for ar in attempt_rows:
+            lid = ar["lesson_id"]
+            if lid not in best_by_lesson:
+                best_by_lesson[lid] = {
+                    "score": ar["score"],
+                    "total": ar["total"],
+                    "created_at": ar["created_at"],
+                }
+
         lessons: list[dict[str, Any]] = []
         missing_count = 0
         misaligned_count = 0
         for idx, r in enumerate(rows, start=1):
-            summary = _format_lesson_summary(conn, dict(r))
+            summary = dict(r)
+            summary["has_content"] = bool(summary.get("has_content"))
+            summary["best_quiz"] = best_by_lesson.get(summary["id"])
             missing = _is_obsidian_note_missing(root, vault_exists, summary.get("obsidian_rel_path"))
             summary["obsidian_missing"] = missing
             if missing:
@@ -1196,6 +1313,7 @@ def api_update_course_notation(course_id: str, payload: CourseNotationUpdate):
                 )
             except Exception as exc:
                 obs_res = {"error": str(exc)}
+    sync_client.schedule_push()
     return {
         "course_id": course_id,
         "notation_md": body_clean,
@@ -1322,6 +1440,7 @@ async def api_generate_course_notation(course_id: str, payload: CourseNotationGe
         return ts, obs_res
 
     ts, obs_res = await asyncio.to_thread(_save_generated)
+    sync_client.schedule_push()
     return {
         "course_id": course_id,
         "notation_md": clean_body,
@@ -1473,6 +1592,8 @@ def api_delete_lesson(
     delete_obsidian_file: bool = False,
     renumber: bool = False,
 ):
+    upload_paths_to_unlink: list[Path] = []
+    u_root = UPLOADS_DIR.resolve()
     with get_db() as conn:
         lesson = _get_lesson_or_404(conn, lesson_id)
         course = _get_course_or_404(conn, lesson["course_id"])
@@ -1485,6 +1606,18 @@ def api_delete_lesson(
         trash_res = None
         if delete_obsidian_file and had_existing_file:
             trash_res = obsidian.trash_vault_file(root, rel)
+
+        src_rows = conn.execute(
+            "SELECT source_type, path FROM lesson_sources WHERE lesson_id = ? AND source_type IN ('pdf_upload', 'image_upload')",
+            (lesson_id,),
+        ).fetchall()
+        for sr in src_rows:
+            try:
+                p = _resolve_source_path(sr["source_type"], sr["path"])
+                if p.resolve().is_relative_to(u_root):
+                    upload_paths_to_unlink.append(p)
+            except ValueError:
+                pass
 
         record_deletion_cascade(conn, "lessons", lesson_id)
         conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
@@ -1500,6 +1633,8 @@ def api_delete_lesson(
                 remove_missing=False,
                 rename_obsidian=can_rename_obsidian,
             )
+    for p in upload_paths_to_unlink:
+        p.unlink(missing_ok=True)
     sync_client.schedule_push()
     return {
         "deleted": True,
@@ -1549,6 +1684,15 @@ def api_reorder_lessons(course_id: str, payload: ReorderRequest):
 @app.post("/api/pdf/info")
 def api_pdf_info(payload: PdfInfoRequest):
     p = Path(payload.path).expanduser()
+    if p.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Specifica un file con estensione .pdf")
+    with get_db() as conn:
+        mat_root = _materials_root(conn)
+    if mat_root is not None:
+        resolved = p.resolve()
+        u_root = UPLOADS_DIR.resolve()
+        if not resolved.is_relative_to(mat_root) and not resolved.is_relative_to(u_root):
+            raise HTTPException(status_code=400, detail="Percorso PDF fuori dalla cartella Materiali configurata")
     if not p.is_file():
         return {"exists": False, "pages": None, "name": p.name}
     pages = pdf_utils.get_pdf_page_count(str(p))
@@ -1569,17 +1713,21 @@ async def api_upload_source_pdf(
     is_image = ext in vision_pipeline.IMAGE_EXTENSIONS
     if not is_pdf and not is_image:
         raise HTTPException(status_code=400, detail="Formato non supportato: carica un PDF o un'immagine")
-    with get_db() as conn:
-        _get_lesson_or_404(conn, lesson_id)
+    def _check_lesson_sync():
+        with get_db() as conn:
+            _get_lesson_or_404(conn, lesson_id)
+        ensure_dirs()
 
-    ensure_dirs()
-    safe_name = obsidian.sanitize_filename(Path(file.filename).stem) + ext
+    await asyncio.to_thread(_check_lesson_sync)
+
+    safe_name = obsidian.sanitize_filename(Path(file.filename).stem)[:80] + ext
     dest = UPLOADS_DIR / f"lesson_{lesson_id[:8]}_{uuid.uuid4().hex[:8]}_{safe_name}"
     limit_mb = int(MAX_UPLOAD_MB)
     max_bytes = limit_mb * 1024 * 1024 if limit_mb > 0 else None
     total = 0
     try:
-        with dest.open("wb") as out_fh:
+        out_fh = await asyncio.to_thread(dest.open, "wb")
+        try:
             while True:
                 chunk = await file.read(1024 * 1024)
                 if not chunk:
@@ -1590,7 +1738,9 @@ async def api_upload_source_pdf(
                         status_code=413,
                         detail=f"Il file supera il limite di {limit_mb} MB.",
                     )
-                out_fh.write(chunk)
+                await asyncio.to_thread(out_fh.write, chunk)
+        finally:
+            await asyncio.to_thread(out_fh.close)
         if total == 0:
             raise HTTPException(status_code=400, detail="Il file caricato è vuoto")
     except Exception:
@@ -1603,15 +1753,21 @@ async def api_upload_source_pdf(
 
     source_type = "pdf_upload" if is_pdf else "image_upload"
     stored_path = _store_source_path(source_type, dest)
-    with get_db() as conn:
-        sid = new_id()
-        conn.execute(
-            "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, page_start, page_end, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (sid, lesson_id, source_type, file.filename, stored_path, page_start if is_pdf else None, page_end if is_pdf else None, now_iso()),
-        )
-        src = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
-    pages = pdf_utils.get_pdf_page_count(str(dest)) if is_pdf else None
+
+    def _save_source_db():
+        with get_db() as conn:
+            sid = new_id()
+            ts = now_iso()
+            conn.execute(
+                "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, page_start, page_end, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (sid, lesson_id, source_type, file.filename, stored_path, page_start if is_pdf else None, page_end if is_pdf else None, ts, ts),
+            )
+            src_row = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (sid,)).fetchone())
+        pg_count = pdf_utils.get_pdf_page_count(str(dest)) if is_pdf else None
+        return src_row, pg_count
+
+    src, pages = await asyncio.to_thread(_save_source_db)
     sync_client.schedule_push()
     return {"source": src, "pages": pages}
 
@@ -1667,8 +1823,8 @@ async def api_extract_lesson_source(lesson_id: str, source_id: str):
 
     with get_db() as conn:
         conn.execute(
-            "UPDATE lesson_sources SET extracted_md = ? WHERE id = ?",
-            (extracted_md, source_id),
+            "UPDATE lesson_sources SET extracted_md = ?, updated_at = ? WHERE id = ?",
+            (extracted_md, now_iso(), source_id),
         )
         updated = dict(conn.execute("SELECT * FROM lesson_sources WHERE id = ?", (source_id,)).fetchone())
     sync_client.schedule_push()
@@ -1778,6 +1934,7 @@ def api_save_lesson_obsidian(lesson_id: str):
             res = _save_lesson_obsidian_sync(conn, lesson_id)
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+    sync_client.schedule_push()
     return res
 
 
@@ -1804,6 +1961,7 @@ def api_reload_lesson_obsidian(lesson_id: str):
             (note["body"], rel_path, clean_title, now_iso(), lesson_id),
         )
         updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
+    sync_client.schedule_push()
     return {"lesson": updated}
 
 
@@ -2110,9 +2268,14 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                     yield _sse({"type": "error", "message": ev["message"]})
                     return
                 elif ev["type"] == "done":
+                    raw_resp = (ev.get("response") or "").strip()
+                    if not raw_resp:
+                        yield _sse({"type": "error", "message": "Risposta vuota dal modello; la nota non è stata modificata."})
+                        return
                     body_clean, obs_res, updated, saved_attachments, notation_update = await asyncio.to_thread(
-                        _save_result, ev["response"].strip()
+                        _save_result, raw_resp
                     )
+                    sync_client.schedule_push()
                     missing_svgs = await asyncio.to_thread(
                         obsidian.find_missing_attachments,
                         root,
@@ -2185,6 +2348,7 @@ def api_clear_chat(lesson_id: str):
         for r in conn.execute("SELECT id FROM chat_messages WHERE lesson_id = ?", (lesson_id,)).fetchall():
             record_deletion(conn, "chat_messages", r["id"], ts)
         conn.execute("DELETE FROM chat_messages WHERE lesson_id = ?", (lesson_id,))
+    sync_client.schedule_push()
     return {"cleared": True}
 
 
@@ -2267,6 +2431,7 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
                     usage = ev.get("usage") or {}
                     total_tokens = int(usage.get("total_tokens") or 0)
                     assistant_id = await asyncio.to_thread(_save_reply, reply, total_tokens)
+                    sync_client.schedule_push()
                     yield _sse(
                         {
                             "type": "done",
@@ -2287,20 +2452,22 @@ def api_flag_chat_message(msg_id: str, payload: ChatFlagRequest):
         row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (msg_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Messaggio non trovato")
+        ts = now_iso()
         conn.execute(
-            "UPDATE chat_messages SET is_doubt = ? WHERE id = ?",
-            (1 if payload.is_doubt else 0, msg_id),
+            "UPDATE chat_messages SET is_doubt = ?, updated_at = ? WHERE id = ?",
+            (1 if payload.is_doubt else 0, ts, msg_id),
         )
         created_doubt = None
         if payload.is_doubt:
             topic = payload.topic.strip() or (row["content"][:80].replace("\n", " ") + "...")
             did = new_id()
             conn.execute(
-                "INSERT INTO lesson_doubts (id, lesson_id, topic, detail, source, integrated, created_at) "
-                "VALUES (?, ?, ?, ?, 'chat', 0, ?)",
-                (did, row["lesson_id"], topic, row["content"][:2000], now_iso()),
+                "INSERT INTO lesson_doubts (id, lesson_id, topic, detail, source, integrated, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'chat', 0, ?, ?)",
+                (did, row["lesson_id"], topic, row["content"][:2000], ts, ts),
             )
             created_doubt = dict(conn.execute("SELECT * FROM lesson_doubts WHERE id = ?", (did,)).fetchone())
+    sync_client.schedule_push()
     return {"is_doubt": payload.is_doubt, "doubt": created_doubt}
 
 
@@ -2397,6 +2564,8 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
         course_notation=course_notation,
     )
 
+    selected_doubt_ids = [d["id"] for d in doubts]
+
     def _save_integrated(new_md: str):
         _, body_clean = obsidian.parse_frontmatter(new_md)
         body_clean, saved_attachments = obsidian.extract_and_save_vault_attachments(
@@ -2411,15 +2580,18 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
             course_folder=course.get("obsidian_folder") or "",
         )
         obs_res = None
+        ts = now_iso()
         with get_db() as conn:
             conn.execute(
                 "UPDATE lessons SET content_md = ?, updated_at = ? WHERE id = ?",
-                (body_clean, now_iso(), lesson_id),
+                (body_clean, ts, lesson_id),
             )
-            conn.execute(
-                "UPDATE lesson_doubts SET integrated = 1 WHERE lesson_id = ?",
-                (lesson_id,),
-            )
+            if selected_doubt_ids:
+                placeholders = ",".join("?" for _ in selected_doubt_ids)
+                conn.execute(
+                    f"UPDATE lesson_doubts SET integrated = 1, updated_at = ? WHERE id IN ({placeholders})",
+                    (ts, *selected_doubt_ids),
+                )
             if payload.save_to_obsidian:
                 try:
                     obs_res = _save_lesson_obsidian_sync(conn, lesson_id)
@@ -2440,9 +2612,14 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
                     yield _sse({"type": "error", "message": ev["message"]})
                     return
                 elif ev["type"] == "done":
+                    raw_resp = (ev.get("response") or "").strip()
+                    if not raw_resp:
+                        yield _sse({"type": "error", "message": "Risposta vuota dal modello; la nota non è stata modificata."})
+                        return
                     body_clean, obs_res, updated, saved_attachments = await asyncio.to_thread(
-                        _save_integrated, ev["response"].strip()
+                        _save_integrated, raw_resp
                     )
+                    sync_client.schedule_push()
                     missing_svgs = await asyncio.to_thread(
                         obsidian.find_missing_attachments,
                         root,
@@ -2502,19 +2679,27 @@ def api_list_quizzes(lesson_id: str):
         qrows = conn.execute(
             "SELECT * FROM quizzes WHERE lesson_id = ? ORDER BY created_at DESC, id DESC", (lesson_id,)
         ).fetchall()
+        arows = conn.execute(
+            "SELECT id, quiz_id, score, total, answers_json, created_at FROM quiz_attempts "
+            "WHERE lesson_id = ? ORDER BY created_at DESC, id DESC",
+            (lesson_id,),
+        ).fetchall()
+        attempts_by_quiz: dict[str, list[dict[str, Any]]] = {}
+        for a in arows:
+            att = {
+                "id": a["id"],
+                "score": a["score"],
+                "total": a["total"],
+                "created_at": a["created_at"],
+                "answers": json.loads(a["answers_json"]),
+            }
+            attempts_by_quiz.setdefault(a["quiz_id"], []).append(att)
+
         quizzes = []
         for q in qrows:
             item = dict(q)
             item["questions"] = json.loads(item.pop("questions_json"))
-            attempts = []
-            for a in conn.execute(
-                "SELECT id, score, total, answers_json, created_at FROM quiz_attempts WHERE quiz_id = ? ORDER BY created_at DESC, id DESC",
-                (q["id"],),
-            ).fetchall():
-                att = dict(a)
-                att["answers"] = json.loads(att.pop("answers_json"))
-                attempts.append(att)
-            item["attempts"] = attempts
+            item["attempts"] = attempts_by_quiz.get(q["id"], [])
             quizzes.append(item)
     return {"quizzes": quizzes}
 
@@ -2569,7 +2754,7 @@ async def api_generate_quiz(lesson_id: str, payload: QuizGenerateRequest):
             purpose="quiz",
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Errore generazione quiz: {exc}")
+        raise HTTPException(status_code=500, detail=f"Errore generazione quiz: {exc or type(exc).__name__}")
 
     questions = quiz_data.get("questions") if isinstance(quiz_data, dict) else None
     if not isinstance(questions, list) or not questions:
@@ -2739,6 +2924,7 @@ async def api_ask_quiz_followup(quiz_id: str, payload: QuizAskRequest):
                     usage = ev.get("usage") or {}
                     total_tokens = int(usage.get("total_tokens") or 0)
                     assistant_id = await asyncio.to_thread(_save_reply, reply, total_tokens)
+                    sync_client.schedule_push()
                     yield _sse(
                         {
                             "type": "done",
@@ -2766,6 +2952,15 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
                 raise HTTPException(status_code=400, detail="Inserisci il testo del registro lezioni o carica un file .txt")
         elif payload.source_type == "text_local":
             txt_path = Path(payload.path).expanduser()
+            if txt_path.suffix.lower() not in (".txt", ".md", ".csv", ".log"):
+                raise HTTPException(status_code=400, detail="Formato file di testo non supportato (usa .txt, .md, .csv)")
+            with get_db() as conn_m:
+                mat_root = _materials_root(conn_m)
+            if mat_root is not None:
+                resolved_txt = txt_path.resolve()
+                vault_resolved = root.expanduser().resolve()
+                if not resolved_txt.is_relative_to(mat_root) and not resolved_txt.is_relative_to(vault_resolved):
+                    raise HTTPException(status_code=400, detail="Percorso file fuori dalle cartelle Materiali o Vault")
             if not txt_path.is_file():
                 raise HTTPException(status_code=404, detail=f"File di testo non trovato: {payload.path}")
             src_text = txt_path.read_text(encoding="utf-8", errors="replace").strip()[:65000]
@@ -2778,14 +2973,20 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
                 resolved_pdf = _resolve_source_path("pdf_local", payload.path, mat_root)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
-            src_text = pdf_utils.extract_pdf_text(
-                str(resolved_pdf),
-                page_start=payload.page_start,
-                page_end=payload.page_end,
-                max_chars=65000,
-            )
+            try:
+                src_text = pdf_utils.extract_pdf_text(
+                    str(resolved_pdf),
+                    page_start=payload.page_start,
+                    page_end=payload.page_end,
+                    max_chars=65000,
+                )
+            except (FileNotFoundError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         elif payload.source_type == "obsidian_note":
-            src_text = obsidian.read_vault_note(root, payload.path)["body"][:65000]
+            try:
+                src_text = obsidian.read_vault_note(root, payload.path)["body"][:65000]
+            except (FileNotFoundError, ValueError) as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
         else:
             raise HTTPException(status_code=400, detail="Tipo di fonte non supportato")
         return course, root, model, src_text
@@ -2801,7 +3002,7 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
             purpose="scaletta",
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Errore generazione scaletta: {exc}")
+        raise HTTPException(status_code=500, detail=f"Errore generazione scaletta: {exc or type(exc).__name__}")
 
     proposed = data.get("lessons") if isinstance(data, dict) else []
     if isinstance(proposed, list):
@@ -2824,6 +3025,8 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
                 ).fetchone()["m"]
                 pos = int(max_pos) + 1
                 for item in proposed:
+                    if not isinstance(item, dict):
+                        continue
                     title = obsidian.sanitize_obsidian_title(str(item.get("title") or ""), fallback="")
                     raw_prefix = str(item.get("number_prefix") or "").strip()
                     prefix = (
@@ -2861,6 +3064,8 @@ async def api_propose_syllabus(course_id: str, payload: ProposeSyllabusRequest):
         return created
 
     created_lessons = await asyncio.to_thread(_create_lessons)
+    if created_lessons:
+        sync_client.schedule_push()
     return {"lessons": proposed, "created_count": len(created_lessons), "usage": usage}
 
 

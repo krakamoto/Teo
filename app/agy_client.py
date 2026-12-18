@@ -48,12 +48,18 @@ def get_agy_bin() -> str:
 
 
 def truncate_prompt_bytes(prompt: str, max_bytes: int = 112000) -> str:
-    """Keep CLI prompt argument safely below Linux MAX_ARG_STRLEN (128 KiB)."""
+    """Keep CLI prompt argument safely below Linux MAX_ARG_STRLEN (128 KiB), preserving head and tail."""
     encoded = prompt.encode("utf-8")
     if len(encoded) <= max_bytes:
         return prompt
-    clipped = encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return clipped + "\n\n[Nota: alcune parti delle fonti sono state troncate per il limite di lunghezza del comando.]"
+    notice = "\n\n[... parte centrale delle fonti troncata per limite di lunghezza del comando ...]\n\n"
+    notice_bytes = len(notice.encode("utf-8"))
+    budget = max(512, max_bytes - notice_bytes)
+    head_bytes = int(budget * 0.72)
+    tail_bytes = budget - head_bytes
+    head = encoded[:head_bytes].decode("utf-8", errors="ignore")
+    tail = encoded[-tail_bytes:].decode("utf-8", errors="ignore") if tail_bytes > 0 else ""
+    return head + notice + tail
 
 
 async def list_models(force: bool = False) -> list[dict[str, str]]:
@@ -298,7 +304,7 @@ async def stream_prompt(
                 duration_seconds = float(res.get("duration_seconds") or 0.0)
                 status = res.get("status") or "SUCCESS"
                 if status != "SUCCESS":
-                    record_usage(final_usage, model=model, purpose=purpose)
+                    await asyncio.to_thread(record_usage, final_usage, model=model, purpose=purpose)
                     yield {
                         "type": "error",
                         "message": res.get("error") or f"Esecuzione terminata con stato: {status}",
@@ -326,7 +332,7 @@ async def stream_prompt(
             yield {"type": "error", "message": err_msg}
             return
 
-        record_usage(final_usage, model=model, purpose=purpose)
+        await asyncio.to_thread(record_usage, final_usage, model=model, purpose=purpose)
         _schedule_quota_refresh()
         text_out = final_response or "".join(full_chunks)
         yield {
@@ -412,6 +418,11 @@ async def run_prompt_json(
     ])
 
     effective_timeout = float(timeout) if has_timeout else 240.0
+    if not has_timeout:
+        # Ensure agy CLI has the same ceiling as Python wait_for
+        idx_p = cmd.index("-p")
+        cmd[idx_p:idx_p] = ["--print-timeout", f"{max(1, int(math.ceil(effective_timeout)))}s"]
+
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=cwd,
@@ -429,19 +440,32 @@ async def run_prompt_json(
     stdout_str = stdout_bytes.decode("utf-8", errors="replace").strip()
     stderr_str = stderr_bytes.decode("utf-8", errors="replace").strip()
 
+    def _parse_outer_payload(outer_obj: dict[str, Any]) -> Any:
+        so = outer_obj.get("structured_output")
+        if isinstance(so, (dict, list)) and so:
+            return so
+        resp = outer_obj.get("response")
+        if isinstance(resp, str) and resp.strip():
+            return _extract_json_from_text(resp)
+        if so is not None:
+            return so
+        return outer_obj
+
     if proc.returncode != 0:
         if stdout_str:
             try:
                 outer = _extract_json_from_text(stdout_str)
-                if isinstance(outer, dict) and ("response" in outer or "structured_output" in outer):
-                    usage = outer.get("usage") or {}
-                    record_usage(usage, model=model, purpose=purpose)
-                    _schedule_quota_refresh()
-                    if "response" in outer and isinstance(outer["response"], str):
-                        payload = _extract_json_from_text(outer["response"])
-                        return payload, usage
-                    if "structured_output" in outer and isinstance(outer["structured_output"], dict):
-                        return outer["structured_output"], usage
+                if isinstance(outer, dict):
+                    status = outer.get("status")
+                    if status and status != "SUCCESS":
+                        raise RuntimeError(outer.get("error") or f"Esecuzione terminata con stato: {status}")
+                    if "response" in outer or "structured_output" in outer:
+                        usage = outer.get("usage") or {}
+                        await asyncio.to_thread(record_usage, usage, model=model, purpose=purpose)
+                        _schedule_quota_refresh()
+                        return _parse_outer_payload(outer), usage
+            except RuntimeError:
+                raise
             except Exception:
                 pass
         raise RuntimeError(stderr_str or stdout_str or f"agy json mode exit code {proc.returncode}")
@@ -449,12 +473,14 @@ async def run_prompt_json(
     outer = _extract_json_from_text(stdout_str)
     usage = {}
     if isinstance(outer, dict):
+        status = outer.get("status")
+        if status and status != "SUCCESS":
+            usage = outer.get("usage") or {}
+            await asyncio.to_thread(record_usage, usage, model=model, purpose=purpose)
+            raise RuntimeError(outer.get("error") or f"Esecuzione terminata con stato: {status}")
         usage = outer.get("usage") or {}
-        record_usage(usage, model=model, purpose=purpose)
+        await asyncio.to_thread(record_usage, usage, model=model, purpose=purpose)
         _schedule_quota_refresh()
-        if "response" in outer and isinstance(outer["response"], str):
-            payload = _extract_json_from_text(outer["response"])
-            return payload, usage
-        if "structured_output" in outer and isinstance(outer["structured_output"], dict):
-            return outer["structured_output"], usage
+        if "response" in outer or "structured_output" in outer:
+            return _parse_outer_payload(outer), usage
     return outer, usage

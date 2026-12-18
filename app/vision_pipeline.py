@@ -11,12 +11,16 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 from . import agy_client, config, figures, image_optimizer, notation, obsidian, pdf_utils, sync_client, vault_maintenance
 from .db import get_db, get_setting, new_id, now_iso
 
 logger = logging.getLogger("teo.vision")
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif"}
+_BASE_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+_HEIF_EXTS = {ext for ext in (".heic", ".heif") if ext in Image.registered_extensions()}
+IMAGE_EXTENSIONS = _BASE_IMAGE_EXTENSIONS | _HEIF_EXTS
 
 CAPTURE_VISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -480,7 +484,8 @@ async def extract_source_vision_markdown(
         digital_blocks: list[str] = []
 
         if source_type in ("pdf_upload", "pdf_local"):
-            pdf_res = pdf_utils.prepare_pdf_hybrid(
+            pdf_res = await asyncio.to_thread(
+                pdf_utils.prepare_pdf_hybrid,
                 source_path,
                 prep_dir,
                 page_start=page_start,
@@ -493,7 +498,9 @@ async def extract_source_vision_markdown(
                     digital_blocks.append(f"[Pag. {pg['pageNumber']}]\n{pg['text']}")
         else:
             opt_path = prep_dir / "source_0000.jpg"
-            opt_meta = image_optimizer.prepare_image_for_vision(source_path, opt_path)
+            opt_meta = await asyncio.to_thread(
+                image_optimizer.prepare_image_for_vision, source_path, opt_path
+            )
             image_entries.append(
                 {
                     "imageIndex": 0,
@@ -531,7 +538,8 @@ async def extract_source_vision_markdown(
         for idx, n in enumerate(notes, start=1):
             md = str(n.get("markdown") or "").strip()
             if attachments_dir is not None and n.get("figures"):
-                cropped = figures.extract_and_save_figures(
+                cropped = await asyncio.to_thread(
+                    figures.extract_and_save_figures,
                     n.get("figures") or [],
                     src_imgs,
                     attachments_dir.parent,

@@ -16,6 +16,7 @@ const state = {
   courseLoadSeq: 0,
   lessonLoadSeq: 0,
   currentTab: "theory",
+  currentCourseTab: "lessons",
   lastSettingsSyncAt: 0,
   lessonsByCourseCache: new Map(),
   courseAlignment: null,
@@ -283,12 +284,16 @@ async function api(url, opts = {}) {
 }
 
 async function streamSSE(url, bodyObj, handlers) {
-  const res = await fetch(url, {
+  const isFormData = typeof FormData !== "undefined" && bodyObj instanceof FormData;
+  const fetchOpts = {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(bodyObj),
+    body: isFormData ? bodyObj : JSON.stringify(bodyObj),
     signal: handlers.signal,
-  });
+  };
+  if (!isFormData) {
+    fetchOpts.headers = { "Content-Type": "application/json" };
+  }
+  const res = await fetch(url, fetchOpts);
   if (!res.ok) {
     const errText = await res.text();
     let msg = errText;
@@ -301,28 +306,53 @@ async function streamSSE(url, bodyObj, handlers) {
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() || "";
-    for (const part of parts) {
-      const lines = part.split("\n");
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        let ev = null;
-        try {
-          ev = JSON.parse(line.slice(6));
-        } catch {
-          continue;
-        }
-        handlers.onEvent?.(ev);
+  const processFrame = (part) => {
+    const lines = part.split("\n");
+    const dataLines = [];
+    for (const line of lines) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(line.startsWith("data: ") ? 6 : 5));
       }
     }
+    if (dataLines.length === 0) return;
+    let ev = null;
+    try {
+      ev = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    handlers.onEvent?.(ev);
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+      for (const part of parts) {
+        if (part.trim()) processFrame(part);
+      }
+    }
+    if (buffer.trim()) {
+      for (const part of buffer.replace(/\r\n/g, "\n").split("\n\n")) {
+        if (part.trim()) processFrame(part);
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {}
+    try {
+      reader.releaseLock();
+    } catch {}
+    scheduleUsageRefresh();
+    scheduleSyncStatusRefresh();
   }
-  scheduleUsageRefresh();
-  scheduleSyncStatusRefresh();
 }
 
 function toast(msg, kind = "ok") {
@@ -378,23 +408,62 @@ function sanitizeRenderedHtml(html) {
     .replace(/\bhref\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'href="#"');
 }
 
+const _katexCache = new Map();
+const _KATEX_CACHE_MAX = 1500;
+
+function _renderKatexCached(tex, displayMode) {
+  const cleanTex = String(tex || "").trim();
+  const key = `${displayMode ? "D" : "I"}:${cleanTex}`;
+  if (_katexCache.has(key)) {
+    const cached = _katexCache.get(key);
+    _katexCache.delete(key);
+    _katexCache.set(key, cached);
+    return cached;
+  }
+  let rendered = escapeHtml(tex);
+  if (window.katex) {
+    try {
+      rendered = window.katex.renderToString(cleanTex, {
+        displayMode,
+        throwOnError: false,
+        strict: false,
+      });
+    } catch {
+      rendered = `<code>${escapeHtml(tex)}</code>`;
+    }
+  }
+  if (_katexCache.size >= _KATEX_CACHE_MAX) {
+    const oldest = _katexCache.keys().next().value;
+    if (oldest !== undefined) _katexCache.delete(oldest);
+  }
+  _katexCache.set(key, rendered);
+  return rendered;
+}
+
 function renderMarkdownWithMath(rawMd, courseFolder = "") {
   const text = String(rawMd || "");
   if (!text.trim()) {
     return '<p class="muted">Nessun contenuto ancora presente. Usa "Genera Teoria" per iniziare.</p>';
   }
 
+  const nonce = Math.random().toString(36).slice(2, 10);
   const mathTokens = [];
   const storeMath = (tex, displayMode) => {
-    const id = `@@MATH_${mathTokens.length}@@`;
+    const idx = mathTokens.length;
+    const id = `@@M_${nonce}_${idx}@@`;
     mathTokens.push({ id, tex, displayMode });
     return id;
   };
 
-  // Protect fenced code blocks first
+  // Protect fenced code blocks and inline code spans first
   const codeTokens = [];
   let safe = text.replace(/```[\s\S]*?```/g, (m) => {
-    const id = `@@CODE_${codeTokens.length}@@`;
+    const id = `@@C_${nonce}_${codeTokens.length}@@`;
+    codeTokens.push({ id, raw: m });
+    return id;
+  });
+  safe = safe.replace(/`[^`\n]+`/g, (m) => {
+    const id = `@@C_${nonce}_${codeTokens.length}@@`;
     codeTokens.push({ id, raw: m });
     return id;
   });
@@ -421,7 +490,7 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
     return `<span class="badge badge-muted">${escapeHtml(label)}</span>`;
   });
 
-  // Restore fenced code blocks before marked parses
+  // Restore code blocks & inline code before marked parses
   for (const c of codeTokens) {
     safe = safe.replace(c.id, () => c.raw);
   }
@@ -435,15 +504,16 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
 
   html = sanitizeRenderedHtml(html);
 
-  // Transform Obsidian callouts inside blockquotes
+  // Transform Obsidian callouts inside blockquotes (supporting both single-paragraph and multi-paragraph callouts)
   const temp = document.createElement("div");
   temp.innerHTML = html;
 
   temp.querySelectorAll("blockquote").forEach((bq) => {
-    const firstP = bq.querySelector("p");
+    const firstP = bq.querySelector(":scope > p");
     if (!firstP) return;
-    const rawText = (firstP.textContent || "").trim();
-    const m = rawText.match(/^\[!(info|tip|question|warning|note|important)\]\s*(.*)$/i);
+    const rawLines = (firstP.innerHTML || "").split(/\n|<br\s*\/?>/i);
+    const firstLineText = (rawLines[0] || "").replace(/<[^>]+>/g, "").trim();
+    const m = firstLineText.match(/^\[!(info|tip|question|warning|note|important|example)\]\s*(.*)$/i);
     if (!m) return;
     const kind = m[1].toLowerCase();
     const titleText = m[2] || kind.toUpperCase();
@@ -454,26 +524,30 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
         ? "callout callout-question"
         : kind === "warning"
         ? "callout callout-warning"
+        : kind === "example"
+        ? "callout callout-example"
         : "callout";
     bq.className = cls;
-    firstP.innerHTML = `<div class="callout-title">${escapeHtml(titleText)}</div>`;
+    const titleDiv = document.createElement("div");
+    titleDiv.className = "callout-title";
+    titleDiv.textContent = titleText;
+    bq.insertBefore(titleDiv, firstP);
+    const rest = rawLines.slice(1).join("\n").trim();
+    if (rest) {
+      firstP.innerHTML = rest;
+    } else {
+      firstP.remove();
+    }
   });
 
   let finalHtml = temp.innerHTML;
-  for (const tok of mathTokens) {
-    let rendered = escapeHtml(tok.tex);
-    if (window.katex) {
-      try {
-        rendered = window.katex.renderToString(tok.tex.trim(), {
-          displayMode: tok.displayMode,
-          throwOnError: false,
-          strict: false,
-        });
-      } catch {
-        rendered = `<code>${escapeHtml(tok.tex)}</code>`;
-      }
-    }
-    finalHtml = finalHtml.replaceAll(tok.id, () => rendered);
+  if (mathTokens.length > 0) {
+    const tokenRe = new RegExp(`@@M_${nonce}_(\\d+)@@`, "g");
+    finalHtml = finalHtml.replace(tokenRe, (full, idxStr) => {
+      const tok = mathTokens[Number(idxStr)];
+      if (!tok) return full;
+      return _renderKatexCached(tok.tex, tok.displayMode);
+    });
   }
   return finalHtml;
 }
@@ -500,14 +574,20 @@ function updateUrlHash(newHash) {
 function parseUrlHash() {
   const raw = (window.location.hash || "").replace(/^#\/?/, "").trim();
   if (!raw) return null;
-  const parts = raw.split("/").map(decodeURIComponent);
+  let parts;
+  try {
+    parts = raw.split("/").map((p) => decodeURIComponent(p));
+  } catch {
+    return null;
+  }
   if (parts[0] === "course" && parts[1]) {
     if (parts[2] === "lesson" && parts[3]) {
       const validTabs = new Set(["theory", "sources", "chat", "quiz"]);
       const tab = validTabs.has(parts[4]) ? parts[4] : "theory";
-      return { courseId: parts[1], lessonId: parts[3], tab };
+      return { courseId: parts[1], lessonId: parts[3], tab, courseTab: "lessons" };
     }
-    return { courseId: parts[1], lessonId: null, tab: "theory" };
+    const courseTab = parts[2] === "exam" ? "exam" : "lessons";
+    return { courseId: parts[1], lessonId: null, tab: "theory", courseTab };
   }
   return null;
 }
@@ -516,13 +596,36 @@ function showTab(tabName) {
   const validTabs = new Set(["theory", "sources", "chat", "quiz"]);
   const nextTab = validTabs.has(tabName) ? tabName : "theory";
   state.currentTab = nextTab;
-  document.querySelectorAll(".tab-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === nextTab);
-  });
-  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-  $(`tab-${nextTab}`).classList.add("active");
+  const lessonView = $("view-lesson");
+  if (lessonView) {
+    lessonView.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === nextTab);
+    });
+    lessonView.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+  }
+  $(`tab-${nextTab}`)?.classList.add("active");
   if (state.currentLessonDetail?.lesson?.id && state.currentCourse?.id) {
     updateUrlHash(`course/${encodeURIComponent(state.currentCourse.id)}/lesson/${encodeURIComponent(state.currentLessonDetail.lesson.id)}/${nextTab}`);
+  }
+}
+
+function showCourseTab(tabName, opts = { updateHash: true }) {
+  const nextTab = tabName === "exam" ? "exam" : "lessons";
+  state.currentCourseTab = nextTab;
+  const courseView = $("view-course");
+  if (courseView) {
+    courseView.querySelectorAll("#course-tabs-bar .tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.courseTab === nextTab);
+    });
+    courseView.querySelectorAll(".course-tab-panel").forEach((p) => p.classList.remove("active"));
+  }
+  $(`course-tab-${nextTab}`)?.classList.add("active");
+  if (opts.updateHash !== false && state.currentCourse?.id) {
+    const suffix = nextTab === "exam" ? "/exam" : "";
+    updateUrlHash(`course/${encodeURIComponent(state.currentCourse.id)}${suffix}`);
+  }
+  if (nextTab === "exam" && window.TeoExam?.onTabActivated) {
+    window.TeoExam.onTabActivated();
   }
 }
 
@@ -542,6 +645,8 @@ function openModal(title, htmlOrElement, opts = {}) {
 function closeModal() {
   $("modal-backdrop").classList.add("hidden");
   $("modal-box").classList.remove("modal-wide");
+  const body = $("modal-body");
+  if (body) body.innerHTML = "";
 }
 
 // ---------------------------------------------------------------------------
@@ -575,7 +680,10 @@ async function loadBootstrap(opts = {}) {
   if (opts.followHash) {
     const route = parseUrlHash();
     if (route && state.courses.some((c) => c.id === route.courseId)) {
-      await selectCourse(route.courseId, { updateHash: !route.lessonId });
+      await selectCourse(route.courseId, {
+        updateHash: !route.lessonId,
+        courseTab: route.courseTab || "lessons",
+      });
       if (route.lessonId && state.lessons.some((l) => l.id === route.lessonId)) {
         await openLesson(route.lessonId, route.tab);
       }
@@ -583,10 +691,19 @@ async function loadBootstrap(opts = {}) {
     }
   }
 
+  const inCaptureView = $("view-capture")?.classList.contains("active");
+  const inVaultToolsView = $("view-vault-tools")?.classList.contains("active");
+  if (inCaptureView || inVaultToolsView) {
+    return;
+  }
+
   if (state.currentCourse && state.courses.some((c) => c.id === state.currentCourse.id)) {
     const activeLessonId = state.currentLessonDetail?.lesson?.id || null;
     const inLessonView = $("view-lesson")?.classList.contains("active");
-    await selectCourse(state.currentCourse.id, { updateHash: !(inLessonView && activeLessonId) });
+    await selectCourse(state.currentCourse.id, {
+      updateHash: !(inLessonView && activeLessonId),
+      courseTab: inLessonView ? "lessons" : state.currentCourseTab || "lessons",
+    });
     if (inLessonView && activeLessonId && state.lessons.some((l) => l.id === activeLessonId)) {
       await openLesson(activeLessonId, state.currentTab || "theory");
     }
@@ -610,6 +727,7 @@ function getSavedModel(key) {
   if (key === "chat_model") return s.chat_model || s.theory_model || "gemini-4-neon-medium";
   if (key === "quiz_model") return s.quiz_model || s.fast_model || "gemini-3.8-flash-medium";
   if (key === "quiz_ask_model") return s.quiz_ask_model || s.chat_model || s.theory_model || "gemini-4-neon-medium";
+  if (key === "exam_model") return s.exam_model || s.theory_model || "gemini-4-neon-medium";
   if (key === "vision_model") return s.vision_model || "gemini-4-carbon-medium";
   return s[key] || "gemini-4-neon-medium";
 }
@@ -643,6 +761,7 @@ function populateModelSelects() {
     { el: $("theory-model-select"), key: "theory_model" },
     { el: $("chat-model-select"), key: "chat_model" },
     { el: $("quiz-model-select"), key: "quiz_model" },
+    { el: $("exam-model-select"), key: "exam_model" },
   ];
   for (const { el, key } of selects) {
     if (!el) continue;
@@ -683,6 +802,7 @@ const SYNCED_UI_SETTING_KEYS = [
   "chat_model",
   "quiz_model",
   "quiz_ask_model",
+  "exam_model",
   "fast_model",
   "theory_expansion",
   "auto_save_obsidian",
@@ -817,7 +937,7 @@ function openDeleteCourseModal(course) {
   };
 }
 
-async function selectCourse(courseId, opts = { updateHash: true }) {
+async function selectCourse(courseId, opts = { updateHash: true, courseTab: "lessons" }) {
   const seq = ++state.courseLoadSeq;
   try {
     const data = await api(`/api/courses/${courseId}/lessons`);
@@ -827,12 +947,19 @@ async function selectCourse(courseId, opts = { updateHash: true }) {
     state.courseAlignment = data.alignment || null;
     state.lessonsByCourseCache.set(courseId, state.lessons);
     state.currentLessonDetail = null;
-    if (opts.updateHash !== false) {
-      updateUrlHash(`course/${encodeURIComponent(courseId)}`);
+    const nextCourseTab = opts.courseTab === "exam" ? "exam" : "lessons";
+    const examCountEl = $("course-tab-exam-count");
+    const courseSummary = state.courses.find((c) => c.id === courseId);
+    if (examCountEl && courseSummary && courseSummary.exam_items_count !== undefined) {
+      examCountEl.textContent = String(courseSummary.exam_items_count || 0);
+    }
+    if (window.TeoExam?.onCourseLoaded) {
+      window.TeoExam.onCourseLoaded(data.course, state.lessons);
     }
     renderCoursesSidebar();
     renderCourseHome();
     showView("course");
+    showCourseTab(nextCourseTab, { updateHash: opts.updateHash !== false });
   } catch (err) {
     if (seq === state.courseLoadSeq) toast(err.message, "err");
   }
@@ -1764,12 +1891,14 @@ function renderMissingAttachmentsBanner() {
         return;
       }
       const model = $("theory-model-select")?.value || state.settings?.theory_model || "";
-      startJob(jobKey, `SVG: ${detail.lesson.title.slice(0, 24)}`);
+      const controller = startJob(jobKey, `SVG: ${detail.lesson.title.slice(0, 24)}`);
       setButtonLoading(repairBtn, true, "Generazione SVG...");
       try {
         const res = await api(`/api/lessons/${lid}/repair-svgs`, {
           method: "POST",
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ model }),
+          signal: controller.signal,
         });
         const savedCount = Array.isArray(res.saved) ? res.saved.length : 0;
         const stillMissing = Array.isArray(res.missing_attachments) ? res.missing_attachments : [];
@@ -2218,6 +2347,7 @@ function renderChatMessages() {
   for (const m of state.chatMessages) {
     const div = document.createElement("div");
     div.className = `chat-msg ${m.role}` + (m.is_doubt ? " flagged" : "");
+    if (m.tempId) div.dataset.tempId = m.tempId;
     const roleLabel = m.role === "user" ? "Tu" : `Tutor (${m.model || "AI"})`;
     const chatBodyHtml = m.pending
       ? `<div class="quiz-pending"><span class="spinner"></span> Elaborazione risposta con ${escapeHtml(m.model || "AI")}...</div>`
@@ -2320,8 +2450,9 @@ async function sendChatMessage(e) {
   const sendBtn = $("btn-send-chat");
   setButtonLoading(sendBtn, true, "Invio...");
 
+  const tempId = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const tempUser = { id: 0, role: "user", content: text, is_doubt: 0, model };
-  const tempAssistant = { id: 0, role: "assistant", content: "", pending: true, is_doubt: 0, model };
+  const tempAssistant = { id: 0, tempId, role: "assistant", content: "", pending: true, is_doubt: 0, model };
   state.chatMessages.push(tempUser, tempAssistant);
   renderChatMessages();
   updateChatProgress();
@@ -2329,10 +2460,9 @@ async function sendChatMessage(e) {
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid)) return;
     const container = $("chat-messages");
-    const boxes = container?.querySelectorAll(".chat-msg .markdown-body");
-    const last = boxes?.[boxes.length - 1];
-    if (last) {
-      last.innerHTML = renderMarkdownWithMath(acc, c.obsidian_folder);
+    const targetMsg = container?.querySelector(`.chat-msg[data-temp-id="${tempId}"] .markdown-body`);
+    if (targetMsg) {
+      targetMsg.innerHTML = renderMarkdownWithMath(acc, c.obsidian_folder);
       smartScrollToBottom(container);
     }
   }, 180);
@@ -2374,11 +2504,14 @@ async function sendChatMessage(e) {
     );
   } catch (err) {
     renderer.cancel();
+    tempAssistant.pending = false;
     if (err.name !== "AbortError") {
-      tempAssistant.pending = false;
       tempAssistant.content = `Errore: ${err.message}`;
       if (isCurrentLesson(lid)) renderChatMessages();
       toast(err.message, "err");
+    } else if (isCurrentLesson(lid)) {
+      tempAssistant.content = acc || "*Risposta interrotta.*";
+      renderChatMessages();
     }
   } finally {
     endJob(jobKey);
@@ -3720,6 +3853,8 @@ async function openSettingsModal(modalOpts = {}) {
     <select id="set-quiz-model" class="input input-full">${opts(getSavedModel("quiz_model"))}</select>
     <label class="small">Modello per Spiegazioni Post-Quiz</label>
     <select id="set-quiz-ask-model" class="input input-full">${opts(getSavedModel("quiz_ask_model"))}</select>
+    <label class="small">Modello per Preparazione Esami (Scritto &amp; Orale)</label>
+    <select id="set-exam-model" class="input input-full">${opts(getSavedModel("exam_model"))}</select>
     <label class="small">Modello per Vision &amp; Acquisizione Foto/PDF</label>
     <select id="set-vision-model" class="input input-full">${opts(getSavedModel("vision_model"))}</select>
     <label class="small">Livello di espansione predefinito (Teoria)</label>
@@ -3789,10 +3924,10 @@ async function openSettingsModal(modalOpts = {}) {
       statusEl.textContent = r.reachable
         ? "✓ Server raggiungibile"
         : `✗ ${r.error || "Non raggiungibile"}`;
-      statusEl.style.color = r.reachable ? "var(--accent)" : "var(--err, red)";
+      statusEl.style.color = r.reachable ? "var(--accent)" : "var(--danger)";
     } catch (e) {
       statusEl.textContent = "✗ Errore: " + (e.message || e);
-      statusEl.style.color = "var(--err, red)";
+      statusEl.style.color = "var(--danger)";
     }
   };
 
@@ -3802,7 +3937,7 @@ async function openSettingsModal(modalOpts = {}) {
       const r = await api("/api/sync/now?direction=both", { method: "POST" });
       const viaLabel = r.via === "rclone_fallback" ? " (fallback Google Drive)" : " (Server)";
       $("set-sync-status").textContent = r.ok ? `✓ Sync completata${viaLabel}` : "✗ " + (r.error || "Errore");
-      $("set-sync-status").style.color = r.ok ? "var(--accent)" : "var(--err, red)";
+      $("set-sync-status").style.color = r.ok ? "var(--accent)" : "var(--danger)";
       if (r.ok) {
         if (isSafeToReloadAfterSync()) {
           await loadBootstrap();
@@ -3813,7 +3948,7 @@ async function openSettingsModal(modalOpts = {}) {
       await refreshSyncStatus();
     } catch (e) {
       $("set-sync-status").textContent = "✗ " + (e.message || e);
-      $("set-sync-status").style.color = "var(--err, red)";
+      $("set-sync-status").style.color = "var(--danger)";
       await refreshSyncStatus();
     }
   };
@@ -3831,6 +3966,7 @@ async function openSettingsModal(modalOpts = {}) {
       quiz_model: quizModel,
       fast_model: quizModel,
       quiz_ask_model: $("set-quiz-ask-model").value,
+      exam_model: $("set-exam-model").value,
       vision_model: $("set-vision-model").value,
       theory_expansion: $("set-theory-expansion").value,
       auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
@@ -4286,9 +4422,15 @@ document.addEventListener("DOMContentLoaded", async () => {
     openDeleteLessonModal(state.currentLessonDetail.lesson);
   };
 
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
+  document.querySelectorAll("#view-lesson .tab-btn").forEach((btn) => {
     btn.onclick = () => showTab(btn.dataset.tab);
   });
+  document.querySelectorAll("#course-tabs-bar .tab-btn").forEach((btn) => {
+    btn.onclick = () => showCourseTab(btn.dataset.courseTab);
+  });
+  if (window.TeoExam?.init) {
+    window.TeoExam.init();
+  }
 
   $("btn-generate-theory").onclick = generateTheory;
   if ($("btn-undo-theory")) $("btn-undo-theory").onclick = undoLastTheoryGeneration;
@@ -4504,12 +4646,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     const route = parseUrlHash();
     if (!route || !state.courses.some((c) => c.id === route.courseId)) return;
     if (state.currentCourse?.id !== route.courseId) {
-      await selectCourse(route.courseId, { updateHash: false });
+      await selectCourse(route.courseId, {
+        updateHash: false,
+        courseTab: route.courseTab || "lessons",
+      });
     }
     if (route.lessonId && state.currentLessonDetail?.lesson?.id !== route.lessonId) {
       await openLesson(route.lessonId, route.tab);
     } else if (route.lessonId) {
       showTab(route.tab);
+    } else {
+      showView("course");
+      showCourseTab(route.courseTab || "lessons", { updateHash: false });
     }
   });
 
@@ -4632,7 +4780,7 @@ async function loadCaptureJobs(silent = false) {
           ${_jobStatusBadge(j.status)}
         </div>
         <div class="muted small">${escapeHtml(j.course_name || "Corso non specificato")} · ${j.note_count || 0} note</div>
-        ${j.error ? `<div class="small" style="color:var(--err, #ff6b6b)">${escapeHtml(j.error)}</div>` : ""}
+        ${j.error ? `<div class="small" style="color:var(--danger)">${escapeHtml(j.error)}</div>` : ""}
       `;
       el.onclick = () => openCaptureJobDetail(j.id);
       listEl.appendChild(el);
@@ -5073,8 +5221,12 @@ function initQuickSearchAndShortcuts() {
     }
 
     const activeEl = document.activeElement;
+    const isNonTextInput =
+      activeEl?.tagName === "INPUT" &&
+      ["radio", "checkbox", "button", "submit", "reset"].includes((activeEl.type || "").toLowerCase());
     const isTyping =
       activeEl &&
+      !isNonTextInput &&
       (activeEl.tagName === "INPUT" ||
         activeEl.tagName === "TEXTAREA" ||
         activeEl.tagName === "SELECT" ||

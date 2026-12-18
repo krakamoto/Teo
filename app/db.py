@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS lesson_sources (
     page_start INTEGER,
     page_end INTEGER,
     extracted_md TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -85,7 +86,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     is_doubt INTEGER DEFAULT 0,
     model TEXT DEFAULT '',
     tokens INTEGER DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS lesson_doubts (
@@ -95,7 +97,8 @@ CREATE TABLE IF NOT EXISTS lesson_doubts (
     detail TEXT NOT NULL,
     source TEXT DEFAULT 'chat',
     integrated INTEGER DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS quizzes (
@@ -116,6 +119,105 @@ CREATE TABLE IF NOT EXISTS quiz_attempts (
     answers_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_lessons_course_pos ON lessons(course_id, position);
+CREATE INDEX IF NOT EXISTS idx_lesson_sources_lesson ON lesson_sources(lesson_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_lesson ON chat_messages(lesson_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_lesson_doubts_lesson ON lesson_doubts(lesson_id, integrated);
+CREATE INDEX IF NOT EXISTS idx_quizzes_lesson ON quizzes(lesson_id);
+CREATE INDEX IF NOT EXISTS idx_quiz_attempts_quiz ON quiz_attempts(quiz_id);
+CREATE INDEX IF NOT EXISTS idx_quiz_attempts_lesson ON quiz_attempts(lesson_id);
+
+CREATE TABLE IF NOT EXISTS exam_materials (
+    id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    exam_type TEXT NOT NULL DEFAULT 'scritto',
+    exam_date TEXT DEFAULT '',
+    duration_minutes INTEGER DEFAULT NULL,
+    has_solution INTEGER NOT NULL DEFAULT 0,
+    source_type TEXT NOT NULL,
+    source_files_json TEXT NOT NULL DEFAULT '[]',
+    raw_text TEXT NOT NULL DEFAULT '',
+    extraction_status TEXT NOT NULL DEFAULT 'ready',
+    extraction_error TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exam_materials_course ON exam_materials(course_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS exam_bank_items (
+    id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    material_id TEXT REFERENCES exam_materials(id) ON DELETE CASCADE,
+    item_type TEXT NOT NULL DEFAULT 'scritto',
+    order_index INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL,
+    prompt_md TEXT NOT NULL,
+    solution_md TEXT NOT NULL DEFAULT '',
+    figures_json TEXT NOT NULL DEFAULT '[]',
+    topics_json TEXT NOT NULL DEFAULT '[]',
+    lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+    points TEXT DEFAULT '',
+    difficulty TEXT NOT NULL DEFAULT 'esame',
+    strategy_json TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exam_bank_course ON exam_bank_items(course_id, item_type);
+CREATE INDEX IF NOT EXISTS idx_exam_bank_material ON exam_bank_items(material_id, order_index);
+
+CREATE TABLE IF NOT EXISTS exam_sessions (
+    id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'in_corso',
+    scope_mode TEXT NOT NULL DEFAULT 'completed',
+    scope_lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_item_ids_json TEXT NOT NULL DEFAULT '[]',
+    difficulty TEXT NOT NULL DEFAULT 'esame',
+    adapt_mixed INTEGER NOT NULL DEFAULT 1,
+    prioritize_weak INTEGER NOT NULL DEFAULT 1,
+    timer_minutes INTEGER DEFAULT NULL,
+    strategy_prefs_json TEXT NOT NULL DEFAULT '[]',
+    exercises_json TEXT NOT NULL DEFAULT '[]',
+    evaluation_json TEXT DEFAULT NULL,
+    model TEXT DEFAULT '',
+    obsidian_rel_path TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exam_sessions_course ON exam_sessions(course_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS course_exam_profiles (
+    course_id TEXT PRIMARY KEY REFERENCES courses(id) ON DELETE CASCADE,
+    default_written_duration_minutes INTEGER DEFAULT NULL,
+    default_strategy_prefs_json TEXT NOT NULL DEFAULT '[]',
+    default_strategy_notes TEXT NOT NULL DEFAULT '',
+    profile_json TEXT DEFAULT NULL,
+    profile_updated_at TEXT NOT NULL DEFAULT '',
+    analyzed_material_count INTEGER NOT NULL DEFAULT 0,
+    analyzed_item_count INTEGER NOT NULL DEFAULT 0,
+    playbook_json TEXT DEFAULT NULL,
+    playbook_updated_at TEXT NOT NULL DEFAULT '',
+    obsidian_rel_path TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exam_session_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES exam_sessions(id) ON DELETE CASCADE,
+    exercise_index INTEGER DEFAULT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    model TEXT DEFAULT '',
+    tokens INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exam_sess_msgs_session ON exam_session_messages(session_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS token_usage (
     id TEXT PRIMARY KEY,
@@ -186,6 +288,11 @@ DELETABLE_TABLES = frozenset({
     "lesson_doubts",
     "quizzes",
     "quiz_attempts",
+    "exam_materials",
+    "exam_bank_items",
+    "exam_sessions",
+    "exam_session_messages",
+    "course_exam_profiles",
 })
 
 
@@ -223,7 +330,23 @@ def record_deletion_cascade(
     if table_name == "courses":
         for row in conn.execute("SELECT id FROM lessons WHERE course_id = ?", (rid,)).fetchall():
             record_deletion_cascade(conn, "lessons", row["id"], ts)
+        for row in conn.execute("SELECT id FROM exam_materials WHERE course_id = ?", (rid,)).fetchall():
+            record_deletion_cascade(conn, "exam_materials", row["id"], ts)
+        for row in conn.execute("SELECT id FROM exam_bank_items WHERE course_id = ?", (rid,)).fetchall():
+            record_deletion(conn, "exam_bank_items", row["id"], ts)
+        for row in conn.execute("SELECT id FROM exam_sessions WHERE course_id = ?", (rid,)).fetchall():
+            record_deletion_cascade(conn, "exam_sessions", row["id"], ts)
+        if conn.execute("SELECT 1 FROM course_exam_profiles WHERE course_id = ?", (rid,)).fetchone():
+            record_deletion(conn, "course_exam_profiles", rid, ts)
         record_deletion(conn, "courses", rid, ts)
+    elif table_name == "exam_materials":
+        for row in conn.execute("SELECT id FROM exam_bank_items WHERE material_id = ?", (rid,)).fetchall():
+            record_deletion(conn, "exam_bank_items", row["id"], ts)
+        record_deletion(conn, "exam_materials", rid, ts)
+    elif table_name == "exam_sessions":
+        for row in conn.execute("SELECT id FROM exam_session_messages WHERE session_id = ?", (rid,)).fetchall():
+            record_deletion(conn, "exam_session_messages", row["id"], ts)
+        record_deletion(conn, "exam_sessions", rid, ts)
     elif table_name == "lessons":
         for row in conn.execute("SELECT id FROM quizzes WHERE lesson_id = ?", (rid,)).fetchall():
             record_deletion_cascade(conn, "quizzes", row["id"], ts)
@@ -515,6 +638,64 @@ def _ensure_capture_jobs_model_column(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE capture_jobs ADD COLUMN model TEXT DEFAULT ''")
 
 
+def _ensure_table_updated_at(conn: sqlite3.Connection, table: str) -> None:
+    """Safely add updated_at column to existing mutable sync tables."""
+    if table not in ("lesson_sources", "chat_messages", "lesson_doubts"):
+        return
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if cols and "updated_at" not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+
+
+def _ensure_exam_v2_columns(conn: sqlite3.Connection) -> None:
+    """Safely add Exam v2 columns (duration, strategies, course_exam_profiles) to existing DBs."""
+    mat_cols = {row["name"] for row in conn.execute("PRAGMA table_info(exam_materials)").fetchall()}
+    if mat_cols and "duration_minutes" not in mat_cols:
+        conn.execute("ALTER TABLE exam_materials ADD COLUMN duration_minutes INTEGER DEFAULT NULL")
+
+    item_cols = {row["name"] for row in conn.execute("PRAGMA table_info(exam_bank_items)").fetchall()}
+    if item_cols and "strategy_json" not in item_cols:
+        conn.execute("ALTER TABLE exam_bank_items ADD COLUMN strategy_json TEXT DEFAULT NULL")
+
+    sess_cols = {row["name"] for row in conn.execute("PRAGMA table_info(exam_sessions)").fetchall()}
+    if sess_cols and "strategy_prefs_json" not in sess_cols:
+        conn.execute("ALTER TABLE exam_sessions ADD COLUMN strategy_prefs_json TEXT NOT NULL DEFAULT '[]'")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS course_exam_profiles (
+            course_id TEXT PRIMARY KEY REFERENCES courses(id) ON DELETE CASCADE,
+            default_written_duration_minutes INTEGER DEFAULT NULL,
+            default_strategy_prefs_json TEXT NOT NULL DEFAULT '[]',
+            default_strategy_notes TEXT NOT NULL DEFAULT '',
+            profile_json TEXT DEFAULT NULL,
+            profile_updated_at TEXT NOT NULL DEFAULT '',
+            analyzed_material_count INTEGER NOT NULL DEFAULT 0,
+            analyzed_item_count INTEGER NOT NULL DEFAULT 0,
+            playbook_json TEXT DEFAULT NULL,
+            playbook_updated_at TEXT NOT NULL DEFAULT '',
+            obsidian_rel_path TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _ensure_indexes(conn: sqlite3.Connection) -> None:
+    """Ensure FK and query performance indexes exist on existing databases."""
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_lessons_course_pos ON lessons(course_id, position);
+        CREATE INDEX IF NOT EXISTS idx_lesson_sources_lesson ON lesson_sources(lesson_id);
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_lesson ON chat_messages(lesson_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_lesson_doubts_lesson ON lesson_doubts(lesson_id, integrated);
+        CREATE INDEX IF NOT EXISTS idx_quizzes_lesson ON quizzes(lesson_id);
+        CREATE INDEX IF NOT EXISTS idx_quiz_attempts_quiz ON quiz_attempts(quiz_id);
+        CREATE INDEX IF NOT EXISTS idx_quiz_attempts_lesson ON quiz_attempts(lesson_id);
+        """
+    )
+
+
 def init_db() -> None:
     """Create database schema, migrate INTEGER IDs to UUID if needed, and seed default settings."""
     with get_db() as conn:
@@ -529,6 +710,10 @@ def init_db() -> None:
         _ensure_settings_updated_at_column(conn)
         _ensure_lesson_sources_extracted_md_column(conn)
         _ensure_capture_jobs_model_column(conn)
+        for tbl in ("lesson_sources", "chat_messages", "lesson_doubts"):
+            _ensure_table_updated_at(conn, tbl)
+        _ensure_exam_v2_columns(conn)
+        _ensure_indexes(conn)
 
         defaults = {
             "vault_path": DEFAULT_VAULT_PATH,
@@ -565,6 +750,7 @@ def init_db() -> None:
             "chat_model": current_theory,
             "quiz_model": current_fast,
             "quiz_ask_model": current_theory,
+            "exam_model": current_theory,
         }
         for key, value in task_model_defaults.items():
             conn.execute(
@@ -641,6 +827,36 @@ def get_sync_dump_payload(conn: sqlite3.Connection) -> dict[str, Any]:
             dict(r)
             for r in conn.execute(
                 "SELECT * FROM token_usage ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "exam_materials": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM exam_materials ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "exam_bank_items": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM exam_bank_items ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "exam_sessions": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM exam_sessions ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "exam_session_messages": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM exam_session_messages ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "course_exam_profiles": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM course_exam_profiles ORDER BY course_id ASC"
             ).fetchall()
         ],
         "deletions": [
@@ -811,34 +1027,44 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
 
     existing_lessons = {r[0] for r in conn.execute("SELECT id FROM lessons").fetchall()}
 
-    # 3. Lesson sources (insert-only + backfill extracted_md)
+    # 3. Lesson sources (insert + backfill/LWW extracted_md)
     for row in payload.get("lesson_sources") or []:
         rid = str(row["id"])
         lid = str(row["lesson_id"])
         if ("lesson_sources", rid) in deleted or ("lessons", lid) in deleted or lid not in existing_lessons:
             continue
         extracted_md = row.get("extracted_md") or ""
-        conn.execute(
-            """INSERT OR IGNORE INTO lesson_sources
-               (id, lesson_id, source_type, label, path, page_start, page_end, extracted_md, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (
-                rid,
-                lid,
-                row["source_type"],
-                row["label"],
-                row["path"],
-                row.get("page_start"),
-                row.get("page_end"),
-                extracted_md,
-                row.get("created_at", now_iso()),
-            ),
-        )
-        if extracted_md:
+        remote_ts = row.get("updated_at") or ""
+        existing_src = conn.execute(
+            "SELECT extracted_md, updated_at FROM lesson_sources WHERE id = ?",
+            (rid,),
+        ).fetchone()
+        if existing_src is None:
             conn.execute(
-                "UPDATE lesson_sources SET extracted_md = ? WHERE id = ? AND extracted_md = ''",
-                (extracted_md, rid),
+                """INSERT OR IGNORE INTO lesson_sources
+                   (id, lesson_id, source_type, label, path, page_start, page_end, extracted_md, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    lid,
+                    row["source_type"],
+                    row["label"],
+                    row["path"],
+                    row.get("page_start"),
+                    row.get("page_end"),
+                    extracted_md,
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
             )
+        elif extracted_md:
+            local_md = existing_src["extracted_md"] or ""
+            local_ts = existing_src["updated_at"] or ""
+            if not local_md or (remote_ts and remote_ts > local_ts):
+                conn.execute(
+                    "UPDATE lesson_sources SET extracted_md = ?, updated_at = ? WHERE id = ?",
+                    (extracted_md, remote_ts or local_ts, rid),
+                )
 
     # 4. Chat messages (insert-only, update is_doubt)
     for row in payload.get("chat_messages") or []:
@@ -846,10 +1072,11 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
         lid = str(row["lesson_id"])
         if ("chat_messages", rid) in deleted or ("lessons", lid) in deleted or lid not in existing_lessons:
             continue
+        remote_ts = row.get("updated_at") or ""
         conn.execute(
             """INSERT OR IGNORE INTO chat_messages
-               (id, lesson_id, role, content, is_doubt, model, tokens, created_at)
-               VALUES (?,?,?,?,?,?,?,?)""",
+               (id, lesson_id, role, content, is_doubt, model, tokens, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
             (
                 rid,
                 lid,
@@ -859,12 +1086,13 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                 row.get("model", ""),
                 row.get("tokens", 0),
                 row.get("created_at", now_iso()),
+                remote_ts,
             ),
         )
         if row.get("is_doubt"):
             conn.execute(
-                "UPDATE chat_messages SET is_doubt=1 WHERE id=? AND is_doubt=0",
-                (rid,),
+                "UPDATE chat_messages SET is_doubt=1, updated_at=CASE WHEN ? > updated_at THEN ? ELSE updated_at END WHERE id=? AND is_doubt=0",
+                (remote_ts, remote_ts, rid),
             )
 
     # 5. Lesson doubts (insert-only, update integrated)
@@ -873,10 +1101,11 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
         lid = str(row["lesson_id"])
         if ("lesson_doubts", rid) in deleted or ("lessons", lid) in deleted or lid not in existing_lessons:
             continue
+        remote_ts = row.get("updated_at") or ""
         conn.execute(
             """INSERT OR IGNORE INTO lesson_doubts
-               (id, lesson_id, topic, detail, source, integrated, created_at)
-               VALUES (?,?,?,?,?,?,?)""",
+               (id, lesson_id, topic, detail, source, integrated, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
             (
                 rid,
                 lid,
@@ -885,12 +1114,13 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                 row.get("source", "manual"),
                 row.get("integrated", 0),
                 row.get("created_at", now_iso()),
+                remote_ts,
             ),
         )
         if row.get("integrated"):
             conn.execute(
-                "UPDATE lesson_doubts SET integrated=1 WHERE id=? AND integrated=0",
-                (rid,),
+                "UPDATE lesson_doubts SET integrated=1, updated_at=CASE WHEN ? > updated_at THEN ? ELSE updated_at END WHERE id=? AND integrated=0",
+                (remote_ts, remote_ts, rid),
             )
 
     # 6. Quizzes (insert-only, before quiz_attempts for FK)
@@ -963,6 +1193,258 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                 row.get("total_tokens", 0),
             ),
         )
+
+    # 8b. Exam materials (LWW on updated_at)
+    for row in payload.get("exam_materials") or []:
+        rid = str(row["id"])
+        cid = str(row["course_id"])
+        if ("exam_materials", rid) in deleted or ("courses", cid) in deleted or cid not in existing_courses:
+            continue
+        existing = conn.execute("SELECT updated_at FROM exam_materials WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO exam_materials
+                   (id, course_id, title, exam_type, exam_date, duration_minutes, has_solution, source_type,
+                    source_files_json, raw_text, extraction_status, extraction_error, model, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    cid,
+                    row["title"],
+                    row.get("exam_type", "scritto"),
+                    row.get("exam_date", ""),
+                    row.get("duration_minutes"),
+                    int(row.get("has_solution", 0)),
+                    row.get("source_type", "text"),
+                    row.get("source_files_json", "[]"),
+                    row.get("raw_text", ""),
+                    row.get("extraction_status", "ready"),
+                    row.get("extraction_error", ""),
+                    row.get("model", ""),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE exam_materials SET
+                   title=?, exam_type=?, exam_date=?, duration_minutes=?, has_solution=?, raw_text=?,
+                   extraction_status=?, extraction_error=?, model=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row["title"],
+                    row.get("exam_type", "scritto"),
+                    row.get("exam_date", ""),
+                    row.get("duration_minutes"),
+                    int(row.get("has_solution", 0)),
+                    row.get("raw_text", ""),
+                    row.get("extraction_status", "ready"),
+                    row.get("extraction_error", ""),
+                    row.get("model", ""),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    existing_exam_materials = {r[0] for r in conn.execute("SELECT id FROM exam_materials").fetchall()}
+
+    # 8c. Exam bank items (LWW on updated_at)
+    for row in payload.get("exam_bank_items") or []:
+        rid = str(row["id"])
+        cid = str(row["course_id"])
+        mid = row.get("material_id")
+        if ("exam_bank_items", rid) in deleted or ("courses", cid) in deleted or cid not in existing_courses:
+            continue
+        if mid is not None:
+            mid_str = str(mid)
+            if ("exam_materials", mid_str) in deleted or mid_str not in existing_exam_materials:
+                continue
+        else:
+            mid_str = None
+        existing = conn.execute("SELECT updated_at FROM exam_bank_items WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO exam_bank_items
+                   (id, course_id, material_id, item_type, order_index, title, prompt_md, solution_md,
+                    figures_json, topics_json, lesson_ids_json, points, difficulty, strategy_json, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    cid,
+                    mid_str,
+                    row.get("item_type", "scritto"),
+                    int(row.get("order_index", 0)),
+                    row["title"],
+                    row.get("prompt_md", ""),
+                    row.get("solution_md", ""),
+                    row.get("figures_json", "[]"),
+                    row.get("topics_json", "[]"),
+                    row.get("lesson_ids_json", "[]"),
+                    row.get("points", ""),
+                    row.get("difficulty", "esame"),
+                    row.get("strategy_json"),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE exam_bank_items SET
+                   item_type=?, order_index=?, title=?, prompt_md=?, solution_md=?,
+                   figures_json=?, topics_json=?, lesson_ids_json=?, points=?, difficulty=?, strategy_json=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row.get("item_type", "scritto"),
+                    int(row.get("order_index", 0)),
+                    row["title"],
+                    row.get("prompt_md", ""),
+                    row.get("solution_md", ""),
+                    row.get("figures_json", "[]"),
+                    row.get("topics_json", "[]"),
+                    row.get("lesson_ids_json", "[]"),
+                    row.get("points", ""),
+                    row.get("difficulty", "esame"),
+                    row.get("strategy_json"),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    # 8d. Exam sessions (LWW on updated_at)
+    for row in payload.get("exam_sessions") or []:
+        rid = str(row["id"])
+        cid = str(row["course_id"])
+        if ("exam_sessions", rid) in deleted or ("courses", cid) in deleted or cid not in existing_courses:
+            continue
+        existing = conn.execute("SELECT updated_at FROM exam_sessions WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO exam_sessions
+                   (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
+                    source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
+                    strategy_prefs_json, exercises_json, evaluation_json, model, obsidian_rel_path, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    cid,
+                    row["mode"],
+                    row["title"],
+                    row.get("status", "in_corso"),
+                    row.get("scope_mode", "completed"),
+                    row.get("scope_lesson_ids_json", "[]"),
+                    row.get("source_item_ids_json", "[]"),
+                    row.get("difficulty", "esame"),
+                    int(row.get("adapt_mixed", 1)),
+                    int(row.get("prioritize_weak", 1)),
+                    row.get("timer_minutes"),
+                    row.get("strategy_prefs_json", "[]"),
+                    row.get("exercises_json", "[]"),
+                    row.get("evaluation_json"),
+                    row.get("model", ""),
+                    row.get("obsidian_rel_path", ""),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE exam_sessions SET
+                   title=?, status=?, strategy_prefs_json=?, exercises_json=?, evaluation_json=?, obsidian_rel_path=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row["title"],
+                    row.get("status", "in_corso"),
+                    row.get("strategy_prefs_json", "[]"),
+                    row.get("exercises_json", "[]"),
+                    row.get("evaluation_json"),
+                    row.get("obsidian_rel_path", ""),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    existing_exam_sessions = {r[0] for r in conn.execute("SELECT id FROM exam_sessions").fetchall()}
+
+    # 8e. Exam session messages (insert-only)
+    for row in payload.get("exam_session_messages") or []:
+        rid = str(row["id"])
+        sid = str(row["session_id"])
+        if ("exam_session_messages", rid) in deleted or ("exam_sessions", sid) in deleted or sid not in existing_exam_sessions:
+            continue
+        conn.execute(
+            """INSERT OR IGNORE INTO exam_session_messages
+               (id, session_id, exercise_index, role, content, attachments_json, model, tokens, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                rid,
+                sid,
+                row.get("exercise_index"),
+                row["role"],
+                row["content"],
+                row.get("attachments_json", "[]"),
+                row.get("model", ""),
+                int(row.get("tokens", 0)),
+                row.get("created_at", now_iso()),
+            ),
+        )
+
+    # 8f. Course exam profiles (LWW on updated_at)
+    for row in payload.get("course_exam_profiles") or []:
+        cid = str(row["course_id"])
+        if ("course_exam_profiles", cid) in deleted or ("courses", cid) in deleted or cid not in existing_courses:
+            continue
+        existing = conn.execute(
+            "SELECT updated_at FROM course_exam_profiles WHERE course_id = ?", (cid,)
+        ).fetchone()
+        remote_ts = row.get("updated_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO course_exam_profiles
+                   (course_id, default_written_duration_minutes, default_strategy_prefs_json,
+                    default_strategy_notes, profile_json, profile_updated_at, analyzed_material_count,
+                    analyzed_item_count, playbook_json, playbook_updated_at, obsidian_rel_path, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    cid,
+                    row.get("default_written_duration_minutes"),
+                    row.get("default_strategy_prefs_json", "[]"),
+                    row.get("default_strategy_notes", ""),
+                    row.get("profile_json"),
+                    row.get("profile_updated_at", ""),
+                    int(row.get("analyzed_material_count", 0)),
+                    int(row.get("analyzed_item_count", 0)),
+                    row.get("playbook_json"),
+                    row.get("playbook_updated_at", ""),
+                    row.get("obsidian_rel_path", ""),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE course_exam_profiles SET
+                   default_written_duration_minutes=?, default_strategy_prefs_json=?,
+                   default_strategy_notes=?, profile_json=?, profile_updated_at=?,
+                   analyzed_material_count=?, analyzed_item_count=?, playbook_json=?,
+                   playbook_updated_at=?, obsidian_rel_path=?, updated_at=?
+                   WHERE course_id=?""",
+                (
+                    row.get("default_written_duration_minutes"),
+                    row.get("default_strategy_prefs_json", "[]"),
+                    row.get("default_strategy_notes", ""),
+                    row.get("profile_json"),
+                    row.get("profile_updated_at", ""),
+                    int(row.get("analyzed_material_count", 0)),
+                    int(row.get("analyzed_item_count", 0)),
+                    row.get("playbook_json"),
+                    row.get("playbook_updated_at", ""),
+                    row.get("obsidian_rel_path", ""),
+                    remote_ts,
+                    cid,
+                ),
+            )
 
     # 9. Settings (selective + LWW: never overwrite vault_path or sync_*)
     remote_settings = payload.get("settings") or {}

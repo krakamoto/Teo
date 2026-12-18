@@ -1,0 +1,1107 @@
+"""Unit tests for critical optimizations/security fixes and the Exam Preparation feature."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image
+
+TEO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(TEO_ROOT) not in sys.path:
+    sys.path.insert(0, str(TEO_ROOT))
+
+_BOOT_TMP_DIR = Path(tempfile.mkdtemp(dir="/tmp", prefix="teo_exam_boot_"))
+os.environ["TEO_DB_PATH"] = str(_BOOT_TMP_DIR / "boot.db")
+
+import app.agy_client as agy_client  # noqa: E402
+import app.auth as auth  # noqa: E402
+import app.config as app_config  # noqa: E402
+import app.db as app_db  # noqa: E402
+import app.exam_prompts as exam_prompts  # noqa: E402
+import app.exam_routes as exam_routes  # noqa: E402
+import app.exam_service as exam_service  # noqa: E402
+import app.main as app_main  # noqa: E402
+import app.notation as notation  # noqa: E402
+import app.obsidian as obsidian  # noqa: E402
+import app.sync_client as sync_client  # noqa: E402
+import app.vault_maintenance as vault_maintenance  # noqa: E402
+from test_m1_foundation import ASGITestClient  # noqa: E402
+from test_m3_vault_webdav import _raw_webdav  # noqa: E402
+
+
+def _make_png_bytes(color=(255, 255, 255), size=(120, 90)) -> bytes:
+    im = Image.new("RGB", size, color)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _FakeUploadFile:
+    def __init__(self, filename: str, payload: bytes, content_type: str = "image/png") -> None:
+        self.filename = filename
+        self._payload = payload
+        self.content_type = content_type
+        self._offset = 0
+
+    async def read(self, size: int = -1) -> bytes:
+        if self._offset >= len(self._payload):
+            return b""
+        if size is None or size < 0:
+            chunk = self._payload[self._offset :]
+        else:
+            chunk = self._payload[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
+
+    async def close(self) -> None:
+        return None
+
+
+class ExamPrepAndOptimizationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(dir="/tmp", prefix="teo_exam_test_"))
+        self.db_path = self.tmp / "study.db"
+        self.vault_dir = self.tmp / "vault"
+        self.uploads_dir = self.tmp / "uploads"
+        self.backups_dir = self.tmp / "backups"
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+
+        self._orig_paths = (
+            app_config.DB_PATH,
+            app_db.DB_PATH,
+            app_config.UPLOADS_DIR,
+            app_main.UPLOADS_DIR,
+            app_config.BACKUPS_DIR,
+            obsidian.BACKUPS_DIR,
+        )
+        app_config.DB_PATH = self.db_path
+        app_db.DB_PATH = self.db_path
+        app_config.UPLOADS_DIR = self.uploads_dir
+        app_main.UPLOADS_DIR = self.uploads_dir
+        app_config.BACKUPS_DIR = self.backups_dir
+        obsidian.BACKUPS_DIR = self.backups_dir
+
+        app_db.init_db()
+        with app_db.get_db() as conn:
+            app_db.set_setting(conn, "vault_path", str(self.vault_dir))
+
+        self.client = ASGITestClient(app_main.app)
+        self._orig_env = {
+            k: os.environ.get(k)
+            for k in ("WEBDAV_ENABLED", "WEBDAV_USERNAME", "WEBDAV_PASSWORD", "TRUST_PROXY", "APP_PASSWORD")
+        }
+
+    def tearDown(self) -> None:
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        (
+            app_config.DB_PATH,
+            app_db.DB_PATH,
+            app_config.UPLOADS_DIR,
+            app_main.UPLOADS_DIR,
+            app_config.BACKUPS_DIR,
+            obsidian.BACKUPS_DIR,
+        ) = self._orig_paths
+        sync_client.set_event_loop(None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # 1. Core Security, Sync & Performance Fixes
+    # ------------------------------------------------------------------
+
+    def test_notation_handles_backticked_lesson_tags(self) -> None:
+        md = (
+            "# Notazione — SdC\n\n"
+            "## Convenzioni tipografiche\n\n- Vettori in grassetto.\n\n"
+            "## Registro simboli\n\n"
+            "| Simbolo | Significato | Note / Convenzione | Lezione |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `$\\sigma$` | Sforzo normale | | `001` |\n"
+            "| `$\\varepsilon$` | Deformazione | | `globale` |\n"
+            "| `$\\tau$` | Taglio | | `005` |\n"
+        )
+        filtered = notation.filter_notation_for_lesson(
+            md,
+            lesson_prefix="002",
+            prior_prefixes={"001"},
+        )
+        self.assertIn(r"\sigma", filtered)
+        self.assertIn(r"\varepsilon", filtered)
+        self.assertNotIn(r"\tau", filtered)
+
+    def test_schedule_push_from_worker_thread_and_rclone_preserves_primary_cursor(self) -> None:
+        called = threading.Event()
+
+        async def fake_sync_now(direction="both"):
+            called.set()
+            return {"ok": True, "via": "server", "synced_at": app_db.now_iso()}
+
+        async def run_test():
+            sync_client.set_event_loop(asyncio.get_running_loop())
+            with app_db.get_db() as conn:
+                app_db.set_setting(conn, "sync_enabled", "true")
+                app_db.set_setting(conn, "sync_server_url", "http://127.0.0.1:9999")
+                app_db.set_setting(conn, "sync_last_at", "2026-12-01T00:00:00Z")
+
+            with mock.patch.object(sync_client, "sync_now", side_effect=fake_sync_now):
+                t = threading.Thread(target=lambda: sync_client.schedule_push(delay=0.02))
+                t.start()
+                t.join()
+                await asyncio.sleep(0.08)
+                self.assertTrue(called.is_set())
+
+            # Rclone fallback when primary server is configured must NOT advance sync_last_at
+            with mock.patch("app.sync_fallback.sync_via_rclone", return_value={"ok": True, "via": "rclone_fallback"}):
+                await sync_client._run_rclone_fallback(
+                    "gdrive:TeoSync",
+                    "dev1",
+                    "push",
+                    "2026-12-10T00:00:00Z",
+                    server_err="unreachable",
+                    has_primary_server=True,
+                )
+            with app_db.get_db() as conn:
+                self.assertEqual(app_db.get_setting(conn, "sync_last_at"), "2026-12-01T00:00:00Z")
+                self.assertEqual(app_db.get_setting(conn, "sync_fallback_last_at"), "2026-12-10T00:00:00Z")
+
+        asyncio.run(run_test())
+
+    def test_webdav_blocks_root_overwrite_and_oversized_put(self) -> None:
+        os.environ["WEBDAV_ENABLED"] = "true"
+        os.environ["WEBDAV_USERNAME"] = "teo"
+        os.environ["WEBDAV_PASSWORD"] = "pass123"
+        auth_h = {"authorization": "Basic " + base64.b64encode(b"teo:pass123").decode("ascii")}
+
+        (self.vault_dir / "Corso").mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / "Corso" / "Nota.md").write_text("# Keep me", encoding="utf-8")
+
+        # MOVE into /webdav/ must return 403 and NEVER wipe vault_root
+        st, _, _ = asyncio.run(
+            _raw_webdav("MOVE", "/webdav/Corso/Nota.md", headers={**auth_h, "destination": "/webdav/"})
+        )
+        self.assertEqual(st, 403)
+        self.assertTrue((self.vault_dir / "Corso" / "Nota.md").is_file())
+
+        # COPY folder into its own descendant must return 403
+        st_sub, _, _ = asyncio.run(
+            _raw_webdav("COPY", "/webdav/Corso", headers={**auth_h, "destination": "/webdav/Corso/sub"})
+        )
+        self.assertEqual(st_sub, 403)
+
+        # PUT exceeding WEBDAV_MAX_UPLOAD_MB returns 413 cleanly
+        with mock.patch.object(app_config, "WEBDAV_MAX_UPLOAD_MB", 0):
+            st_big, _, _ = asyncio.run(
+                _raw_webdav("PUT", "/webdav/Corso/big.md", headers=auth_h, body=b"abc")
+            )
+            self.assertEqual(st_big, 413)
+
+    def test_clean_broken_wikilinks_preserves_code_blocks_and_svg_sanitization(self) -> None:
+        note = self.vault_dir / "Script.md"
+        note.write_text(
+            "Testo con [[LinkMorto]] fuori.\n\n"
+            "```bash\nif [[ -f foo ]]; then echo ok; fi\n```\n\n"
+            "Inline `[[InCode]]` deve restare.\n",
+            encoding="utf-8",
+        )
+        res = vault_maintenance.clean_broken_wikilinks(self.vault_dir, dry_run=False, rebuild_indexes=False)
+        self.assertEqual(res["removed_links"], 1)
+        cleaned = note.read_text(encoding="utf-8")
+        self.assertNotIn("[[LinkMorto]]", cleaned)
+        self.assertIn("[[ -f foo ]]", cleaned)
+        self.assertIn("[[InCode]]", cleaned)
+
+        bad_svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>'
+        self.assertIsNone(obsidian.normalize_and_validate_svg(bad_svg))
+        bad_onload = '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>'
+        self.assertIsNone(obsidian.normalize_and_validate_svg(bad_onload))
+        b64_evil = base64.b64encode(bad_svg.encode("utf-8")).decode("ascii")
+        md_in = f'<teo-file name="evil.svg" encoding="base64">{b64_evil}</teo-file>'
+        out_md, saved = obsidian.extract_and_save_vault_attachments(self.vault_dir, "Mat", "Mat", md_in)
+        self.assertEqual(saved, [])
+        self.assertIn("<teo-file", out_md)
+
+    def test_agy_client_structured_output_and_middle_truncation(self) -> None:
+        long_prompt = "HEAD_ANCHOR\n" + ("X" * 5000) + "\nTAIL_QUESTION"
+        clipped = agy_client.truncate_prompt_bytes(long_prompt, max_bytes=1200)
+        self.assertIn("HEAD_ANCHOR", clipped)
+        self.assertIn("TAIL_QUESTION", clipped)
+
+        class FakeStructuredProc:
+            returncode = 0
+
+            async def communicate(self):
+                payload = json.dumps(
+                    {
+                        "status": "SUCCESS",
+                        "response": "Ecco il risultato:",
+                        "structured_output": {"title": "OK", "items": [1]},
+                        "usage": {"total_tokens": 10},
+                    }
+                ).encode("utf-8")
+                return payload, b""
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*cmd, **kwargs):
+            return FakeStructuredProc()
+
+        async def run_it():
+            with mock.patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                data, _ = await agy_client.run_prompt_json("Test", {"type": "object"}, "gemini-4-neon-medium")
+            self.assertEqual(data["title"], "OK")
+
+        asyncio.run(run_it())
+
+    def test_trust_proxy_uses_rightmost_xff_and_lessons_list_omits_blob(self) -> None:
+        os.environ["TRUST_PROXY"] = "true"
+        ip = auth.get_client_ip_from_scope(
+            {"headers": [(b"x-forwarded-for", b"1.2.3.4, 198.51.100.7")], "client": ("127.0.0.1", 1111)}
+        )
+        self.assertEqual(ip, "198.51.100.7")
+
+        # Create course + lesson + upload and verify GET lessons omits content_md & DELETE cleans upload
+        c_res = self.client.post("/api/courses", json_body={"name": "SdC"}).json()
+        cid = c_res["course"]["id"]
+        l_res = self.client.post(
+            f"/api/courses/{cid}/lessons",
+            json_body={"title": "Trave", "content_md": "Contenuto molto lungo"},
+        ).json()
+        lid = l_res["lesson"]["id"]
+
+        up_file = self.uploads_dir / f"lesson_{lid[:8]}_x.pdf"
+        up_file.write_bytes(b"%PDF-1.4")
+        with app_db.get_db() as conn:
+            conn.execute(
+                "INSERT INTO lesson_sources (id, lesson_id, source_type, label, path, created_at) VALUES (?,?,?,?,?,?)",
+                ("src1", lid, "pdf_upload", "x.pdf", up_file.name, app_db.now_iso()),
+            )
+
+        list_res = self.client.get(f"/api/courses/{cid}/lessons")
+        self.assertEqual(list_res.status_code, 200)
+        lesson_item = list_res.json()["lessons"][0]
+        self.assertTrue(lesson_item["has_content"])
+        self.assertNotIn("content_md", lesson_item)
+
+        del_res = self.client.delete(f"/api/courses/{cid}")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertFalse(up_file.exists())
+
+    # ------------------------------------------------------------------
+    # 2. Exam Prep End-to-End Feature Tests
+    # ------------------------------------------------------------------
+
+    def _seed_course_with_lessons(self):
+        c_res = self.client.post(
+            "/api/courses",
+            json_body={"name": "Scienza delle Costruzioni", "obsidian_folder": "Uni/SdC"},
+        ).json()
+        cid = c_res["course"]["id"]
+        (self.vault_dir / "Uni" / "SdC").mkdir(parents=True, exist_ok=True)
+
+        l1 = self.client.post(
+            f"/api/courses/{cid}/lessons",
+            json_body={"title": "Cinematica dei continui", "status": "completata", "content_md": "# Cinematica\nTensore $\\mathbf{E}$."},
+        ).json()["lesson"]
+        l2 = self.client.post(
+            f"/api/courses/{cid}/lessons",
+            json_body={"title": "Teorema di Von Mises", "status": "in_corso", "content_md": "# Von Mises\nCriterio energetico $\\sigma_{eq}$."},
+        ).json()["lesson"]
+        l3 = self.client.post(
+            f"/api/courses/{cid}/lessons",
+            json_body={"title": "Instabilità Euleriana", "status": "da_fare", "content_md": "# Carico critico\n$P_{cr} = \\pi^2 EI / L^2$."},
+        ).json()["lesson"]
+
+        # Add a doubt on l1 and a failed quiz attempt on l1
+        self.client.post(
+            f"/api/lessons/{l1['id']}/doubts",
+            json_body={"topic": "Deformazioni principali", "detail": "Segno degli autovalori"},
+        )
+        with app_db.get_db() as conn:
+            conn.execute(
+                "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                (
+                    "# Notazione\n\n## Registro simboli\n\n| Simbolo | Significato | Note | Lezione |\n| :--- | :--- | :--- | :--- |\n"
+                    "| `$\\mathbf{E}$` | Tensore deformazione | | `001` |\n| `$P_{cr}$` | Carico critico | | `003` |\n",
+                    app_db.now_iso(),
+                    cid,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO quizzes (id, lesson_id, title, questions_json, model, created_at) VALUES (?,?,?,?,?,?)",
+                (
+                    "qz1",
+                    l1["id"],
+                    "Quiz Cinematica",
+                    json.dumps(
+                        [
+                            {
+                                "question": "Cos'è la parte emisimmetrica?",
+                                "options": ["Rotazione rigida", "Deformazione", "Taglio", "Dilatazione"],
+                                "correct_index": 0,
+                                "explanation": "Rotazione infinitesima.",
+                                "topic": "Rotazione rigida",
+                            }
+                        ]
+                    ),
+                    "fast",
+                    app_db.now_iso(),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO quiz_attempts (id, quiz_id, lesson_id, score, total, answers_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                ("att1", "qz1", l1["id"], 0, 1, "[1]", app_db.now_iso()),
+            )
+        return cid, l1, l2, l3
+
+    def test_scope_readiness_and_prompt_isolation(self) -> None:
+        cid, l1, l2, l3 = self._seed_course_with_lessons()
+        with app_db.get_db() as conn:
+            course = dict(conn.execute("SELECT * FROM courses WHERE id = ?", (cid,)).fetchone())
+            lessons = [dict(r) for r in conn.execute("SELECT * FROM lessons WHERE course_id = ? ORDER BY position", (cid,)).fetchall()]
+
+            allowed, excluded, lmap = exam_service.resolve_course_scope(lessons, scope_mode="completed")
+            self.assertEqual([l["id"] for l in allowed], [l1["id"]])
+            self.assertEqual([l["id"] for l in excluded], [l2["id"], l3["id"]])
+
+            allowed2, _, _ = exam_service.resolve_course_scope(lessons, scope_mode="completed_and_in_progress")
+            self.assertEqual([l["id"] for l in allowed2], [l1["id"], l2["id"]])
+
+            allowed_rng, _, _ = exam_service.resolve_course_scope(lessons, scope_mode="range", range_end_position=2)
+            self.assertEqual([l["id"] for l in allowed_rng], [l1["id"], l2["id"]])
+
+            allowed_man, _, _ = exam_service.resolve_course_scope(lessons, scope_mode="manual", manual_lesson_ids=[l2["id"]])
+            self.assertEqual([l["id"] for l in allowed_man], [l2["id"]])
+
+            allowed_all, excluded_all, _ = exam_service.resolve_course_scope(lessons, scope_mode="all")
+            self.assertEqual(len(allowed_all), 3)
+            self.assertEqual(len(excluded_all), 0)
+
+            allowed_ids = {l1["id"]}
+            self.assertEqual(
+                exam_service.compute_item_readiness({"lesson_ids": [l1["id"]]}, allowed_ids, lmap)["readiness"],
+                "pronto",
+            )
+            self.assertEqual(
+                exam_service.compute_item_readiness({"lesson_ids": [l1["id"], l3["id"]]}, allowed_ids, lmap)["readiness"],
+                "parziale",
+            )
+            self.assertEqual(
+                exam_service.compute_item_readiness({"lesson_ids": [l3["id"]]}, allowed_ids, lmap)["readiness"],
+                "futuro",
+            )
+            self.assertEqual(
+                exam_service.compute_item_readiness({"lesson_ids": []}, allowed_ids, lmap)["readiness"],
+                "da_mappare",
+            )
+
+            ctx = exam_service.build_course_context_bundle(conn, course, allowed, prioritize_weak=True)
+            prompt = exam_prompts.build_written_generate_prompt(
+                course_name=course["name"],
+                mode="written_single",
+                num_exercises=1,
+                difficulty="esame",
+                allowed_lessons_context=ctx["allowed_context"],
+                excluded_lessons=excluded,
+                course_notation=ctx["filtered_notation"],
+                weak_signals_text=ctx["weak_text"],
+                reference_items=[],
+                adapt_mixed=True,
+            )
+            self.assertIn("Cinematica dei continui", prompt)
+            self.assertIn("Deformazioni principali", prompt)
+            self.assertIn("Rotazione rigida", prompt)
+            self.assertIn(r"\mathbf{E}", prompt)
+            self.assertNotIn("P_{cr}", prompt)
+            self.assertIn("Instabilità Euleriana", prompt)
+
+    def test_exam_archive_generation_grading_oral_doubts_obsidian_and_sync(self) -> None:
+        cid, l1, l2, l3 = self._seed_course_with_lessons()
+
+        # 1. Create text material and run mocked extraction
+        async def fake_run_json(prompt, schema, model, **kwargs):
+            purpose = kwargs.get("purpose", "")
+            if purpose == "esame_estrazione":
+                return (
+                    {
+                        "items": [
+                            {
+                                "item_type": "scritto",
+                                "title": "Analisi deformazione piana",
+                                "prompt_md": "Calcola gli autovalori di $\\mathbf{E}$.",
+                                "solution_md": "Risolvi $\\det(\\mathbf{E}-\\lambda\\mathbf{I})=0$.",
+                                "points": "10 pt",
+                                "difficulty": "esame",
+                                "topics": ["Cinematica"],
+                                "matched_lesson_ids": [l1["id"]],
+                            },
+                            {
+                                "item_type": "orale",
+                                "title": "Domanda su Von Mises e Instabilità",
+                                "prompt_md": "Confronta Von Mises con il carico critico euleriano.",
+                                "solution_md": "",
+                                "points": "",
+                                "difficulty": "esame",
+                                "topics": ["Resistenza", "Instabilità"],
+                                "matched_lesson_ids": [l2["id"], l3["id"]],
+                            },
+                        ]
+                    },
+                    {"total_tokens": 100},
+                )
+            if purpose == "esame_scritto_genera":
+                return (
+                    {
+                        "title": "Simulazione Analisi Tensore",
+                        "exercises": [
+                            {
+                                "title": "Deformazioni principali",
+                                "statement_md": (
+                                    "Determina le direzioni principali.\n\n"
+                                    '<teo-file name="fig-esame-1.svg">'
+                                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="10" y="10" width="80" height="80" fill="#fff" stroke="#000"/></svg>'
+                                    "</teo-file>"
+                                ),
+                                "points": "15 pt",
+                                "difficulty": "esame",
+                                "lesson_ids": [l1["id"]],
+                                "topics": ["Autovalori"],
+                                "hints": ["Hint 1", "Hint 2", "Hint 3"],
+                                "solution_md": "Soluzione passo-passo.",
+                            }
+                        ],
+                    },
+                    {"total_tokens": 200},
+                )
+            if purpose == "esame_correzione":
+                return (
+                    {
+                        "score": 12.0,
+                        "max_score": 15.0,
+                        "verdict": "parziale",
+                        "summary": "Impostazione corretta, errore di segno finale.",
+                        "feedback_md": "Buona matrice iniziale, rivedi il segno della traccia.",
+                        "errors": [
+                            {
+                                "topic": "Segno invariante I1",
+                                "detail": "Hai invertito il segno nel polinomio caratteristico.",
+                                "lesson_id": l1["id"],
+                            }
+                        ],
+                    },
+                    {"total_tokens": 150},
+                )
+            if purpose == "esame_orale_schede":
+                return (
+                    {
+                        "title": "Schede Cinematica",
+                        "cards": [
+                            {
+                                "title": "Tensore delle piccole deformazioni",
+                                "question_md": "Definisca il tensore $\\mathbf{E}$ e il suo significato.",
+                                "key_points": ["Parte simmetrica gradiente", "Allungamenti e scorrimenti"],
+                                "common_traps": ["Dimenticare ipotesi piccoli spostamenti"],
+                                "model_answer_md": "Risposta completa.",
+                                "lesson_ids": [l1["id"]],
+                                "topics": ["Cinematica"],
+                            }
+                        ],
+                    },
+                    {"total_tokens": 120},
+                )
+            if purpose == "esame_orale_valuta":
+                return (
+                    {
+                        "score_30": 27,
+                        "verdict": "Buona preparazione",
+                        "summary": "Esposizione chiara sulle ipotesi.",
+                        "strengths": ["Linearizzazione corretta"],
+                        "gaps": [
+                            {
+                                "topic": "Scorrimento angolare",
+                                "detail": "Confusione fattore 1/2 su gamma_xy.",
+                                "lesson_id": l1["id"],
+                            }
+                        ],
+                        "study_plan_md": "Rivedi la lezione 001.",
+                    },
+                    {"total_tokens": 140},
+                )
+            raise AssertionError(f"Unexpected purpose: {purpose}")
+
+        async def fake_stream_prompt(prompt, model, **kwargs):
+            yield {"type": "delta", "text": "Domanda di prova: "}
+            yield {"type": "delta", "text": "spiega $\\mathbf{E}$."}
+            yield {"type": "done", "response": "Domanda di prova: spiega $\\mathbf{E}$.", "usage": {"total_tokens": 80}}
+
+        with mock.patch.object(agy_client, "run_prompt_json", side_effect=fake_run_json), \
+             mock.patch.object(agy_client, "stream_prompt", side_effect=fake_stream_prompt):
+
+            async def run_flow():
+                # A. Create text material with auto_split and wait for background extraction task
+                res_mat = await exam_routes.api_create_exam_text_material(
+                    cid,
+                    exam_routes.ExamTextMaterialCreate(
+                        title="Appello Luglio",
+                        exam_type="misto",
+                        has_solution=True,
+                        raw_text="Esercizio 1: Autovalori...\nDomanda 2: Von Mises vs Eulero",
+                        auto_split=True,
+                    ),
+                )
+                mid = res_mat["material"]["id"]
+                task = exam_service._ACTIVE_EXTRACTION_TASKS.get(mid)
+                if task:
+                    await task
+
+                # Verify overview shows readiness badges (item 1 pronto, item 2 futuro under completed scope)
+                ov_resp = await self.client._request_async(
+                    "GET",
+                    f"/api/courses/{cid}/exam/overview?scope_mode=completed",
+                    client=("127.0.0.1", 12345),
+                    headers=None,
+                    json_body=None,
+                    use_cookies=True,
+                )
+                self.assertEqual(ov_resp.status_code, 200)
+                ov = ov_resp.json()
+                self.assertEqual(len(ov["items"]), 2)
+                by_title = {it["title"]: it for it in ov["items"]}
+                self.assertEqual(by_title["Analisi deformazione piana"]["readiness"], "pronto")
+                self.assertEqual(by_title["Domanda su Von Mises e Instabilità"]["readiness"], "futuro")
+
+                # Update item manually
+                item1_id = by_title["Analisi deformazione piana"]["id"]
+                upd = exam_routes.api_update_exam_item(
+                    item1_id, exam_routes.ExamBankItemUpdate(points="12 pt")
+                )
+                self.assertEqual(upd["item"]["points"], "12 pt")
+
+                # B. Generate verbatim session (0 tokens)
+                verb_res = await exam_routes.api_generate_exam_session(
+                    cid,
+                    exam_routes.ExamSessionGenerateRequest(
+                        mode="written_single",
+                        scope_mode="completed",
+                        source_item_ids=[item1_id],
+                        use_verbatim=True,
+                    ),
+                )
+                self.assertEqual(verb_res["session"]["exercises"][0]["points"], "12 pt")
+
+                # C. Generate AI written session + SVG asset serving
+                wr_res = await exam_routes.api_generate_exam_session(
+                    cid,
+                    exam_routes.ExamSessionGenerateRequest(
+                        mode="written_mock",
+                        scope_mode="completed",
+                        num_items=1,
+                        timer_minutes=60,
+                    ),
+                )
+                sid = wr_res["session"]["id"]
+                stmt_md = wr_res["session"]["exercises"][0]["statement_md"]
+                self.assertIn(f"/api/exams/session-assets/{cid}/{sid}/", stmt_md)
+                svg_name = stmt_md.split(f"/api/exams/session-assets/{cid}/{sid}/")[1].split(")")[0]
+                asset_resp = await exam_routes.api_get_exam_session_asset(cid, sid, svg_name)
+                self.assertIn(b"<svg", asset_resp.body)
+
+                # D. Grade written exercise with text + uploaded handwritten PNG
+                fake_photo = _FakeUploadFile("foglio.png", _make_png_bytes((245, 245, 245)))
+                grade_res = await exam_routes.api_grade_exam_exercise(
+                    sid,
+                    0,
+                    answer_text="Calcolo $\\det(E - \\lambda I)$",
+                    model="",
+                    files=[fake_photo],
+                )
+                self.assertEqual(grade_res["grading"]["score"], 12.0)
+                self.assertEqual(len(grade_res["exercise"]["answer_attachments"]), 1)
+
+                # E. Send error to lesson_doubts
+                doubt_res = exam_routes.api_exam_send_doubt(
+                    sid,
+                    exam_routes.ExamSendDoubtRequest(
+                        lesson_id=l1["id"],
+                        topic="Segno invariante I1",
+                        detail="Rivedere segno nel polinomio",
+                    ),
+                )
+                self.assertEqual(doubt_res["doubt"]["source"], "exam")
+
+                # F. Q&A SSE on written exercise
+                qa_resp = await exam_routes.api_ask_exam_exercise(
+                    sid, 0, exam_routes.ExamAskRequest(question="Perché cambia segno?")
+                )
+                qa_chunks = []
+                async for ch in qa_resp.body_iterator:
+                    qa_chunks.append(ch if isinstance(ch, str) else ch.decode("utf-8"))
+                self.assertIn('"type": "done"', "".join(qa_chunks))
+
+                # G. Export written session to Obsidian in Esami/ and verify lesson isolation
+                exp_res = exam_routes.api_export_exam_session_obsidian(sid)
+                self.assertIn("/Esami/", exp_res["rel_path"])
+                self.assertTrue((self.vault_dir / exp_res["rel_path"]).is_file())
+                top_notes = obsidian.list_vault_notes(self.vault_dir, folder="Uni/SdC", recursive=False)
+                self.assertFalse(any("Esami" in n["rel_path"] for n in top_notes))
+
+                # H. Oral cards + self rating
+                cards_res = await exam_routes.api_generate_exam_session(
+                    cid,
+                    exam_routes.ExamSessionGenerateRequest(mode="oral_cards", scope_mode="completed", num_items=1),
+                )
+                csid = cards_res["session"]["id"]
+                rated = exam_routes.api_update_exam_exercise(
+                    csid, 0, exam_routes.ExamExerciseDraftUpdate(self_rating="incerto")
+                )
+                self.assertEqual(rated["exercise"]["self_rating"], "incerto")
+
+                # I. Oral interview: opening + SSE turn with photo + /30 evaluation
+                oral_res = await exam_routes.api_generate_exam_session(
+                    cid,
+                    exam_routes.ExamSessionGenerateRequest(mode="oral_interview", scope_mode="completed"),
+                )
+                osid = oral_res["session"]["id"]
+                self.assertEqual(len(oral_res["messages"]), 1)
+
+                turn_resp = await exam_routes.api_oral_interview_turn(
+                    osid,
+                    message="È la parte simmetrica del gradiente di spostamento.",
+                    model="",
+                    files=[_FakeUploadFile("schema.png", _make_png_bytes((250, 250, 250)))],
+                )
+                turn_chunks = []
+                async for ch in turn_resp.body_iterator:
+                    turn_chunks.append(ch if isinstance(ch, str) else ch.decode("utf-8"))
+                self.assertIn('"type": "done"', "".join(turn_chunks))
+
+                eval_res = await exam_routes.api_evaluate_oral_interview(osid)
+                self.assertEqual(eval_res["evaluation"]["score_30"], 27)
+                self.assertEqual(eval_res["session"]["status"], "completata")
+
+                # J. Sync dump + merge round-trip + tombstone cascade on second temp DB
+                with app_db.get_db() as conn:
+                    dump = app_db.get_sync_dump_payload(conn)
+                self.assertGreaterEqual(len(dump["exam_materials"]), 1)
+                self.assertGreaterEqual(len(dump["exam_bank_items"]), 2)
+                self.assertGreaterEqual(len(dump["exam_sessions"]), 3)
+                self.assertGreaterEqual(len(dump["exam_session_messages"]), 3)
+
+                peer_db = self.tmp / "peer.db"
+                orig_db = (app_config.DB_PATH, app_db.DB_PATH)
+                try:
+                    app_config.DB_PATH = peer_db
+                    app_db.DB_PATH = peer_db
+                    app_db.init_db()
+                    with app_db.get_db() as pconn:
+                        app_db.merge_sync_payload(pconn, dump)
+                        self.assertEqual(
+                            pconn.execute("SELECT COUNT(*) FROM exam_bank_items").fetchone()[0],
+                            len(dump["exam_bank_items"]),
+                        )
+                finally:
+                    app_config.DB_PATH, app_db.DB_PATH = orig_db
+
+                # Delete course records tombstones for exam tables and cleans uploads dir
+                del_c = await self.client._request_async(
+                    "DELETE",
+                    f"/api/courses/{cid}",
+                    client=("127.0.0.1", 12345),
+                    headers=None,
+                    json_body=None,
+                    use_cookies=True,
+                )
+                self.assertEqual(del_c.status_code, 200)
+                with app_db.get_db() as conn:
+                    t_names = {r[0] for r in conn.execute("SELECT DISTINCT table_name FROM sync_deletions").fetchall()}
+                self.assertIn("exam_materials", t_names)
+                self.assertIn("exam_bank_items", t_names)
+                self.assertIn("exam_sessions", t_names)
+                self.assertFalse((self.uploads_dir / "exams" / cid).exists())
+
+            asyncio.run(run_flow())
+
+    def test_exam_v2_bulk_upload_duration_profile_playbook_strategies_and_sync(self):
+        cid = app_db.new_id()
+        l1 = {"id": app_db.new_id()}
+        l2 = {"id": app_db.new_id()}
+        ts = app_db.now_iso()
+        with app_db.get_db() as conn:
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, notation_md, notation_updated_at, created_at) "
+                "VALUES (?, ?, ?, '', '', '', ?)",
+                (cid, "Meccanica Orbitale", "Uni/MO", ts),
+            )
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+                "VALUES (?, ?, 1, '001', 'Problema dei due corpi', 'completata', 'Uni/MO/001.md', ?, ?, ?)",
+                (l1["id"], cid, "Equazione delle orbite: $r = \\frac{p}{1 + e\\cos\\theta}$. Vis-viva: $v^2 = \\mu(2/r - 1/a)$.", ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+                "VALUES (?, ?, 2, '002', 'Perturbazioni J2', 'da_fare', 'Uni/MO/002.md', ?, ?, ?)",
+                (l2["id"], cid, "Precessione nodale dovuta a $J_2$.", ts, ts),
+            )
+
+        # Two Obsidian exam notes
+        mo_dir = self.vault_dir / "Uni" / "MO"
+        mo_dir.mkdir(parents=True, exist_ok=True)
+        (mo_dir / "Appello_2025-06-15.md").write_text(
+            "Tempo: 90 minuti.\nCalcolare semiasse maggiore $a$ e velocità al pericentro.", encoding="utf-8"
+        )
+        (mo_dir / "Appello_2025-07-20.md").write_text(
+            "Discutere effetto di $J_2$ sulla precessione del nodo ascendente.", encoding="utf-8"
+        )
+
+        captured_prompts: list[tuple[str, str]] = []
+
+        async def fake_run_json(prompt, schema, model, cwd=None, purpose="", add_dirs=None, timeout=None):
+            captured_prompts.append((purpose, prompt))
+            if purpose == "esame_estrazione":
+                return (
+                    {
+                        "detected_duration_minutes": 90 if "Tempo: 90 minuti" in prompt else 0,
+                        "warnings": [],
+                        "items": [
+                            {
+                                "item_type": "scritto",
+                                "title": "Orbita ellittica" if "semiasse" in prompt else "Precessione J2",
+                                "prompt_md": "Calcola $a$ e $v_p$." if "semiasse" in prompt else "Calcola $\\dot{\\Omega}$ da $J_2$.",
+                                "solution_md": "Usa vis-viva." if "semiasse" in prompt else "Usa formula $J_2$.",
+                                "points": "15 pt",
+                                "difficulty": "esame",
+                                "topics": ["orbite"],
+                                "matched_lesson_ids": [l1["id"]] if "semiasse" in prompt else [l2["id"]],
+                                "figures": [],
+                            }
+                        ],
+                    },
+                    {"total_tokens": 80},
+                )
+            if purpose == "esame_profilo":
+                return (
+                    {
+                        "typical_duration_minutes": 90,
+                        "typical_exercise_count": 2,
+                        "summary_md": "Scritto tipico da 90 min su due corpi e $J_2$.",
+                        "typical_structure_md": "Due problemi da 15 pt.",
+                        "recurring_archetypes": [
+                            {
+                                "name": "Caratterizzazione orbita kepleriana",
+                                "frequency": "molto_alta",
+                                "item_type": "scritto",
+                                "typical_points": "15 pt",
+                                "typical_minutes": 40,
+                                "description_md": "Ricavare $a, e, v_p$ da dati al pericentro/apocentro.",
+                                "lesson_ids": [l1["id"], "non-existent-id"],
+                                "common_pitfalls": ["Confondere raggio e quota"],
+                            }
+                        ],
+                        "topic_weights": [
+                            {"topic": "Due corpi", "weight_pct": 60, "lesson_ids": [l1["id"]], "notes": "Frequente"},
+                            {"topic": "Perturbazioni J2", "weight_pct": 40, "lesson_ids": [l2["id"]], "notes": "Secondo esercizio"},
+                        ],
+                        "professor_style_traps": ["Attenzione a km vs m"],
+                    },
+                    {"total_tokens": 120},
+                )
+            if purpose == "esame_strategia_corso":
+                return (
+                    {
+                        "title": "Playbook Scritto — 90 min",
+                        "overview_md": "Inizia dai calcoli simbolici sulla vis-viva.",
+                        "attack_order": [
+                            {"step": 1, "target_archetype": "Caratterizzazione orbita kepleriana", "recommended_minutes": 40, "why_md": "Alta resa."},
+                        ],
+                        "archetype_strategies": [
+                            {
+                                "archetype_name": "Caratterizzazione orbita kepleriana",
+                                "lesson_ids": [l1["id"], l2["id"]],  # l2 should be filtered out
+                                "recommended_method": "Equazione vis-viva simbolica",
+                                "why_best_for_constraints_md": "Riduce al minimo gli errori aritmetici.",
+                                "step_by_step_plan_md": "1. Isola $a$ da $r_p, r_a$. 2. Applica vis-viva.",
+                                "shortcuts_and_checks": ["Controlla $v_p > v_a$"],
+                                "avoid_mistakes": ["Non inserire numeri troppo presto"],
+                            }
+                        ],
+                        "anti_error_checklist": ["Verifica unità SI (m, s)"],
+                        "out_of_scope_warnings": ["Perturbazioni J2 richiede la lezione 002 (da fare)."],
+                    },
+                    {"total_tokens": 150},
+                )
+            if purpose == "esame_scritto_genera":
+                return (
+                    {
+                        "title": "Simulazione 60 min",
+                        "exercises": [
+                            {
+                                "title": "Orbita ellittica terrestre",
+                                "statement_md": "Determina $a$ e $v_p$.",
+                                "points": "15 pt",
+                                "estimated_minutes": 25,
+                                "difficulty": "esame",
+                                "lesson_ids": [l1["id"]],
+                                "topics": ["vis-viva"],
+                                "hints": ["h1", "h2", "h3"],
+                                "solution_md": "Soluzione passo-passo.",
+                            },
+                            {
+                                "title": "Velocità di fuga",
+                                "statement_md": "Calcola $v_{esc}$.",
+                                "points": "15 pt",
+                                "estimated_minutes": 25,
+                                "difficulty": "esame",
+                                "lesson_ids": [l1["id"]],
+                                "topics": ["energia"],
+                                "hints": ["h1", "h2", "h3"],
+                                "solution_md": "Soluzione fuga.",
+                            },
+                        ],
+                    },
+                    {"total_tokens": 180},
+                )
+            if purpose == "esame_strategia_esercizio":
+                return (
+                    {
+                        "recommended_method": "Conservazione energia + vis-viva",
+                        "estimated_minutes": 22,
+                        "why_best_md": "Evita algebra pesante.",
+                        "alternative_methods_md": "Integrazione diretta troppo lunga.",
+                        "step_by_step_strategy_md": "1. Converti quota in raggio $r = R_T + h$.",
+                        "anti_error_checks": ["Controlla $\\mu$ in $\\mathrm{m^3/s^2}$"],
+                        "time_allocation": [
+                            {"phase": "Lettura e setup", "minutes": 5, "focus": "Unità SI"},
+                            {"phase": "Calcolo simbolico", "minutes": 17, "focus": "Vis-viva"},
+                        ],
+                        "out_of_scope_warning": "",
+                    },
+                    {"total_tokens": 100},
+                )
+            raise AssertionError(f"Unexpected purpose: {purpose}")
+
+        async def run_flow():
+            with mock.patch("app.agy_client.run_prompt_json", side_effect=fake_run_json):
+                # 1. Bulk upload files: separate (2 files -> 2 materials) vs single (2 files -> 1 material)
+                sep_res = await exam_routes.api_upload_exam_material(
+                    cid,
+                    files=[
+                        _FakeUploadFile("2025-01-10_appelloA.png", _make_png_bytes((240, 240, 240))),
+                        _FakeUploadFile("2025-02-10_appelloB.png", _make_png_bytes((230, 230, 230))),
+                    ],
+                    title="",
+                    exam_type="scritto",
+                    exam_date="",
+                    duration_minutes="120",
+                    upload_mode="separate",
+                    has_solution="false",
+                    model="mock-vision",
+                )
+                self.assertEqual(sep_res["count"], 2)
+                self.assertEqual(sep_res["materials"][0]["exam_date"], "2025-01-10")
+                self.assertEqual(sep_res["materials"][0]["duration_minutes"], 120)
+
+                sng_res = await exam_routes.api_upload_exam_material(
+                    cid,
+                    files=[
+                        _FakeUploadFile("pag1.png", _make_png_bytes((240, 240, 240))),
+                        _FakeUploadFile("pag2.png", _make_png_bytes((230, 230, 230))),
+                    ],
+                    title="Compito multipagina",
+                    exam_type="scritto",
+                    exam_date="",
+                    duration_minutes="",
+                    upload_mode="single",
+                    has_solution="false",
+                    model="mock-vision",
+                )
+                self.assertEqual(sng_res["count"], 1)
+                self.assertEqual(len(sng_res["material"]["source_files"]), 2)
+
+                # Wait or delete file materials before testing obsidian bulk + duration auto-detect
+                for m in list(sep_res["materials"]) + [sng_res["material"]]:
+                    task = exam_service._ACTIVE_EXTRACTION_TASKS.get(m["id"])
+                    if task:
+                        task.cancel()
+                        try:
+                            await task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    exam_routes.api_delete_exam_material(m["id"])
+
+                # 2. Bulk Obsidian import + detected_duration_minutes auto-fill
+                bulk_obs = await exam_routes.api_bulk_import_obsidian_exam_materials(
+                    cid,
+                    exam_routes.ExamObsidianBulkCreate(
+                        rel_paths=["Uni/MO/Appello_2025-06-15.md", "Uni/MO/Appello_2025-07-20.md"],
+                        exam_type="scritto",
+                        auto_split=True,
+                    ),
+                )
+                self.assertEqual(bulk_obs["count"], 2)
+                for m in bulk_obs["materials"]:
+                    task = exam_service._ACTIVE_EXTRACTION_TASKS.get(m["id"])
+                    if task:
+                        await task
+                m1 = exam_routes.api_get_exam_material(bulk_obs["materials"][0]["id"])["material"]
+                m2 = exam_routes.api_get_exam_material(bulk_obs["materials"][1]["id"])["material"]
+                self.assertEqual(m1["duration_minutes"], 90)
+                self.assertIsNone(m2["duration_minutes"])
+
+                # 3. PATCH material metadata
+                patched = exam_routes.api_update_exam_material(
+                    m2["id"], exam_routes.ExamMaterialUpdate(duration_minutes=105, title="Appello Luglio 2025")
+                )
+                self.assertEqual(patched["material"]["duration_minutes"], 105)
+                self.assertEqual(patched["material"]["title"], "Appello Luglio 2025")
+
+                # 4. Overview shows profile_stale=True before first analysis
+                ov_before = exam_routes.api_exam_overview(cid, scope_mode="completed", range_end=None, lesson_ids="")
+                self.assertTrue(ov_before["exam_profile"]["profile_stale"])
+                self.assertEqual(len(ov_before["strategy_presets"]), 6)
+
+                # 5. Save course defaults & analyze profile
+                exam_routes.api_update_exam_profile_settings(
+                    cid,
+                    exam_routes.ExamProfileSettingsUpdate(
+                        default_written_duration_minutes=90,
+                        default_strategy_prefs=["minimize_calc_errors", "maximize_speed"],
+                        default_strategy_notes="Pochi conti numerici",
+                    ),
+                )
+                prof_res = await exam_routes.api_analyze_exam_profile(cid)
+                self.assertFalse(prof_res["exam_profile"]["profile_stale"])
+                self.assertEqual(prof_res["exam_profile"]["profile"]["typical_duration_minutes"], 90)
+                # Unknown lesson_id must be filtered out
+                self.assertEqual(
+                    prof_res["exam_profile"]["profile"]["recurring_archetypes"][0]["lesson_ids"],
+                    [l1["id"]],
+                )
+
+                # 6. Generate global Playbook strictly inside completed lessons + Obsidian export
+                pb_res = await exam_routes.api_generate_exam_playbook(
+                    cid,
+                    exam_routes.ExamPlaybookGenerateRequest(
+                        scope_mode="completed",
+                        duration_minutes=90,
+                        strategy_prefs=["minimize_calc_errors"],
+                        custom_notes="Voglio essere rapido",
+                    ),
+                )
+                pb_prompt = [p for purp, p in captured_prompts if purp == "esame_strategia_corso"][-1]
+                self.assertIn("Perturbazioni J2", pb_prompt)  # listed in excluded ban block
+                self.assertIn("Minimizza errori di calcolo", pb_prompt)
+                self.assertIn("Voglio essere rapido", pb_prompt)
+                # l2 must be stripped from archetype_strategies[].lesson_ids
+                self.assertEqual(pb_res["playbook"]["archetype_strategies"][0]["lesson_ids"], [l1["id"]])
+
+                exp_pb = exam_routes.api_export_exam_playbook_obsidian(cid)
+                self.assertIn("/Esami/", exp_pb["rel_path"])
+                self.assertTrue((self.vault_dir / exp_pb["rel_path"]).is_file())
+                top_notes = obsidian.list_vault_notes(self.vault_dir, folder="Uni/MO", recursive=False)
+                self.assertFalse(any("Esami" in n["rel_path"] for n in top_notes))
+
+                # 7. Written mock generation with duration calibration + auto_num_items + profile + prefs
+                wr_res = await exam_routes.api_generate_exam_session(
+                    cid,
+                    exam_routes.ExamSessionGenerateRequest(
+                        mode="written_mock",
+                        scope_mode="completed",
+                        auto_num_items=True,
+                        timer_minutes=60,
+                        strategy_prefs=["minimize_calc_errors"],
+                    ),
+                )
+                gen_prompt = [p for purp, p in captured_prompts if purp == "esame_scritto_genera"][-1]
+                self.assertIn("60 minuti", gen_prompt)
+                self.assertIn("PROFILO ESAME DEL CORSO", gen_prompt)
+                self.assertIn("Minimizza errori di calcolo", gen_prompt)
+                self.assertEqual(wr_res["session"]["strategy_prefs"], ["minimize_calc_errors"])
+                self.assertEqual(wr_res["session"]["exercises"][0]["estimated_minutes"], 25)
+
+                # 8. Per-exercise strategy on archive item & session exercise
+                item_id = ov_before["items"][0]["id"]
+                it_strat = await exam_routes.api_generate_bank_item_strategy(
+                    item_id,
+                    exam_routes.ExamItemStrategyRequest(
+                        scope_mode="completed",
+                        target_minutes=20,
+                        strategy_prefs=["maximize_speed"],
+                    ),
+                )
+                self.assertEqual(it_strat["item"]["strategy"]["recommended_method"], "Conservazione energia + vis-viva")
+
+                sid = wr_res["session"]["id"]
+                ex_strat = await exam_routes.api_generate_session_exercise_strategy(
+                    sid,
+                    0,
+                    exam_routes.ExamExerciseStrategyRequest(strategy_prefs=["dimensional_sanity_checks"]),
+                )
+                self.assertEqual(ex_strat["exercise"]["strategy"]["estimated_minutes"], 22)
+
+                # 9. Sync dump/merge round-trip & tombstone cascade for course_exam_profiles
+                with app_db.get_db() as conn:
+                    dump = app_db.get_sync_dump_payload(conn)
+                self.assertEqual(len(dump["course_exam_profiles"]), 1)
+
+                peer_db = self.tmp / "peer_v2.db"
+                orig_db = (app_config.DB_PATH, app_db.DB_PATH)
+                try:
+                    app_config.DB_PATH = peer_db
+                    app_db.DB_PATH = peer_db
+                    app_db.init_db()
+                    with app_db.get_db() as pconn:
+                        app_db.merge_sync_payload(pconn, dump)
+                        prof_row = pconn.execute(
+                            "SELECT default_written_duration_minutes FROM course_exam_profiles WHERE course_id = ?",
+                            (cid,),
+                        ).fetchone()
+                        self.assertEqual(prof_row["default_written_duration_minutes"], 90)
+                        mat_durs = {
+                            r["duration_minutes"]
+                            for r in pconn.execute("SELECT duration_minutes FROM exam_materials WHERE course_id = ?", (cid,)).fetchall()
+                        }
+                        self.assertIn(90, mat_durs)
+                        self.assertIn(105, mat_durs)
+                finally:
+                    app_config.DB_PATH, app_db.DB_PATH = orig_db
+
+                del_c = await self.client._request_async(
+                    "DELETE",
+                    f"/api/courses/{cid}",
+                    client=("127.0.0.1", 12345),
+                    headers=None,
+                    json_body=None,
+                    use_cookies=True,
+                )
+                self.assertEqual(del_c.status_code, 200)
+                with app_db.get_db() as conn:
+                    t_names = {r[0] for r in conn.execute("SELECT DISTINCT table_name FROM sync_deletions").fetchall()}
+                self.assertIn("course_exam_profiles", t_names)
+
+        asyncio.run(run_flow())
+
+
+if __name__ == "__main__":
+    unittest.main()

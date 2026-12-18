@@ -297,7 +297,9 @@ def clean_broken_wikilinks(
         removed_in_file: list[str] = []
 
         def _replace(match: re.Match[str]) -> str:
-            bang, target, _heading, alias = match.group(1), match.group(2), match.group(3), match.group(4)
+            if match.group(1) is not None:
+                return match.group(0)
+            bang, target, _heading, alias = match.group(2), match.group(3), match.group(4), match.group(5)
             if bang == "!":
                 return match.group(0)
             clean_t = target.strip()
@@ -314,7 +316,7 @@ def clean_broken_wikilinks(
                 return alias[1:].strip() or clean_t
             return clean_t
 
-        new_raw = _WIKILINK_FULL_RE.sub(_replace, raw)
+        new_raw = _WIKILINK_PROTECTED_RE.sub(_replace, raw)
         if removed_in_file and new_raw != raw:
             rel = str(fpath.relative_to(root))
             changes.append({"rel_path": rel, "removed": removed_in_file})
@@ -535,7 +537,9 @@ def _rewrite_wikilinks_text(raw: str, stem_map: dict[str, str]) -> tuple[str, in
 
     def _replace(match: re.Match[str]) -> str:
         nonlocal hits
-        bang, target, heading, alias = match.group(1), match.group(2), match.group(3), match.group(4)
+        if match.group(1) is not None:
+            return match.group(0)
+        bang, target, heading, alias = match.group(2), match.group(3), match.group(4), match.group(5)
         if bang == "!":
             return match.group(0)
         clean_t = target.strip()
@@ -544,7 +548,7 @@ def _rewrite_wikilinks_text(raw: str, stem_map: dict[str, str]) -> tuple[str, in
             return f"[[{stem_map[clean_t]}{heading or ''}{alias or ''}]]"
         return match.group(0)
 
-    new_raw = _WIKILINK_FULL_RE.sub(_replace, raw)
+    new_raw = _WIKILINK_PROTECTED_RE.sub(_replace, raw)
     return new_raw, hits
 
 

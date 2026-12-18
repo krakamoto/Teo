@@ -18,10 +18,11 @@ Modalità ibrida: se il server non è raggiungibile, si usa il DB locale senza e
 import asyncio
 import json
 import logging
-from typing import Any
-
-import urllib.request
+import threading
 import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
 
 from . import sync_fallback
 from .db import (
@@ -39,7 +40,10 @@ logger = logging.getLogger("teo.sync")
 SYNC_INTERVAL = 300  # 5 minuti
 MAX_SYNC_BACKOFF = 1800  # 30 minuti
 _sync_lock = asyncio.Lock()
+_state_lock = threading.Lock()
+_main_loop: asyncio.AbstractEventLoop | None = None
 _pending_push_task: asyncio.Task | None = None
+_pending_push_needs_rerun = False
 _auth_paused_config: tuple[str, str] | None = None
 _consecutive_sync_failures = 0
 _local_dirty_since: str | None = None
@@ -53,18 +57,47 @@ _last_sync_result: dict[str, Any] = {
 }
 
 
+def set_event_loop(loop: asyncio.AbstractEventLoop | None) -> None:
+    """Register the main FastAPI event loop so sync endpoints can schedule pushes safely."""
+    global _main_loop, _pending_push_task, _pending_push_needs_rerun
+    with _state_lock:
+        _main_loop = loop
+    if loop is None or (
+        _pending_push_task is not None and _pending_push_task.get_loop() is not loop
+    ):
+        _pending_push_task = None
+        _pending_push_needs_rerun = False
+
+
+def reset_auth_pause() -> None:
+    """Clear auth pause and failure counters after sync configuration changes."""
+    global _auth_paused_config, _consecutive_sync_failures
+    with _state_lock:
+        _auth_paused_config = None
+        _consecutive_sync_failures = 0
+
+
 # ---------------------------------------------------------------------------
 # Helpers HTTP (urllib puro, nessuna dipendenza extra)
 # ---------------------------------------------------------------------------
 
 
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"URL server sync non valido (richiesto http/https): {url}")
+    return url
+
+
 def _http_get(url: str, token: str, timeout: float = 10.0) -> dict[str, Any]:
+    _validate_http_url(url)
     req = urllib.request.Request(url, headers={"X-Teo-Token": token})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())
 
 
 def _http_post(url: str, token: str, body: dict, timeout: float = 15.0) -> dict[str, Any]:
+    _validate_http_url(url)
     data = json.dumps(body, ensure_ascii=False).encode()
     req = urllib.request.Request(
         url,
@@ -170,20 +203,29 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
         ]
         lesson_sources = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lesson_sources WHERE created_at >= ? OR extracted_md != '' ORDER BY created_at ASC, id ASC",
-                (last_sync_at,),
+                "SELECT * FROM lesson_sources "
+                "WHERE created_at >= ? OR (updated_at != '' AND updated_at >= ?) "
+                "OR (updated_at = '' AND extracted_md != '') "
+                "ORDER BY created_at ASC, id ASC",
+                (last_sync_at, last_sync_at),
             ).fetchall()
         ]
         chat_messages = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM chat_messages WHERE created_at >= ? OR is_doubt = 1 ORDER BY created_at ASC, id ASC",
-                (last_sync_at,),
+                "SELECT * FROM chat_messages "
+                "WHERE created_at >= ? OR (updated_at != '' AND updated_at >= ?) "
+                "OR (updated_at = '' AND is_doubt = 1) "
+                "ORDER BY created_at ASC, id ASC",
+                (last_sync_at, last_sync_at),
             ).fetchall()
         ]
         doubts = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM lesson_doubts WHERE created_at >= ? OR integrated = 1 ORDER BY created_at ASC, id ASC",
-                (last_sync_at,),
+                "SELECT * FROM lesson_doubts "
+                "WHERE created_at >= ? OR (updated_at != '' AND updated_at >= ?) "
+                "OR (updated_at = '' AND integrated = 1) "
+                "ORDER BY created_at ASC, id ASC",
+                (last_sync_at, last_sync_at),
             ).fetchall()
         ]
         quizzes = [
@@ -201,6 +243,36 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
         token_usage = [
             dict(r) for r in conn.execute(
                 "SELECT * FROM token_usage WHERE created_at >= ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        exam_materials = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM exam_materials WHERE updated_at >= ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        exam_bank_items = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM exam_bank_items WHERE updated_at >= ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        exam_sessions = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM exam_sessions WHERE updated_at >= ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        exam_session_messages = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM exam_session_messages WHERE created_at >= ? ORDER BY created_at ASC, id ASC",
+                (last_sync_at,),
+            ).fetchall()
+        ]
+        course_exam_profiles = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM course_exam_profiles WHERE updated_at >= ? ORDER BY course_id ASC",
                 (last_sync_at,),
             ).fetchall()
         ]
@@ -233,6 +305,11 @@ def _collect_local_changes(last_sync_at: str) -> dict[str, Any]:
         "quizzes": quizzes,
         "quiz_attempts": attempts,
         "token_usage": token_usage,
+        "exam_materials": exam_materials,
+        "exam_bank_items": exam_bank_items,
+        "exam_sessions": exam_sessions,
+        "exam_session_messages": exam_session_messages,
+        "course_exam_profiles": course_exam_profiles,
         "deletions": deletions,
     }
 
@@ -254,6 +331,7 @@ async def _run_rclone_fallback(
     direction: str,
     started_at: str,
     server_err: str | None = None,
+    has_primary_server: bool = False,
 ) -> dict[str, Any]:
     global _auth_paused_config, _consecutive_sync_failures
     fb_res = await asyncio.to_thread(
@@ -265,7 +343,12 @@ async def _run_rclone_fallback(
     if fb_res.get("ok"):
         if direction in ("push", "both"):
             with get_db() as conn:
-                set_setting(conn, "sync_last_at", started_at)
+                if has_primary_server:
+                    # Non avanzare sync_last_at quando il server HTTP primario è temporaneamente offline,
+                    # così al suo ritorno tutte le modifiche locali verranno comunque inviate.
+                    set_setting(conn, "sync_fallback_last_at", started_at, updated_at="")
+                else:
+                    set_setting(conn, "sync_last_at", started_at)
         _auth_paused_config = None
         _consecutive_sync_failures = 0
         return fb_res
@@ -332,16 +415,16 @@ def count_pending_local_changes(conn: Any, last_sync_at: str) -> int:
         (cursor_ts,),
     ).fetchone()[0]
     total += conn.execute(
-        "SELECT COUNT(*) FROM lesson_sources WHERE created_at > ?",
-        (cursor_ts,),
+        "SELECT COUNT(*) FROM lesson_sources WHERE created_at > ? OR (updated_at != '' AND updated_at > ?)",
+        (cursor_ts, cursor_ts),
     ).fetchone()[0]
     total += conn.execute(
-        "SELECT COUNT(*) FROM chat_messages WHERE created_at > ?",
-        (cursor_ts,),
+        "SELECT COUNT(*) FROM chat_messages WHERE created_at > ? OR (updated_at != '' AND updated_at > ?)",
+        (cursor_ts, cursor_ts),
     ).fetchone()[0]
     total += conn.execute(
-        "SELECT COUNT(*) FROM lesson_doubts WHERE created_at > ?",
-        (cursor_ts,),
+        "SELECT COUNT(*) FROM lesson_doubts WHERE created_at > ? OR (updated_at != '' AND updated_at > ?)",
+        (cursor_ts, cursor_ts),
     ).fetchone()[0]
     total += conn.execute(
         "SELECT COUNT(*) FROM quizzes WHERE created_at > ?",
@@ -353,6 +436,26 @@ def count_pending_local_changes(conn: Any, last_sync_at: str) -> int:
     ).fetchone()[0]
     total += conn.execute(
         "SELECT COUNT(*) FROM token_usage WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM exam_materials WHERE updated_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM exam_bank_items WHERE updated_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM exam_sessions WHERE updated_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM exam_session_messages WHERE created_at > ?",
+        (cursor_ts,),
+    ).fetchone()[0]
+    total += conn.execute(
+        "SELECT COUNT(*) FROM course_exam_profiles WHERE updated_at > ?",
         (cursor_ts,),
     ).fetchone()[0]
     total += conn.execute(
@@ -390,7 +493,9 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
         started_at = now_iso()  # catturato prima: nulla di modificato durante la sync va perso
 
         if not url and fallback_remote:
-            res = await _run_rclone_fallback(fallback_remote, device_id, direction, started_at)
+            res = await _run_rclone_fallback(
+                fallback_remote, device_id, direction, started_at, has_primary_server=False
+            )
             return _record_sync_outcome(res, direction, started_at)
 
         try:
@@ -433,7 +538,9 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
             msg = f"HTTP Error {exc.code}: {exc.reason}"
             logger.warning(f"[sync] Errore server ({msg}), valuto fallback rclone...")
             if fallback_remote and exc.code in (502, 503, 504):
-                res = await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
+                res = await _run_rclone_fallback(
+                    fallback_remote, device_id, direction, started_at, msg, has_primary_server=True
+                )
                 return _record_sync_outcome(res, direction, started_at)
             _consecutive_sync_failures += 1
             return _record_sync_outcome(
@@ -446,7 +553,9 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
             msg = str(exc)
             logger.warning(f"[sync] Errore server ({msg}), valuto fallback rclone...")
             if fallback_remote:
-                res = await _run_rclone_fallback(fallback_remote, device_id, direction, started_at, msg)
+                res = await _run_rclone_fallback(
+                    fallback_remote, device_id, direction, started_at, msg, has_primary_server=True
+                )
                 return _record_sync_outcome(res, direction, started_at)
             _consecutive_sync_failures += 1
             return _record_sync_outcome(
@@ -456,32 +565,59 @@ async def sync_now(direction: str = "both") -> dict[str, Any]:
             )
 
 
-def schedule_push(delay: float = 0.5) -> None:
-    """Schedule a debounced background push when sync is enabled."""
-    global _pending_push_task, _auth_paused_config, _consecutive_sync_failures, _local_dirty_since
-    _local_dirty_since = now_iso()
-    _auth_paused_config = None
-    _consecutive_sync_failures = 0
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return
-
+def _schedule_push_on_loop(delay: float) -> None:
+    global _pending_push_task, _pending_push_needs_rerun
+    cur_loop = asyncio.get_running_loop()
+    if _pending_push_task is not None and _pending_push_task.get_loop() is not cur_loop:
+        _pending_push_task = None
+        _pending_push_needs_rerun = False
     if _pending_push_task is not None and not _pending_push_task.done():
+        _pending_push_needs_rerun = True
         return
 
     async def _delayed_push() -> None:
+        global _pending_push_task, _pending_push_needs_rerun
         try:
             await asyncio.sleep(delay)
-            url, _, enabled, fallback_remote, _ = _get_full_sync_config()
+            url, token, enabled, fallback_remote, _ = _get_full_sync_config()
             if enabled and (url or fallback_remote):
+                if url and _auth_paused_config == (url, token):
+                    return
                 await sync_now(direction="push")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning(f"[sync-push] {exc}")
+        finally:
+            _pending_push_task = None
+            if _pending_push_needs_rerun:
+                _pending_push_needs_rerun = False
+                _schedule_push_on_loop(delay)
 
     _pending_push_task = asyncio.create_task(_delayed_push())
+
+
+def schedule_push(delay: float = 0.5) -> None:
+    """Schedule a debounced background push safely from either asyncio or worker threads."""
+    global _local_dirty_since
+    with _state_lock:
+        _local_dirty_since = now_iso()
+        main_loop = _main_loop
+
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is not None:
+        _schedule_push_on_loop(delay)
+        return
+
+    if main_loop is not None and not main_loop.is_closed():
+        try:
+            main_loop.call_soon_threadsafe(_schedule_push_on_loop, delay)
+        except RuntimeError:
+            pass
 
 
 async def background_sync_loop() -> None:

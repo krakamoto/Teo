@@ -88,9 +88,9 @@ def get_client_ip_from_scope(scope: Scope) -> str:
     if is_trust_proxy():
         xff = _get_header_from_scope(scope, b"x-forwarded-for")
         if xff:
-            first = xff.split(",", 1)[0].strip()
-            if first:
-                return first
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
     client = scope.get("client")
     if client and len(client) >= 1 and client[0]:
         return str(client[0])
@@ -277,8 +277,10 @@ upload_limiter = RateLimiter(
 
 def require_upload_rate_limit(request: Request, response: Response) -> None:
     """FastAPI dependency enforcing upload rate limiting (60 requests / 15 min)."""
+    route = request.scope.get("route")
+    route_key = getattr(route, "path", None) or request.url.path
     allowed, headers = upload_limiter.check(
-        get_client_ip(request), request.method, request.url.path
+        get_client_ip(request), request.method, route_key
     )
     for k, v in headers.items():
         response.headers[k] = v

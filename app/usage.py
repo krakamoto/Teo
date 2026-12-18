@@ -7,7 +7,7 @@ We persist it locally and compare it against user-defined daily/weekly budgets.
 from datetime import datetime, timedelta
 from typing import Any
 
-from .db import get_db, get_setting, new_id, now_iso
+from .db import get_all_settings, get_db, new_id, now_iso
 
 DEFAULT_DAILY_BUDGET = 2_000_000
 DEFAULT_WEEKLY_BUDGET = 10_000_000
@@ -96,41 +96,66 @@ def _pct(used: int, budget: int) -> float:
 def get_usage_stats() -> dict[str, Any]:
     now = datetime.now().replace(microsecond=0)
     with get_db() as conn:
-        daily_budget = _int(get_setting(conn, "token_budget_daily", str(DEFAULT_DAILY_BUDGET)))
-        weekly_budget = _int(get_setting(conn, "token_budget_weekly", str(DEFAULT_WEEKLY_BUDGET)))
-        reset_hour = max(0, min(23, _int(get_setting(conn, "token_reset_hour", "0"))))
-        week_day = max(0, min(6, _int(get_setting(conn, "token_week_reset_day", "0"))))
+        all_s = get_all_settings(conn)
+        daily_budget = _int(all_s.get("token_budget_daily") or DEFAULT_DAILY_BUDGET)
+        weekly_budget = _int(all_s.get("token_budget_weekly") or DEFAULT_WEEKLY_BUDGET)
+        reset_hour = max(0, min(23, _int(all_s.get("token_reset_hour") or 0)))
+        week_day = max(0, min(6, _int(all_s.get("token_week_reset_day") or 0)))
 
         day_start, day_end, week_start, week_end = _period_bounds(now, reset_hour, week_day)
-        used_today = _sum_between(conn, day_start, day_end)
-        used_week = _sum_between(conn, week_start, week_end)
+        hist_start = day_start - timedelta(days=AVG_WINDOW_DAYS)
+        fetch_start = min(hist_start, week_start)
 
-        # --- daily history (complete "days" defined by reset hour) ---
+        usage_rows = conn.execute(
+            "SELECT local_ts, total_tokens FROM token_usage WHERE local_ts >= ? AND local_ts < ?",
+            (fetch_start.isoformat(), max(day_end, week_end).isoformat()),
+        ).fetchall()
+
+        used_today = 0
+        used_week = 0
+        calls_today = 0
+        first_today: datetime | None = None
+        day_buckets: dict[str, int] = {}
+        day_start_iso = day_start.isoformat()
+        day_end_iso = day_end.isoformat()
+        week_start_iso = week_start.isoformat()
+        week_end_iso = week_end.isoformat()
+
+        for row in usage_rows:
+            ts_str = row["local_ts"] or ""
+            toks = int(row["total_tokens"] or 0)
+            if day_start_iso <= ts_str < day_end_iso:
+                used_today += toks
+                calls_today += 1
+                try:
+                    dt_cur = datetime.fromisoformat(ts_str)
+                    if first_today is None or dt_cur < first_today:
+                        first_today = dt_cur
+                except ValueError:
+                    pass
+            if week_start_iso <= ts_str < week_end_iso:
+                used_week += toks
+            try:
+                dt = datetime.fromisoformat(ts_str)
+                bucket_day = (dt - timedelta(hours=reset_hour)).date().isoformat()
+                day_buckets[bucket_day] = day_buckets.get(bucket_day, 0) + toks
+            except ValueError:
+                pass
+
         history: list[dict[str, Any]] = []
         for i in range(AVG_WINDOW_DAYS, 0, -1):
             s = day_start - timedelta(days=i)
-            history.append({"date": s.date().isoformat(), "tokens": _sum_between(conn, s, s + timedelta(days=1))})
+            d_iso = s.date().isoformat()
+            history.append({"date": d_iso, "tokens": day_buckets.get(d_iso, 0)})
 
         first_row = conn.execute("SELECT MIN(local_ts) AS m FROM token_usage").fetchone()
         first_ts = datetime.fromisoformat(first_row["m"]) if first_row and first_row["m"] else None
-
-        first_today_row = conn.execute(
-            "SELECT MIN(local_ts) AS m FROM token_usage WHERE local_ts >= ? AND local_ts < ?",
-            (day_start.isoformat(), day_end.isoformat()),
-        ).fetchone()
-        first_today = (
-            datetime.fromisoformat(first_today_row["m"]) if first_today_row and first_today_row["m"] else None
-        )
 
         breakdown_rows = conn.execute(
             "SELECT purpose, model, COUNT(*) AS calls, SUM(total_tokens) AS tokens FROM token_usage "
             "WHERE local_ts >= ? GROUP BY purpose, model ORDER BY tokens DESC",
             ((now - timedelta(days=7)).isoformat(),),
         ).fetchall()
-        calls_today = conn.execute(
-            "SELECT COUNT(*) AS c FROM token_usage WHERE local_ts >= ? AND local_ts < ?",
-            (day_start.isoformat(), day_end.isoformat()),
-        ).fetchone()["c"]
 
     # --- average daily usage: only over days since first ever record (max 14) ---
     past_days = []

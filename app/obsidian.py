@@ -79,18 +79,19 @@ def sanitize_filename(name: str, *, fallback: str = "Lezione") -> str:
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """Split optional YAML frontmatter from Markdown body."""
-    if not text.startswith("---"):
-        return {}, text
-    lines = text.splitlines(keepends=True)
+    clean_text = (text or "").lstrip("\ufeff")
+    if not clean_text.startswith("---"):
+        return {}, clean_text
+    lines = clean_text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
-        return {}, text
+        return {}, clean_text
     end_idx = None
     for idx in range(1, len(lines)):
         if lines[idx].strip() == "---":
             end_idx = idx
             break
     if end_idx is None:
-        return {}, text
+        return {}, clean_text
     yaml_raw = "".join(lines[1:end_idx])
     body = "".join(lines[end_idx + 1 :]).lstrip("\r\n")
     try:
@@ -99,7 +100,7 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             return parsed, body
     except Exception:
         pass
-    return {}, text
+    return {}, clean_text
 
 
 def serialize_frontmatter(meta: dict[str, Any], body: str) -> str:
@@ -185,7 +186,8 @@ def list_vault_notes(vault_root: Path, folder: str = "", recursive: bool = False
             title = title_from_name
             status = ""
             try:
-                head_text = fpath.read_text(encoding="utf-8", errors="replace")[:4096]
+                with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+                    head_text = fh.read(4096)
                 meta, _ = parse_frontmatter(head_text)
                 if isinstance(meta.get("title"), str) and meta["title"].strip():
                     title = meta["title"].strip()
@@ -269,7 +271,8 @@ def find_existing_lesson_note(
         norm_stem = normalize_title(stem_title)
         norm_yaml = ""
         try:
-            head_text = fpath.read_text(encoding="utf-8", errors="replace")[:3000]
+            with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+                head_text = fh.read(3000)
             meta, _ = parse_frontmatter(head_text)
             if isinstance(meta.get("title"), str):
                 norm_yaml = normalize_title(meta["title"])
@@ -614,8 +617,20 @@ def _strip_inner_code_fence(body: str) -> str:
     return m.group(1).strip() if m else stripped
 
 
+_DANGEROUS_SVG_TAGS = frozenset({"script", "foreignobject", "iframe", "object", "embed"})
+
+
+def _is_unsafe_svg_href(val: str) -> bool:
+    low = re.sub(r"[\x00-\x20]+", "", val or "").lower()
+    if not low or low.startswith("#"):
+        return False
+    if low.startswith("data:image/"):
+        return False
+    return low.startswith(("javascript:", "vbscript:", "data:", "http:", "https:", "//"))
+
+
 def normalize_and_validate_svg(raw_svg: str) -> str | None:
-    """Normalize an SVG payload (xmlns, bare `&`, code fences) and validate its XML."""
+    """Normalize an SVG payload (xmlns, bare `&`, code fences), reject active scripts/handlers, and validate XML."""
     cleaned = _strip_inner_code_fence(raw_svg)
     m = _SVG_EXTRACT_RE.search(cleaned)
     if not m:
@@ -641,6 +656,18 @@ def normalize_and_validate_svg(raw_svg: str) -> str | None:
     tag = el.tag.lower()
     if not (tag == "svg" or tag.endswith("}svg")):
         return None
+
+    for node in el.iter():
+        local_tag = node.tag.split("}")[-1].lower() if isinstance(node.tag, str) else ""
+        if local_tag in _DANGEROUS_SVG_TAGS:
+            return None
+        for attr_name, attr_val in node.attrib.items():
+            local_attr = attr_name.split("}")[-1].lower()
+            if local_attr.startswith("on"):
+                return None
+            if local_attr in ("href", "src", "action", "formaction") and _is_unsafe_svg_href(str(attr_val)):
+                return None
+
     return svg
 
 
@@ -695,7 +722,16 @@ def extract_and_save_vault_attachments(
 
         try:
             if encoding == "base64":
-                _atomic_write_bytes(target_path, base64.b64decode(body))
+                decoded = base64.b64decode(body, validate=True)
+                if len(decoded) > 5 * 1024 * 1024:
+                    return match.group(0)
+                if ext == ".svg":
+                    normalized_svg = normalize_and_validate_svg(decoded.decode("utf-8", errors="replace"))
+                    if normalized_svg is None:
+                        return match.group(0)
+                    _atomic_write_text(target_path, normalized_svg + "\n")
+                else:
+                    _atomic_write_bytes(target_path, decoded)
             else:
                 if ext == ".svg":
                     normalized_svg = normalize_and_validate_svg(body)

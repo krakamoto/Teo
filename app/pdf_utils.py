@@ -84,23 +84,64 @@ def is_scanned_or_low_text(
     return compact_len < (max(1, page_count) * max(1, threshold))
 
 
-def _page_has_embedded_images(pdf_path: Path, page_num: int) -> bool:
-    """Best-effort check via pdfimages whether a PDF page contains embedded raster images."""
+def _extract_pages_text_batch(
+    pdf_path: Path,
+    p_start: int,
+    p_end: int,
+    max_chars_per_page: int = 24000,
+) -> dict[int, str]:
+    """Extract text for pages p_start..p_end in one pdftotext call split on form-feed."""
+    expected = p_end - p_start + 1
+    cmd = ["pdftotext", "-f", str(p_start), "-l", str(p_end), str(pdf_path), "-"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+        if res.returncode == 0:
+            raw = res.stdout.decode("utf-8", errors="replace")
+            parts = raw.split("\x0c")
+            if parts and parts[-1] == "":
+                parts = parts[:-1]
+            if len(parts) == expected:
+                out: dict[int, str] = {}
+                for offset, part in enumerate(parts):
+                    cleaned = re.sub(r"\n{3,}", "\n\n", part).strip()
+                    if len(cleaned) > max_chars_per_page:
+                        cleaned = cleaned[:max_chars_per_page]
+                    out[p_start + offset] = cleaned
+                return out
+    except Exception:
+        pass
+
+    # Fallback per-pagina se il separatore form-feed non corrisponde
+    out = {}
+    for p in range(p_start, p_end + 1):
+        try:
+            out[p] = extract_pdf_text(pdf_path, page_start=p, page_end=p, max_chars=max_chars_per_page)
+        except Exception:
+            out[p] = ""
+    return out
+
+
+def _pages_with_embedded_images(pdf_path: Path, p_start: int, p_end: int) -> set[int]:
+    """Return page numbers in [p_start, p_end] that contain embedded raster images via a single pdfimages call."""
+    pages: set[int] = set()
     try:
         res = subprocess.run(
-            ["pdfimages", "-list", "-f", str(page_num), "-l", str(page_num), str(pdf_path)],
+            ["pdfimages", "-list", "-f", str(p_start), "-l", str(p_end), str(pdf_path)],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         if res.returncode != 0:
-            return False
+            return pages
         lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-        # pdfimages -list outputs 2 header lines ('page num type ...' and '---...') before image rows
-        return len(lines) > 2
+        for ln in lines[2:]:
+            toks = ln.split()
+            if toks and toks[0].isdigit():
+                pages.add(int(toks[0]))
     except Exception:
-        return False
+        pass
+    return pages
 
 
 def _render_pdf_page_png(pdf_path: Path, page_num: int, out_prefix: Path, max_side: int) -> Path:
@@ -137,8 +178,9 @@ def prepare_pdf_hybrid(
     page_end: int | None = None,
     start_image_index: int = 0,
     max_pages: int | None = None,
+    force_render: bool = False,
 ) -> dict[str, Any]:
-    """Process a PDF page-by-page: extract digital text and rasterize scanned or figure pages."""
+    """Process a PDF page-by-page: extract digital text and rasterize scanned, figure, or forced pages."""
     src = Path(pdf_path).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"PDF non trovato: {src}")
@@ -150,6 +192,10 @@ def prepare_pdf_hybrid(
     eff_max_pages = max_pages if max_pages is not None else config.PDF_MAX_PAGES_PER_FILE
 
     p_start = max(1, page_start) if page_start else 1
+    if page_start and page_start > total_doc_pages:
+        raise ValueError(
+            f"La pagina iniziale richiesta ({page_start}) supera il totale del PDF ({total_doc_pages} pagine)."
+        )
     p_end = min(total_doc_pages, page_end) if page_end else total_doc_pages
     if p_end < p_start:
         p_end = p_start
@@ -167,18 +213,23 @@ def prepare_pdf_hybrid(
     rendered_pages = 0
     figure_pages = 0
 
+    texts_by_page = (
+        _extract_pages_text_batch(src, p_start, p_end, max_chars_per_page=24000)
+        if config.PDF_TEXT_EXTRACTION_ENABLED
+        else {}
+    )
+    embedded_image_pages = (
+        _pages_with_embedded_images(src, p_start, p_end)
+        if (not force_render and config.PDF_RENDER_FIGURE_PAGES)
+        else set()
+    )
+
     for p in range(p_start, p_end + 1):
-        page_text = ""
-        if config.PDF_TEXT_EXTRACTION_ENABLED:
-            try:
-                page_text = extract_pdf_text(src, page_start=p, page_end=p, max_chars=24000)
-            except Exception:
-                page_text = ""
-
+        page_text = texts_by_page.get(p, "")
         low_text = (not config.PDF_TEXT_EXTRACTION_ENABLED) or is_scanned_or_low_text(page_text, page_count=1)
-        has_fig_ref = bool(_FIGURE_REF_RE.search(page_text)) or _page_has_embedded_images(src, p)
+        has_fig_ref = bool(_FIGURE_REF_RE.search(page_text)) or (p in embedded_image_pages)
 
-        if low_text:
+        if force_render or low_text:
             raw_png = _render_pdf_page_png(
                 src,
                 p,
@@ -186,20 +237,23 @@ def prepare_pdf_hybrid(
                 max_side=config.PDF_RENDER_MAX_SIDE,
             )
             opt_jpg = out_dir / f"img_{next_img_idx:04d}_p{p:04d}.jpg"
-            opt_meta = image_optimizer.prepare_image_for_vision(
-                raw_png,
-                opt_jpg,
-                max_side=config.PDF_RENDER_MAX_SIDE,
-                crop_enabled=False,
-            )
-            raw_png.unlink(missing_ok=True)
+            try:
+                opt_meta = image_optimizer.prepare_image_for_vision(
+                    raw_png,
+                    opt_jpg,
+                    max_side=config.PDF_RENDER_MAX_SIDE,
+                    crop_enabled=False,
+                )
+            finally:
+                raw_png.unlink(missing_ok=True)
             rendered_pages += 1
+            img_mode = "forced_image" if (force_render and not low_text) else "scanned"
             img_entry = {
                 "imageIndex": next_img_idx,
                 "pageNumber": p,
                 "sourceName": src.name,
                 "path": str(opt_jpg),
-                "mode": "scanned",
+                "mode": img_mode,
                 "optMeta": opt_meta,
             }
             images_info.append(img_entry)
@@ -221,13 +275,15 @@ def prepare_pdf_hybrid(
                 max_side=config.PDF_FIGURE_RENDER_MAX_SIDE,
             )
             opt_jpg = out_dir / f"img_{next_img_idx:04d}_fig_p{p:04d}.jpg"
-            opt_meta = image_optimizer.prepare_image_for_vision(
-                raw_png,
-                opt_jpg,
-                max_side=config.PDF_FIGURE_RENDER_MAX_SIDE,
-                crop_enabled=False,
-            )
-            raw_png.unlink(missing_ok=True)
+            try:
+                opt_meta = image_optimizer.prepare_image_for_vision(
+                    raw_png,
+                    opt_jpg,
+                    max_side=config.PDF_FIGURE_RENDER_MAX_SIDE,
+                    crop_enabled=False,
+                )
+            finally:
+                raw_png.unlink(missing_ok=True)
             text_pages += 1
             figure_pages += 1
             img_entry = {

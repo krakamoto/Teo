@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import email.utils
 import hmac
@@ -13,7 +14,7 @@ from urllib.parse import quote, unquote, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import APIRouter, Request, Response
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from . import config, obsidian, vault_maintenance
 from .db import get_db, get_setting
@@ -95,8 +96,13 @@ def _resolve_destination(request: Request, vault_root: Path, base_prefix: str) -
     parsed = urlparse(dest_hdr)
     raw_path = unquote(parsed.path or dest_hdr)
     prefix = base_prefix.rstrip("/")
-    if prefix and raw_path.startswith(prefix):
-        raw_path = raw_path[len(prefix) :]
+    if prefix:
+        if raw_path == prefix:
+            raw_path = ""
+        elif raw_path.startswith(prefix + "/"):
+            raw_path = raw_path[len(prefix) :]
+        else:
+            raise ValueError("Destinazione WebDAV fuori dal prefisso consentito.")
     rel = _clean_rel_path(raw_path.lstrip("/"))
     return obsidian.safe_vault_path(vault_root, rel)
 
@@ -149,16 +155,7 @@ def _auto_clean_links_if_enabled(vault_root: Path) -> None:
     if not config.WEBDAV_AUTO_CLEAN_LINKS:
         return
     try:
-        clean_root = vault_root
-        try:
-            with get_db() as conn:
-                raw_vp = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
-            vp = Path(raw_vp).expanduser().resolve()
-            if vp.is_dir():
-                clean_root = vp
-        except Exception:
-            pass
-        res = vault_maintenance.clean_broken_wikilinks(clean_root, dry_run=False)
+        res = vault_maintenance.clean_broken_wikilinks(vault_root, dry_run=False)
         if res["removed_links"] > 0:
             logger.info("[webdav] rimossi %d wikilink orfani in %d note.", res["removed_links"], res["changed_files"])
     except Exception as exc:
@@ -236,19 +233,41 @@ async def _handle_webdav(request: Request, subpath: str = "") -> Response:
             return Response(status_code=200, headers={"Allow": DAV_METHODS_HEADER})
         ctype = _MIME_OVERRIDES.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         st = target.stat()
+        mtime_http = email.utils.formatdate(st.st_mtime, usegmt=True)
+        etag = f'"{int(st.st_mtime_ns)}-{st.st_size}"'
+        common_headers = {
+            "Content-Length": str(st.st_size),
+            "Last-Modified": mtime_http,
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        }
         if method == "HEAD":
             return Response(
                 status_code=200,
-                headers={"Content-Length": str(st.st_size), "Content-Type": ctype},
+                headers={"Content-Type": ctype, **common_headers},
             )
-        return Response(
-            content=target.read_bytes(),
+        if st.st_size <= 10 * 1024 * 1024:
+            content_bytes = await asyncio.to_thread(target.read_bytes)
+            return Response(
+                content=content_bytes,
+                status_code=200,
+                media_type=ctype,
+                headers=common_headers,
+            )
+
+        async def _stream_file():
+            with target.open("rb") as fh:
+                while True:
+                    chunk = await asyncio.to_thread(fh.read, 65536)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            _stream_file(),
             status_code=200,
             media_type=ctype,
-            headers={
-                "Content-Length": str(st.st_size),
-                "X-Content-Type-Options": "nosniff",
-            },
+            headers=common_headers,
         )
 
     if method == "MKCOL":
@@ -262,19 +281,32 @@ async def _handle_webdav(request: Request, subpath: str = "") -> Response:
     if method == "PUT":
         if target.is_dir():
             return PlainTextResponse("Impossibile sovrascrivere una cartella.", status_code=405)
-        body = await request.body()
         max_bytes = config.WEBDAV_MAX_UPLOAD_MB * 1024 * 1024
-        if len(body) > max_bytes:
+        content_len_hdr = request.headers.get("content-length")
+        if content_len_hdr and content_len_hdr.isdigit() and int(content_len_hdr) > max_bytes:
             return PlainTextResponse("File troppo grande per WebDAV.", status_code=413)
         existed = target.exists()
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".teo_dav_", dir=str(target.parent))
         tmp_path = Path(tmp_name)
+        total = 0
         try:
             with os.fdopen(fd, "wb") as fh:
-                fh.write(body)
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("WEBDAV_TOO_LARGE")
+                    fh.write(chunk)
                 fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_path, target)
+        except ValueError as exc:
+            tmp_path.unlink(missing_ok=True)
+            if str(exc) == "WEBDAV_TOO_LARGE":
+                return PlainTextResponse("File troppo grande per WebDAV.", status_code=413)
+            raise
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -287,23 +319,33 @@ async def _handle_webdav(request: Request, subpath: str = "") -> Response:
             return PlainTextResponse("Non trovato.", status_code=404)
         was_dir = target.is_dir()
         was_md = target.suffix.lower() == ".md"
-        if was_dir:
-            shutil.rmtree(target)
-        else:
-            target.unlink()
-        if was_dir or was_md:
-            _auto_clean_links_if_enabled(vault_root)
+
+        def _do_delete():
+            if was_dir:
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            if was_dir or was_md:
+                _auto_clean_links_if_enabled(vault_root)
+
+        await asyncio.to_thread(_do_delete)
         return Response(status_code=204)
 
     if method in ("COPY", "MOVE"):
+        if target == vault_root:
+            return PlainTextResponse("Impossibile copiare o spostare la radice del vault.", status_code=403)
         if not target.exists():
             return PlainTextResponse("Sorgente non trovata.", status_code=404)
         try:
             dest = _resolve_destination(request, vault_root, base_prefix)
         except ValueError as exc:
             return PlainTextResponse(str(exc), status_code=400)
+        if dest == vault_root:
+            return PlainTextResponse("Impossibile sovrascrivere la radice del vault.", status_code=403)
         if dest == target:
             return PlainTextResponse("Destinazione uguale alla sorgente.", status_code=403)
+        if target.is_dir() and dest.is_relative_to(target):
+            return PlainTextResponse("Destinazione dentro la cartella sorgente non consentita.", status_code=403)
         overwrite = request.headers.get("overwrite", "T").strip().upper() != "F"
         dest_existed = dest.exists()
         if dest_existed and not overwrite:
@@ -311,25 +353,32 @@ async def _handle_webdav(request: Request, subpath: str = "") -> Response:
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         if method == "COPY":
-            if target.is_dir():
-                if dest.exists():
-                    shutil.rmtree(dest)
-                shutil.copytree(target, dest)
-            else:
-                shutil.copy2(target, dest)
+            def _do_copy():
+                if target.is_dir():
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    shutil.copytree(target, dest)
+                else:
+                    shutil.copy2(target, dest)
+
+            await asyncio.to_thread(_do_copy)
             return Response(status_code=204 if dest_existed else 201)
 
         # MOVE
         was_dir = target.is_dir()
         was_md = target.suffix.lower() == ".md"
-        if dest.exists():
-            if dest.is_dir():
-                shutil.rmtree(dest)
-            else:
-                dest.unlink()
-        shutil.move(str(target), str(dest))
-        if was_dir or was_md:
-            _auto_clean_links_if_enabled(vault_root)
+
+        def _do_move():
+            if dest.exists():
+                if dest.is_dir():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+            shutil.move(str(target), str(dest))
+            if was_dir or was_md:
+                _auto_clean_links_if_enabled(vault_root)
+
+        await asyncio.to_thread(_do_move)
         return Response(status_code=204 if dest_existed else 201)
 
     return PlainTextResponse(f"Metodo non supportato: {method}", status_code=405)

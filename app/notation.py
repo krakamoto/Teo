@@ -40,7 +40,8 @@ def _normalize_symbol_key(sym: str) -> str:
 
 def _normalize_lesson_tag(tag: str) -> str:
     """Normalize the Lezione column value ('globale' or lesson prefix)."""
-    raw = (tag or "").strip()
+    raw = (tag or "").strip().strip("`'\" ")
+    raw = re.sub(r"^(?:lez(?:ione)?\.?\s*)", "", raw, flags=re.IGNORECASE).strip()
     if raw.lower() in ("", "-", "—", "globale", "global", "all", "tutte"):
         return "globale"
     return raw
@@ -383,8 +384,8 @@ def merge_notation_delta(
             symbol = cells[0].strip()
             meaning = cells[1].strip()
             note = cells[2].strip() if len(cells) > 2 else ""
-            raw_lesson = cells[3].strip().lower() if len(cells) > 3 else ""
-            row_lesson = "globale" if raw_lesson in ("globale", "global") else tag
+            raw_lesson = _normalize_lesson_tag(cells[3]) if len(cells) > 3 else ""
+            row_lesson = "globale" if raw_lesson.lower() == "globale" else tag
             key = _normalize_symbol_key(symbol)
             if not key or not meaning or key in existing_keys:
                 continue

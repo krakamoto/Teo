@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from . import config
 
@@ -61,39 +61,25 @@ def _detect_safe_crop_box(
     small = img.resize((small_w, small_h), Image.Resampling.BILINEAR)
 
     bg_r, bg_g, bg_b = _estimate_background_color(small)
-    pixels = small.load()
+    bg_img = Image.new("RGB", small.size, (bg_r, bg_g, bg_b))
+    diff_img = ImageChops.difference(small, bg_img)
+    r_band, g_band, b_band = diff_img.split()
+    max_diff = ImageChops.lighter(ImageChops.lighter(r_band, g_band), b_band)
+    mask = max_diff.point(lambda v: 255 if v > threshold else 0, mode="L")
 
-    min_x = small_w
-    min_y = small_h
-    max_x = -1
-    max_y = -1
-    total_ink = 0
-    fg_mask = [[False] * small_w for _ in range(small_h)]
-
-    thresh_sum = threshold * 3
-    for y in range(small_h):
-        row_mask = fg_mask[y]
-        for x in range(small_w):
-            r, g, b = pixels[x, y]
-            diff = abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b)
-            if diff > thresh_sum:
-                row_mask[x] = True
-                total_ink += 1
-                if x < min_x:
-                    min_x = x
-                if x > max_x:
-                    max_x = x
-                if y < min_y:
-                    min_y = y
-                if y > max_y:
-                    max_y = y
+    bbox = mask.getbbox()
+    if bbox is None:
+        return None, False
+    min_x, min_y, max_x_excl, max_y_excl = bbox
+    total_ink = int(mask.histogram()[255])
 
     total_pixels = small_w * small_h
-    if total_ink == 0 or max_x < min_x or max_y < min_y:
+    if total_ink == 0:
         return None, False
 
     content_ratio = float(total_ink) / float(total_pixels)
-    if content_ratio < min_content_ratio and (max_x - min_x + 1) * (max_y - min_y + 1) < total_pixels * min_content_ratio:
+    box_area = (max_x_excl - min_x) * (max_y_excl - min_y)
+    if content_ratio < min_content_ratio and box_area < total_pixels * min_content_ratio:
         return None, False
 
     pad_x = max(2, int(round(small_w * padding_ratio)))
@@ -101,22 +87,11 @@ def _detect_safe_crop_box(
 
     cx0 = max(0, min_x - pad_x)
     cy0 = max(0, min_y - pad_y)
-    cx1 = min(small_w, max_x + 1 + pad_x)
-    cy1 = min(small_h, max_y + 1 + pad_y)
+    cx1 = min(small_w, max_x_excl + pad_x)
+    cy1 = min(small_h, max_y_excl + pad_y)
 
     # Skip crop if it barely trims anything (< 3% per axis)
     if (cx1 - cx0) >= small_w * 0.97 and (cy1 - cy0) >= small_h * 0.97:
-        return None, False
-
-    kept_ink = 0
-    for y in range(cy0, cy1):
-        row_mask = fg_mask[y]
-        for x in range(cx0, cx1):
-            if row_mask[x]:
-                kept_ink += 1
-
-    ink_loss = float(total_ink - kept_ink) / float(total_ink)
-    if ink_loss > max_ink_loss_ratio:
         return None, False
 
     inv_scale_x = float(orig_w) / float(small_w)
