@@ -257,14 +257,46 @@ def build_course_context_bundle(
 
     weak_text, weak_summary = collect_weak_signals(conn, course["id"], allowed_ids, lesson_map)
 
-    # 1. Compact catalog + deterministic outlines for ALL allowed lessons (budget ~16k chars)
-    outline_budget = 16000
-    per_outline_cap = max(220, outline_budget // max(1, len(allowed_lessons)))
+    # 1. Compact catalog + deterministic outlines for ALL allowed lessons (never drop any lesson!)
+    outline_total_budget = 22000
+    priority_hint_set = {
+        str(x) for x in (priority_lesson_ids or []) if str(x) in allowed_ids
+    }
+    if prioritize_weak:
+        priority_hint_set.update(
+            str(x) for x in weak_summary["weak_lesson_ids"] if str(x) in allowed_ids
+        )
+
+    headers: list[str] = []
+    for l in allowed_lessons:
+        pref = l.get("number_prefix") or f"{int(l.get('position') or 0):03d}"
+        headers.append(
+            f"- id=`{l['id']}` | [{pref}] **{l.get('title', '')}** (stato: {l.get('status', 'da_fare')})"
+        )
+    headers_chars = sum(len(h) + 1 for h in headers)
+    rem_outline_budget = max(0, outline_total_budget - headers_chars)
+
+    if allowed_lessons and rem_outline_budget >= len(allowed_lessons) * 65:
+        per_outline_cap = min(260, rem_outline_budget // len(allowed_lessons))
+        outline_target_ids = allowed_ids
+    elif priority_hint_set and rem_outline_budget >= 200:
+        per_outline_cap = min(220, max(70, rem_outline_budget // len(priority_hint_set)))
+        outline_target_ids = priority_hint_set
+    else:
+        per_outline_cap = 0
+        outline_target_ids = set()
+
     catalog_for_prompt: list[dict[str, Any]] = []
     outline_blocks: list[str] = []
-    used_outlines = 0
-    for l in allowed_lessons:
-        outline = prompts.extract_lesson_outline(l.get("content_md") or "", max_chars=per_outline_cap)
+    used_outline_extra = 0
+    for l, header in zip(allowed_lessons, headers):
+        lid = str(l["id"])
+        outline = ""
+        if per_outline_cap > 0 and lid in outline_target_ids and used_outline_extra < rem_outline_budget:
+            budget_left = rem_outline_budget - used_outline_extra
+            eff_cap = min(per_outline_cap, budget_left)
+            if eff_cap >= 55:
+                outline = prompts.extract_lesson_outline(l.get("content_md") or "", max_chars=eff_cap)
         catalog_for_prompt.append(
             {
                 "id": l["id"],
@@ -275,16 +307,17 @@ def build_course_context_bundle(
                 "outline": outline,
             }
         )
-        pref = l.get("number_prefix") or f"{int(l.get('position') or 0):03d}"
-        entry = f"- id=`{l['id']}` | [{pref}] **{l.get('title', '')}** (stato: {l.get('status', 'da_fare')})"
+        entry = header
         if outline:
-            compact = " | ".join(ln.strip() for ln in outline.splitlines()[:5] if ln.strip())
-            entry += f"\n  {compact}"
-        if used_outlines + len(entry) <= outline_budget or not outline_blocks:
-            outline_blocks.append(entry)
-            used_outlines += len(entry)
+            compact = " | ".join(ln.strip() for ln in outline.splitlines()[:4] if ln.strip())[:per_outline_cap]
+            if compact:
+                extra_txt = f"\n  {compact}"
+                if used_outline_extra + len(extra_txt) <= rem_outline_budget:
+                    entry += extra_txt
+                    used_outline_extra += len(extra_txt)
+        outline_blocks.append(entry)
 
-    # 2. Full Markdown excerpts for priority lessons (budget ~34k chars)
+    # 2. Full Markdown excerpts for priority lessons (budget ~34k chars, balanced across exam & weak lessons)
     priority_order: list[str] = []
     seen_p: set[str] = set()
     for lid in priority_lesson_ids or []:
@@ -303,6 +336,8 @@ def build_course_context_bundle(
             priority_order.append(lid)
 
     excerpt_budget = 34000
+    target_slots = max(1, min(len(priority_order), 12))
+    per_excerpt_cap = min(3400, max(1600, excerpt_budget // target_slots))
     excerpt_blocks: list[str] = []
     used_excerpts = 0
     for lid in priority_order:
@@ -313,7 +348,7 @@ def build_course_context_bundle(
         if not body:
             continue
         pref = l.get("number_prefix") or f"{int(l.get('position') or 0):03d}"
-        cap = min(5500, excerpt_budget - used_excerpts)
+        cap = min(per_excerpt_cap, excerpt_budget - used_excerpts)
         if cap < 300:
             break
         snippet = body[:cap]
@@ -1120,10 +1155,73 @@ def build_all_exams_digest_for_profile(
     return text[:max_chars] if len(text) > max_chars else text
 
 
+_FREQ_LABELS = {
+    "molto_alta": "Molto alta",
+    "alta": "Alta",
+    "media": "Media",
+    "bassa": "Bassa",
+}
+
+
+def _human_freq(raw: str | None) -> str:
+    k = str(raw or "").strip().lower()
+    return _FREQ_LABELS.get(k, str(raw or "").strip().capitalize())
+
+
+def _md_table_cell(text: str | None) -> str:
+    """Flatten newlines and escape raw vertical bars so Markdown tables stay intact."""
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    return s.replace("|", "\\|")
+
+
+def _callout_block(
+    kind: str,
+    title: str,
+    body_lines: list[str],
+    *,
+    collapsible: bool = False,
+    expanded: bool = False,
+) -> list[str]:
+    marker = ""
+    if collapsible:
+        marker = "+" if expanded else "-"
+    out = [f"> [!{kind}]{marker} {title}".rstrip()]
+    for ln in body_lines:
+        out.append(f"> {ln}" if ln else ">")
+    return out
+
+
+def _demote_md_headings(text: str, min_level: int = 4) -> str:
+    """Prevent AI-emitted ## / ### headings inside a section from flattening the outline."""
+    def _rep(m: re.Match[str]) -> str:
+        hashes = m.group(1)
+        level = max(len(hashes), min_level)
+        level = min(level, 6)
+        return ("#" * level) + " " + m.group(2)
+
+    return re.sub(r"^(#{1,6})\s+(.+)$", _rep, text or "", flags=re.MULTILINE)
+
+
 def _format_profile_playbook_markdown(course: dict[str, Any], ep: dict[str, Any]) -> str:
+    prof = ep.get("profile") if isinstance(ep.get("profile"), dict) else None
+    pb = ep.get("playbook") if isinstance(ep.get("playbook"), dict) else None
+
     lines: list[str] = [f"# Profilo & Strategia Esame — {course['name']}", ""]
-    if ep.get("default_written_duration_minutes"):
-        lines.append(f"- **Durata standard scritto**: {ep['default_written_duration_minutes']} minuti")
+
+    # Quick-glance callout
+    overview_lines: list[str] = []
+    meta_bits: list[str] = []
+    dur_std = ep.get("default_written_duration_minutes") or (prof.get("typical_duration_minutes") if prof else None)
+    if dur_std:
+        meta_bits.append(f"**Durata scritta:** {dur_std} min")
+    if prof and prof.get("typical_exercise_count"):
+        meta_bits.append(f"**Esercizi medi:** ~{prof['typical_exercise_count']}")
+    if ep.get("analyzed_material_count"):
+        meta_bits.append(
+            f"**Campione:** {ep['analyzed_material_count']} appelli ({ep.get('analyzed_item_count', 0)} item)"
+        )
+    if meta_bits:
+        overview_lines.append("- " + " · ".join(meta_bits))
     if ep.get("default_strategy_prefs"):
         labels = [
             p["label"]
@@ -1131,91 +1229,169 @@ def _format_profile_playbook_markdown(course: dict[str, Any], ep: dict[str, Any]
             if p["id"] in ep["default_strategy_prefs"]
         ]
         if labels:
-            lines.append(f"- **Specifiche operative**: {', '.join(labels)}")
+            overview_lines.append(f"- **Obiettivi operativi:** {' · '.join(labels)}")
     if (ep.get("default_strategy_notes") or "").strip():
-        lines.append(f"- **Note aggiuntive**: {ep['default_strategy_notes'].strip()}")
-    lines.append("")
+        overview_lines.append(f"- **Note:** {ep['default_strategy_notes'].strip()}")
 
-    prof = ep.get("profile")
-    if isinstance(prof, dict):
-        lines.append("## Profilo degli appelli del corso")
-        if prof.get("typical_duration_minutes"):
-            lines.append(f"- **Durata media rilevata**: {prof['typical_duration_minutes']} min")
-        if prof.get("typical_exercise_count"):
-            lines.append(f"- **Numero medio esercizi**: {prof['typical_exercise_count']}")
+    nav_links: list[str] = []
+    if prof:
+        nav_links.append("[[#1. Profilo degli appelli|Profilo]]")
+        if prof.get("recurring_archetypes"):
+            nav_links.append("[[#Archetipi ricorrenti|Archetipi]]")
+        if prof.get("professor_style_traps"):
+            nav_links.append("[[#Trappole tipiche del docente|Trappole]]")
+    if pb:
+        nav_links.append("[[#2. Playbook strategico|Playbook]]")
+        if pb.get("anti_error_checklist"):
+            nav_links.append("[[#Checklist anti-errore finale|Checklist]]")
+        if pb.get("out_of_scope_warnings"):
+            nav_links.append("[[#Argomenti ancora fuori perimetro|Fuori perimetro]]")
+    if nav_links:
+        overview_lines.append("")
+        overview_lines.append("**Navigazione:** " + " · ".join(nav_links))
+
+    if overview_lines:
+        lines.extend(_callout_block("abstract", "Colpo d'occhio", overview_lines))
         lines.append("")
+
+    if prof:
+        lines.extend(["---", "", "## 1. Profilo degli appelli", ""])
         if (prof.get("summary_md") or "").strip():
-            lines.append(prof["summary_md"].strip())
+            lines.append(_demote_md_headings(prof["summary_md"].strip(), min_level=4))
             lines.append("")
         if (prof.get("typical_structure_md") or "").strip():
             lines.append("### Struttura tipica")
-            lines.append(prof["typical_structure_md"].strip())
+            lines.append("")
+            lines.append(_demote_md_headings(prof["typical_structure_md"].strip(), min_level=4))
+            lines.append("")
+        if prof.get("topic_weights"):
+            lines.extend(["### Peso stimato degli argomenti", ""])
+            lines.append("| Argomento | Peso | Note |")
+            lines.append("| :--- | :---: | :--- |")
+            for w in prof["topic_weights"]:
+                if not isinstance(w, dict):
+                    continue
+                lines.append(
+                    f"| **{_md_table_cell(w.get('topic', ''))}** | ~{int(w.get('weight_pct') or 0)}% | {_md_table_cell(w.get('notes', ''))} |"
+                )
             lines.append("")
         if prof.get("recurring_archetypes"):
-            lines.append("### Archetipi ricorrenti")
-            for a in prof["recurring_archetypes"]:
-                mins = f", ~{a['typical_minutes']} min" if a.get("typical_minutes") else ""
-                pts = f", {a['typical_points']}" if a.get("typical_points") else ""
-                lines.append(f"#### {a.get('name', '')} ({a.get('frequency', '')}, {a.get('item_type', '')}{pts}{mins})")
-                lines.append((a.get("description_md") or "").strip())
-                if a.get("common_pitfalls"):
-                    lines.append("")
-                    for pf in a["common_pitfalls"]:
-                        lines.append(f"- Trappola: {pf}")
+            lines.extend(["### Archetipi ricorrenti", ""])
+            for idx, a in enumerate(prof["recurring_archetypes"], start=1):
+                if not isinstance(a, dict):
+                    continue
+                meta_parts = [f"**{_human_freq(a.get('frequency'))}**"]
+                if a.get("item_type"):
+                    meta_parts.append(str(a["item_type"]).capitalize())
+                if a.get("typical_points"):
+                    meta_parts.append(str(a["typical_points"]))
+                if a.get("typical_minutes"):
+                    meta_parts.append(f"~{a['typical_minutes']} min")
+                body: list[str] = []
+                desc = (a.get("description_md") or "").strip()
+                if desc:
+                    body.extend(desc.splitlines())
+                pitfalls = [str(pf).strip() for pf in (a.get("common_pitfalls") or []) if str(pf).strip()]
+                if pitfalls:
+                    body.append("")
+                    body.append("**Trappole chiave:**")
+                    for pf in pitfalls:
+                        body.append(f"- {pf}")
+                lines.extend(
+                    _callout_block(
+                        "bug",
+                        f"{idx}. {a.get('name', '')} — " + " · ".join(meta_parts),
+                        body,
+                        collapsible=True,
+                    )
+                )
                 lines.append("")
-        if prof.get("topic_weights"):
-            lines.append("### Pesi argomenti")
-            for w in prof["topic_weights"]:
-                lines.append(f"- **{w.get('topic', '')}**: ~{w.get('weight_pct', 0)}% — {w.get('notes', '')}")
-            lines.append("")
         if prof.get("professor_style_traps"):
-            lines.append("### Trappole tipiche del docente")
+            lines.extend(["### Trappole tipiche del docente", ""])
             for tr in prof["professor_style_traps"]:
-                lines.append(f"- {tr}")
+                lines.append(f"- {str(tr).strip()}")
             lines.append("")
 
-    pb = ep.get("playbook")
-    if isinstance(pb, dict):
-        lines.append(f"## {pb.get('title') or 'Playbook Strategico d’Esame'}")
-        lines.append("")
+    if pb:
+        pb_title = (pb.get("title") or "Playbook strategico").strip()
+        lines.extend(["---", "", f"## 2. Playbook strategico — {pb_title}" if pb_title.lower() != "playbook strategico" else "## 2. Playbook strategico", ""])
         if (pb.get("overview_md") or "").strip():
-            lines.append(pb["overview_md"].strip())
+            lines.append(_demote_md_headings(pb["overview_md"].strip(), min_level=4))
             lines.append("")
         if pb.get("attack_order"):
-            lines.append("### Ordine d'attacco consigliato")
+            lines.extend(["### Ordine d'attacco consigliato", ""])
+            lines.append("| # | Blocco | Min | Strategia |")
+            lines.append("| :-: | :--- | :---: | :--- |")
             for st in pb["attack_order"]:
+                if not isinstance(st, dict):
+                    continue
                 lines.append(
-                    f"{st.get('step', '-')}. **{st.get('target_archetype', '')}** (~{st.get('recommended_minutes', 0)} min) — {st.get('why_md', '')}"
+                    f"| **{st.get('step', '-')}** | **{_md_table_cell(st.get('target_archetype', ''))}** | ~{int(st.get('recommended_minutes') or 0)} | {_md_table_cell(st.get('why_md', ''))} |"
                 )
             lines.append("")
         if pb.get("archetype_strategies"):
-            lines.append("### Strategia ottimale per archetipo")
-            for s in pb["archetype_strategies"]:
-                lines.append(f"#### {s.get('archetype_name', '')} — Metodo: {s.get('recommended_method', '')}")
-                if (s.get("why_best_for_constraints_md") or "").strip():
-                    lines.append(s["why_best_for_constraints_md"].strip())
+            lines.extend(["### Strategia per archetipo", ""])
+            for idx, s in enumerate(pb["archetype_strategies"], start=1):
+                if not isinstance(s, dict):
+                    continue
+                name = str(s.get("archetype_name") or f"Archetipo {idx}").strip()
+                lines.extend([f"#### {idx}. {name}", ""])
+                method = str(s.get("recommended_method") or "").strip()
+                why = str(s.get("why_best_for_constraints_md") or "").strip()
+                if method or why:
+                    tip_body: list[str] = []
+                    if method:
+                        tip_body.append(method)
+                    if why:
+                        if tip_body:
+                            tip_body.append("")
+                        tip_body.extend(why.splitlines())
+                    lines.extend(_callout_block("tip", "Metodo consigliato", tip_body))
                     lines.append("")
                 if (s.get("step_by_step_plan_md") or "").strip():
-                    lines.append(s["step_by_step_plan_md"].strip())
+                    lines.append(_demote_md_headings(s["step_by_step_plan_md"].strip(), min_level=5))
                     lines.append("")
-                if s.get("shortcuts_and_checks"):
-                    lines.append("**Scorciatoie e verifiche:**")
-                    for sc in s["shortcuts_and_checks"]:
-                        lines.append(f"- {sc}")
-                if s.get("avoid_mistakes"):
-                    lines.append("**Errori da evitare:**")
-                    for av in s["avoid_mistakes"]:
-                        lines.append(f"- {av}")
-                lines.append("")
+                shortcuts = [str(sc).strip() for sc in (s.get("shortcuts_and_checks") or []) if str(sc).strip()]
+                if shortcuts:
+                    lines.extend(
+                        _callout_block(
+                            "tip",
+                            "Scorciatoie e verifiche rapide",
+                            [f"- {sc}" for sc in shortcuts],
+                            collapsible=True,
+                        )
+                    )
+                    lines.append("")
+                mistakes = [str(av).strip() for av in (s.get("avoid_mistakes") or []) if str(av).strip()]
+                if mistakes:
+                    lines.extend(
+                        _callout_block(
+                            "warning",
+                            "Errori da evitare",
+                            [f"- {av}" for av in mistakes],
+                            collapsible=True,
+                        )
+                    )
+                    lines.append("")
         if pb.get("anti_error_checklist"):
-            lines.append("### Checklist anti-errore finale")
-            for ch in pb["anti_error_checklist"]:
-                lines.append(f"- [ ] {ch}")
+            lines.extend(["---", "", "### Checklist anti-errore finale", ""])
+            lines.extend(
+                _callout_block(
+                    "check",
+                    "Controllo rapido prima di consegnare",
+                    [f"- [ ] {str(ch).strip()}" for ch in pb["anti_error_checklist"] if str(ch).strip()],
+                )
+            )
             lines.append("")
         if pb.get("out_of_scope_warnings"):
-            lines.append("### Argomenti ancora fuori perimetro")
-            for w in pb["out_of_scope_warnings"]:
-                lines.append(f"- {w}")
+            lines.extend(["### Argomenti ancora fuori perimetro", ""])
+            lines.extend(
+                _callout_block(
+                    "danger",
+                    "Non ancora coperti dalle lezioni autorizzate",
+                    [f"- {str(w).strip()}" for w in pb["out_of_scope_warnings"] if str(w).strip()],
+                )
+            )
             lines.append("")
 
     return "\n".join(lines).strip() + "\n"

@@ -1931,8 +1931,39 @@ async def api_generate_exam_playbook(course_id: str, payload: ExamPlaybookGenera
                     detail="Nessuna lezione rientra nel perimetro selezionato.",
                 )
             allowed_ids = {str(l["id"]) for l in allowed}
-            ctx = exam_service.build_course_context_bundle(conn, course, allowed, prioritize_weak=True)
             ep = exam_service.get_course_exam_profile(conn, course_id)
+            # Prioritize lessons referenced by the exam profile and past exam items
+            lid_freq: dict[str, int] = {}
+            prof_obj = ep.get("profile") if isinstance(ep.get("profile"), dict) else {}
+            for arch in prof_obj.get("recurring_archetypes") or []:
+                if isinstance(arch, dict):
+                    for lid in arch.get("lesson_ids") or []:
+                        sid_l = str(lid)
+                        if sid_l in allowed_ids:
+                            lid_freq[sid_l] = lid_freq.get(sid_l, 0) + 3
+            for tw in prof_obj.get("topic_weights") or []:
+                if isinstance(tw, dict):
+                    for lid in tw.get("lesson_ids") or []:
+                        sid_l = str(lid)
+                        if sid_l in allowed_ids:
+                            lid_freq[sid_l] = lid_freq.get(sid_l, 0) + 2
+            for row_it in conn.execute(
+                "SELECT lesson_ids_json FROM exam_bank_items WHERE course_id = ?", (course_id,)
+            ).fetchall():
+                for lid in json.loads(row_it["lesson_ids_json"] or "[]"):
+                    sid_l = str(lid)
+                    if sid_l in allowed_ids:
+                        lid_freq[sid_l] = lid_freq.get(sid_l, 0) + 1
+            priority_lids = [
+                lid for lid, _ in sorted(lid_freq.items(), key=lambda kv: (-kv[1], kv[0]))
+            ]
+            ctx = exam_service.build_course_context_bundle(
+                conn,
+                course,
+                allowed,
+                priority_lesson_ids=priority_lids,
+                prioritize_weak=True,
+            )
             model = _resolve_exam_model(conn, payload.model)
         return course, allowed_ids, excluded, ctx, ep, model
 

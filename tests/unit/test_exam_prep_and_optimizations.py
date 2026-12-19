@@ -1102,6 +1102,56 @@ class ExamPrepAndOptimizationTests(unittest.TestCase):
 
         asyncio.run(run_flow())
 
+    def test_context_bundle_lists_all_90_lessons_without_truncation(self):
+        cid = app_db.new_id()
+        ts = app_db.now_iso()
+        lids: list[str] = []
+        with app_db.get_db() as conn:
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, notation_md, notation_updated_at, created_at) "
+                "VALUES (?, 'Corso Lungo 90', 'Uni/CL90', '', '', '', ?)",
+                (cid, ts),
+            )
+            for i in range(1, 91):
+                lid = app_db.new_id()
+                lids.append(lid)
+                pref = f"{i:03d}"
+                body = (
+                    f"# Lezione {pref}\n## Concetti chiave\n"
+                    + ("Teoria dettagliata e formule importanti per la preparazione d'esame. " * 120)
+                )
+                conn.execute(
+                    "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'completata', ?, ?, ?, ?)",
+                    (lid, cid, i, pref, f"Argomento avanzato numero {pref} della materia", f"Uni/CL90/{pref}.md", body, ts, ts),
+                )
+            # Mark an early lesson with a doubt to verify exam priority still gets excerpts
+            conn.execute(
+                "INSERT INTO lesson_doubts (id, lesson_id, topic, detail, source, integrated, created_at, updated_at) "
+                "VALUES (?, ?, 'Dubbio iniziale', 'Dettaglio dubbio', 'chat', 0, ?, ?)",
+                (app_db.new_id(), lids[0], ts, ts),
+            )
+            course = dict(conn.execute("SELECT * FROM courses WHERE id = ?", (cid,)).fetchone())
+            lessons = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM lessons WHERE course_id = ? ORDER BY position ASC", (cid,)
+                ).fetchall()
+            ]
+            # Prioritize late lessons (078..083)
+            prio = lids[77:83]
+            bundle = exam_service.build_course_context_bundle(
+                conn, course, lessons, priority_lesson_ids=prio, prioritize_weak=True
+            )
+        ctx = bundle["allowed_context"]
+        list_part, _, excerpt_part = ctx.partition("#### ESTRATTI DI TEORIA")
+        for i in range(1, 91):
+            self.assertIn(f"[{i:03d}]", list_part, f"Missing lesson {i:03d} in ELENCO LEZIONI AUTORIZZATE")
+        self.assertEqual(len(bundle["catalog"]), 90)
+        # Verify prioritized late lessons appear in theory excerpts alongside weak lesson 001
+        for num in ("078", "079", "080", "081", "082", "083", "001"):
+            self.assertIn(f"#### [{num}]", excerpt_part, f"Expected [{num}] in theory excerpts")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,6 +84,15 @@
     return mode || "Esame";
   }
 
+  function _formatFreqLabel(raw) {
+    const k = String(raw || "").trim().toLowerCase();
+    if (k === "molto_alta") return "Molto alta";
+    if (k === "alta") return "Alta";
+    if (k === "media") return "Media";
+    if (k === "bassa") return "Bassa";
+    return String(raw || "").trim();
+  }
+
   function _renderInlineMdMath(rawText, folder) {
     const s = String(rawText || "").trim();
     if (!s) return "";
@@ -911,7 +920,7 @@
                        (a) => `<div class="exam-profile-archetype">
                          <div class="row-between wrap">
                            <strong>${_renderInlineMdMath(a.name || "", folder)}</strong>
-                           <span class="badge badge-accent">${escapeHtml(a.frequency || "")}</span>
+                           <span class="badge badge-accent">${escapeHtml(_formatFreqLabel(a.frequency))}</span>
                          </div>
                          <div class="row-gap wrap">
                            <span class="badge badge-muted">${escapeHtml(a.item_type || "")}</span>
@@ -970,13 +979,17 @@
         ${
           Array.isArray(pb.archetype_strategies) && pb.archetype_strategies.length > 0
             ? `<div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
-                 <strong class="small">Strategia ottimale per tipologia (solo lezioni studiate)</strong>
+                 <div class="row-between wrap">
+                   <strong class="small">Strategia ottimale per tipologia (solo lezioni studiate)</strong>
+                   <button type="button" id="btn-pb-toggle-all-strat" class="btn btn-ghost btn-xs">Espandi tutte</button>
+                 </div>
                  ${pb.archetype_strategies
                    .map(
-                     (st) => `<details class="exam-strategy-box" open>
-                       <summary style="cursor:pointer;font-weight:600;">${_renderInlineMdMath(st.archetype_name || "", folder)} — <span class="badge badge-accent">${_renderInlineMdMath(st.recommended_method || "", folder)}</span></summary>
+                     (st) => `<details class="exam-strategy-box pb-strat-detail">
+                       <summary style="cursor:pointer;font-weight:600;">${_renderInlineMdMath(st.archetype_name || "", folder)}</summary>
                        <div class="exam-strategy-body">
                          <div class="row-gap wrap">${_renderLessonTags(st.lesson_ids)}</div>
+                         ${st.recommended_method ? `<div class="small"><strong>Metodo consigliato:</strong> ${_renderInlineMdMath(st.recommended_method, folder)}</div>` : ""}
                          ${st.why_best_for_constraints_md ? `<div class="markdown-body">${renderMarkdownWithMath(st.why_best_for_constraints_md, folder)}</div>` : ""}
                          ${st.step_by_step_plan_md ? `<div class="markdown-body">${renderMarkdownWithMath(st.step_by_step_plan_md, folder)}</div>` : ""}
                          ${Array.isArray(st.shortcuts_and_checks) && st.shortcuts_and_checks.length > 0 ? `<div><strong class="small">Scorciatoie e verifiche:</strong><ul class="small">${st.shortcuts_and_checks.map((sc) => `<li>${_renderInlineMdMath(sc, folder)}</li>`).join("")}</ul></div>` : ""}
@@ -1162,6 +1175,18 @@
           endJob(jobKey);
           setButtonLoading(genPbBtn, false);
         }
+      };
+    }
+
+    const toggleAllBtn = document.getElementById("btn-pb-toggle-all-strat");
+    if (toggleAllBtn) {
+      toggleAllBtn.onclick = () => {
+        const items = Array.from(container.querySelectorAll(".pb-strat-detail"));
+        const anyClosed = items.some((d) => !d.open);
+        items.forEach((d) => {
+          d.open = anyClosed;
+        });
+        toggleAllBtn.textContent = anyClosed ? "Comprimi tutte" : "Espandi tutte";
       };
     }
 

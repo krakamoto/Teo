@@ -900,7 +900,8 @@ Il tuo compito è costruire un **Profilo Esame strutturato** che sintetizzi cosa
 2. Stima i **pesi degli argomenti** (`topic_weights`) come percentuale approssimativa sul totale d'esame (`weight_pct` 0..100).
 3. Riporta in `typical_duration_minutes` la durata tipica in minuti della prova scritta (`0` se non determinabile) e in `typical_exercise_count` il numero medio di esercizi in un appello scritto (intero >= 1).
 4. In `professor_style_traps` evidenzia abitudini tipiche del docente (cambi di unità, segni convenzionali, ipotesi implicite, trabocchetti ricorrenti).
-5. Scrivi tutto in italiano con formule LaTeX (`$...$` / `$$...$$`)."""
+5. Scrivi tutto in italiano con formule LaTeX (`$...$` / `$$...$$`) **anche dentro tutte le stringhe di array** (`common_pitfalls`, `professor_style_traps`) e nei campi `name` / `notes` se contengono simboli matematici (es. `$\\sigma_{{eq}}$`, `$I_1 + I_2 = I_x + I_y$`).
+6. **Leggibilità e sintesi:** usa titoli `name` brevi (max ~8 parole), evita intestazioni Markdown `##`/`###` dentro `summary_md` e `typical_structure_md` (usa grassetti, tabelle o elenchi puntati brevi) e inizia ogni voce di `professor_style_traps` con un **prefisso sintetico in grassetto** seguito da 1 frase chiara senza ripetizioni."""
 
 
 def build_exam_playbook_prompt(
@@ -955,8 +956,14 @@ Devi progettare il **Playbook strategico ottimale** per affrontare la prova scri
 - `overview_md`: sintesi esecutiva della strategia generale in base a durata e specifiche richieste;
 - `attack_order`: sequenza consigliata di svolgimento degli archetipi/tipologie con minuti assegnati e motivazione (`step`, `target_archetype`, `recommended_minutes`, `why_md`);
 - `archetype_strategies`: per ciascun archetipo affrontabile con le lezioni studiate, indica il metodo migliore (`recommended_method`), perché rispetta i vincoli dello studente (`why_best_for_constraints_md`), i passaggi operativi (`step_by_step_plan_md`), le scorciatoie/verifiche rapide (`shortcuts_and_checks`) e gli errori da evitare (`avoid_mistakes`);
-- `anti_error_checklist`: checklist concreta di controllo rapido (es. ultimi 5-10 min o fine esercizio);
-- `out_of_scope_warnings`: elenco degli archetipi frequenti che oggi richiedono ancora lezioni escluse (vuoto `[]` se tutto il profilo è già coperto)."""
+- `anti_error_checklist`: checklist concreta di controllo rapido (es. ultimi 5-10 min o fine esercizio); ogni voce inizia con **prefisso in grassetto** + 1 frase asciutta;
+- `out_of_scope_warnings`: elenco degli archetipi frequenti che oggi richiedono ancora lezioni escluse (vuoto `[]` se tutto il profilo è già coperto).
+
+### REGOLE DI LEGGIBILITÀ E FORMULAZIONE (OBBLIGATORIE)
+- Racchiudi **SEMPRE** ogni simbolo, pedice o formula in `$...$` (o `$$...$$`), **anche** dentro `title`, `target_archetype`, `archetype_name`, `recommended_method`, `shortcuts_and_checks`, `avoid_mistakes`, `anti_error_checklist` e `out_of_scope_warnings` (es. mai scrivere `I_1 + I_2` o `sigma_{{33}}` senza `$`).
+- Mantieni `archetype_name` e `target_archetype` brevi (max ~8 parole) e `recommended_method` sintetico (max ~15 parole): non inserire interi paragrafi nei titoli.
+- Dentro `overview_md`, `why_best_for_constraints_md` e `step_by_step_plan_md` **non** usare heading `##` o `###`; preferisci elenchi numerati concisi, grassetti e frasi brevi da 1–2 righe.
+- Evita di ripetere la stessa trappola identica in più sezioni: scrivila in modo incisivo nel punto più utile."""
 
 
 def build_exercise_strategy_prompt(
@@ -1019,4 +1026,6 @@ Lo studente vuole la **migliore strategia di risoluzione** per questo specifico 
 - `step_by_step_strategy_md`: piano tattico step-by-step prima di lanciarsi nei conti (Markdown + LaTeX, con decisioni chiave e punti di arresto/verifica);
 - `anti_error_checks`: lista di controlli concreti specifici per questo esercizio (unità, segni, invarianti, condizioni al contorno, casi limite);
 - `time_allocation`: suddivisione del tempo per fasi (`phase`, `minutes`, `focus`);
-- `out_of_scope_warning`: avviso sintetico se l'esercizio tocca lezioni escluse, altrimenti `""`."""
+- `out_of_scope_warning`: avviso sintetico se l'esercizio tocca lezioni escluse, altrimenti `""`.
+
+Racchiudi **SEMPRE** ogni simbolo o formula in `$...$` anche dentro `recommended_method`, `anti_error_checks`, `phase` e `focus`, e mantieni i testi scannabili (voci brevi con **prefisso in grassetto**, niente heading `##`/`###` dentro i campi `*_md`)."""
