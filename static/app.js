@@ -1447,7 +1447,12 @@ async function runSequentialQueue(cfg) {
                   thinkingTokens = Number(ev.thinking_tokens);
                 }
                 if (!gotDelta) {
-                  queueState.phaseLabel = ev.phase === "thinking" ? "Ragionamento" : "Elaborazione";
+                  queueState.phaseLabel =
+                    ev.phase === "queued"
+                      ? "In coda"
+                      : ev.phase === "thinking"
+                      ? "Ragionamento"
+                      : "Elaborazione";
                   queueState.metaDetail = thinkingTokens > 0 ? `${formatCompactCount(thinkingTokens)} tok` : "";
                   updateQueueProgressUi();
                 }
@@ -2085,7 +2090,10 @@ async function generateTheory() {
     let detailParts = [];
     const metaParts = [];
 
-    if (phase === "starting") {
+    if (phase === "queued") {
+      labelHtml = "In coda (altre generazioni AI attive)...";
+      detailParts.push("In coda");
+    } else if (phase === "starting") {
       if (customStatus) {
         labelHtml = escapeHtml(customStatus);
       }

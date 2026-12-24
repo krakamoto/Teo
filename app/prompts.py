@@ -107,6 +107,226 @@ def _strip_frontmatter_and_deltas(content_md: str) -> str:
     return text.strip()
 
 
+_TEO_FILE_BLOCK_RE = re.compile(r"<teo-file\b[^>]*>[\s\S]*?</teo-file>", re.IGNORECASE)
+_SVG_BLOCK_RE = re.compile(r"<svg\b[^>]*>[\s\S]*?</svg>", re.IGNORECASE)
+_IMG_EMBED_RE = re.compile(r"!\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)]*\)")
+_ACADEMIC_KW_RE = re.compile(
+    r"\b(?:teorema|lemma|corollario|definizione|ipotesi|propriet[aà]|metodo|procedura|"
+    r"algoritmo|esempio|esercizio|condizion[ei]|equazion[ei]|formula|riepilogo|"
+    r"checkpoint|attenzione|criterio)\b",
+    re.IGNORECASE,
+)
+_INLINE_MATH_OP_RE = re.compile(r"\$[^$\n]*[=<>≤≥\\][^$\n]*\$")
+
+
+def _split_markdown_blocks(lines: list[str]) -> list[str]:
+    """Group consecutive lines into paragraph/math/code blocks while keeping multi-line $$...$$ together."""
+    blocks: list[str] = []
+    cur: list[str] = []
+    in_math = False
+    in_code = False
+
+    for line in lines:
+        s = line.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            cur.append(line)
+            continue
+        if in_code:
+            cur.append(line)
+            continue
+
+        # Track multi-line display math fences (odd count of $$ toggles state)
+        dd_count = line.count("$$")
+        if dd_count % 2 == 1:
+            in_math = not in_math
+            cur.append(line)
+            continue
+        if in_math:
+            cur.append(line)
+            continue
+
+        if not s:
+            if cur:
+                blocks.append("\n".join(cur).strip())
+                cur = []
+        else:
+            cur.append(line)
+
+    if cur:
+        blocks.append("\n".join(cur).strip())
+    return [b for b in blocks if b]
+
+
+def _score_lesson_block(block: str, is_first_after_heading: bool) -> int:
+    score = 0
+    if "$$" in block:
+        score += 5
+    if _ACADEMIC_KW_RE.search(block):
+        score += 3
+    if _INLINE_MATH_OP_RE.search(block):
+        score += 2
+    first_ln = block.lstrip()
+    if (
+        first_ln.startswith(("- ", "* ", "> [!"))
+        or re.match(r"^\d+\.\s", first_ln) is not None
+    ):
+        score += 1
+    if is_first_after_heading:
+        score += 1
+    return score
+
+
+def extract_high_density_lesson_excerpt(content_md: str, max_chars: int = 2600) -> str:
+    """Return a high-density excerpt preserving formulas, theorems, procedures, and closing checkpoint."""
+    cleaned = _strip_frontmatter_and_deltas(content_md)
+    if not cleaned:
+        return ""
+    cleaned = _TEO_FILE_BLOCK_RE.sub("[schema]", cleaned)
+    cleaned = _SVG_BLOCK_RE.sub("[schema]", cleaned)
+    cleaned = _IMG_EMBED_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+
+    # Split into sections by Markdown heading (respecting fenced code blocks)
+    sections: list[tuple[str, list[str]]] = []
+    cur_heading = ""
+    cur_lines: list[str] = []
+    in_code = False
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            cur_lines.append(line)
+            continue
+        if not in_code and _HEADING_RE.match(s):
+            if cur_heading or any(ln.strip() for ln in cur_lines):
+                sections.append((cur_heading, cur_lines))
+            cur_heading = s
+            cur_lines = []
+        else:
+            cur_lines.append(line)
+    if cur_heading or any(ln.strip() for ln in cur_lines):
+        sections.append((cur_heading, cur_lines))
+
+    if not sections:
+        return cleaned[: max(0, max_chars - 3)].rstrip() + "..." if max_chars >= 4 else cleaned[:max_chars]
+
+    # Parse blocks inside each section
+    parsed_sections: list[tuple[str, list[tuple[int, int, str]]]] = []
+    for heading, lines in sections:
+        blocks = _split_markdown_blocks(lines)
+        scored = [
+            (idx, _score_lesson_block(blk, idx == 0 and bool(heading)), blk)
+            for idx, blk in enumerate(blocks)
+        ]
+        parsed_sections.append((heading, scored))
+
+    # Reserve tail budget (~18%, min 280 chars when max_chars >= 1000) for closing section / checkpoint
+    tail_idx = len(parsed_sections) - 1 if len(parsed_sections) >= 2 else -1
+    tail_budget = 0
+    if tail_idx >= 0:
+        tail_budget = int(round(max_chars * 0.18))
+        if max_chars >= 1000:
+            tail_budget = max(280, tail_budget)
+        tail_budget = min(tail_budget, max_chars // 2)
+
+    def _render_section(heading: str, scored_blocks: list[tuple[int, int, str]], budget: int) -> str:
+        if budget <= 0:
+            return ""
+        if not heading and not scored_blocks:
+            return ""
+        h_cost = len(heading) + (1 if heading and scored_blocks else 0)
+        if heading and len(heading) >= budget:
+            return heading[: max(0, budget - 3)].rstrip() + "..." if budget >= 4 else heading[:budget]
+
+        rem = budget - h_cost
+        chosen: list[tuple[int, str]] = []
+        # Pick highest-scoring blocks first (tie-break by earlier position), then restore original order
+        ranked = sorted(scored_blocks, key=lambda item: (-item[1], item[0]))
+        for idx, _score, blk in ranked:
+            if rem <= 0:
+                break
+            sep = 2 if chosen else 0
+            if len(blk) + sep <= rem:
+                chosen.append((idx, blk))
+                rem -= len(blk) + sep
+            elif not chosen and rem >= 80:
+                avail = rem - sep
+                trunc = blk[: max(0, avail - 3)].rstrip() + "..."
+                chosen.append((idx, trunc))
+                rem = 0
+                break
+        chosen.sort(key=lambda item: item[0])
+        parts: list[str] = []
+        if heading:
+            parts.append(heading)
+        if chosen:
+            parts.append("\n\n".join(b for _, b in chosen))
+        return "\n".join(parts)
+
+    # First pass: select blocks globally by section priority while reserving tail
+    main_budget = max_chars - tail_budget
+    rendered_map: dict[int, str] = {}
+    used_main = 0
+
+    main_indices = [i for i in range(len(parsed_sections)) if i != tail_idx]
+    if tail_idx >= 0:
+        t_head, t_blocks = parsed_sections[tail_idx]
+        tail_text = _render_section(t_head, t_blocks, max(0, tail_budget - 2))
+    else:
+        tail_text = ""
+
+    # Distribute main_budget across main sections, ensuring headings + top-scoring blocks fit
+    if main_indices:
+        # Compute minimum ideal budget per section and greedily fill in original order
+        # giving unused space forward and preserving formulas/high-score blocks.
+        sec_caps: dict[int, int] = {}
+        # Guarantee each section can show at least its heading + 1 high-value block
+        per_share = max(120, main_budget // len(main_indices))
+        for si in main_indices:
+            sec_caps[si] = per_share
+
+        # Allocate budgets while carrying over slack
+        carry = 0
+        for pos_i, si in enumerate(main_indices):
+            s_head, s_blocks = parsed_sections[si]
+            # Reserve separator between sections
+            sep = 2 if used_main > 0 else 0
+            avail_total = max(0, main_budget - used_main - sep)
+            if avail_total <= 0:
+                break
+            rem_sections = len(main_indices) - pos_i
+            fair = max(120, avail_total // rem_sections)
+            raw_len = len(s_head) + (1 if s_head and s_blocks else 0) + sum(len(b) + 2 for _, _, b in s_blocks)
+            target_cap = min(avail_total, max(fair, min(raw_len, fair + carry)))
+            rendered = _render_section(s_head, s_blocks, target_cap)
+            if rendered:
+                rendered_map[si] = rendered
+                used_main += sep + len(rendered)
+                carry = max(0, target_cap - len(rendered))
+            else:
+                carry += fair
+
+    if tail_idx >= 0 and tail_text:
+        sep = 2 if rendered_map else 0
+        leftover = max_chars - used_main - sep
+        if leftover > len(tail_text):
+            t_head, t_blocks = parsed_sections[tail_idx]
+            expanded_tail = _render_section(t_head, t_blocks, leftover)
+            if expanded_tail:
+                tail_text = expanded_tail
+        if sep + len(tail_text) <= max_chars - used_main:
+            rendered_map[tail_idx] = tail_text
+
+    out_parts = [rendered_map[i] for i in sorted(rendered_map.keys()) if rendered_map[i]]
+    out = "\n\n".join(out_parts).strip()
+    if len(out) > max_chars:
+        out = out[: max(0, max_chars - 3)].rstrip() + "..."
+    return out
+
+
 def extract_lesson_outline(content_md: str, max_chars: int = 1600) -> str:
     """Extract a compact deterministic outline (headings + closing checkpoint) from lesson Markdown."""
     body = _strip_frontmatter_and_deltas(content_md)

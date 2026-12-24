@@ -150,6 +150,17 @@ class ExamSessionGenerateRequest(BaseModel):
     instructions: str = ""
     model: str = ""
     async_mode: bool = False
+    fast_two_phase: bool = False
+
+
+class ExamSessionRetryRequest(BaseModel):
+    model: str = ""
+    async_mode: bool = True
+    fast_two_phase: bool | None = None
+
+
+class ExamSolutionGenerateRequest(BaseModel):
+    model: str = ""
 
 
 class ExamExerciseDraftUpdate(BaseModel):
@@ -874,88 +885,176 @@ def api_delete_exam_item(item_id: str):
     return {"deleted": True}
 
 
-@router.post("/api/courses/{course_id}/exam/sessions/generate")
-async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerateRequest):
-    if payload.mode not in exam_service.VALID_SESSION_MODES:
-        raise HTTPException(status_code=400, detail="Modalità sessione non valida.")
-    difficulty = payload.difficulty if payload.difficulty in exam_service.VALID_DIFFICULTIES else "esame"
-
-    def _prepare():
-        with get_db() as conn:
-            course = _get_course_or_404(conn, course_id)
-            all_lessons = _load_course_lessons(conn, course_id)
-            allowed, excluded, lesson_map = exam_service.resolve_course_scope(
-                all_lessons,
-                scope_mode=payload.scope_mode,
-                range_end_position=payload.range_end_position,
-                manual_lesson_ids=payload.manual_lesson_ids,
+def _prepare_session_generation_sync(
+    course_id: str,
+    payload: ExamSessionGenerateRequest,
+    *,
+    exclude_session_id: str | None = None,
+) -> dict[str, Any]:
+    with get_db() as conn:
+        course = _get_course_or_404(conn, course_id)
+        all_lessons = _load_course_lessons(conn, course_id)
+        allowed, excluded, lesson_map = exam_service.resolve_course_scope(
+            all_lessons,
+            scope_mode=payload.scope_mode,
+            range_end_position=payload.range_end_position,
+            manual_lesson_ids=payload.manual_lesson_ids,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=400,
+                detail="Nessuna lezione rientra nel perimetro selezionato. Seleziona 'Completate + In corso' o un altro perimetro.",
             )
-            if not allowed:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Nessuna lezione rientra nel perimetro selezionato. Seleziona 'Completate + In corso' o un altro perimetro.",
-                )
 
-            allowed_ids = {str(l["id"]) for l in allowed}
-            src_ids = [str(x).strip() for x in payload.source_item_ids if str(x).strip()]
-            if src_ids:
-                placeholders = ",".join("?" for _ in src_ids)
+        allowed_ids = {str(l["id"]) for l in allowed}
+        exam_prof = exam_service.get_course_exam_profile(conn, course_id)
+        profile_digest = exam_service.format_exam_profile_digest(exam_prof.get("profile"))
+
+        src_ids = [str(x).strip() for x in payload.source_item_ids if str(x).strip()]
+        if src_ids:
+            placeholders = ",".join("?" for _ in src_ids)
+            raw_items = conn.execute(
+                f"SELECT * FROM exam_bank_items WHERE course_id = ? AND id IN ({placeholders})",
+                (course_id, *src_ids),
+            ).fetchall()
+        else:
+            want_type = "orale" if payload.mode in ("oral_interview", "oral_cards") else "scritto"
+            raw_items = conn.execute(
+                "SELECT * FROM exam_bank_items WHERE course_id = ? AND item_type = ? ORDER BY created_at DESC",
+                (course_id, want_type),
+            ).fetchall()
+            if not raw_items:
                 raw_items = conn.execute(
-                    f"SELECT * FROM exam_bank_items WHERE course_id = ? AND id IN ({placeholders})",
-                    (course_id, *src_ids),
+                    "SELECT * FROM exam_bank_items WHERE course_id = ? ORDER BY created_at DESC",
+                    (course_id,),
                 ).fetchall()
-            else:
-                want_type = "orale" if payload.mode in ("oral_interview", "oral_cards") else "scritto"
-                raw_items = conn.execute(
-                    "SELECT * FROM exam_bank_items WHERE course_id = ? AND item_type = ? ORDER BY created_at DESC",
-                    (course_id, want_type),
-                ).fetchall()
-                if not raw_items:
-                    raw_items = conn.execute(
-                        "SELECT * FROM exam_bank_items WHERE course_id = ? ORDER BY created_at DESC",
-                        (course_id,),
-                    ).fetchall()
 
-            all_bank = [
-                exam_service._bank_item_row_to_dict(r, allowed_ids=allowed_ids, lesson_map=lesson_map)
-                for r in raw_items
-            ]
-            ref_items = exam_service.select_reference_items(
-                all_bank,
-                has_explicit_ids=bool(src_ids),
-                adapt_mixed=payload.adapt_mixed,
-            )
+        all_bank = [
+            exam_service._bank_item_row_to_dict(r, allowed_ids=allowed_ids, lesson_map=lesson_map)
+            for r in raw_items
+        ]
+        ref_items = exam_service.select_reference_items(
+            all_bank,
+            has_explicit_ids=bool(src_ids),
+            adapt_mixed=payload.adapt_mixed,
+        )
+        if src_ids:
+            effective_ref_items = ref_items
+        elif profile_digest.strip():
+            effective_ref_items = ref_items[:4]
+        else:
+            effective_ref_items = ref_items[:8]
 
-            priority_lids: list[str] = []
-            for it in ref_items:
-                for lid in it.get("lesson_ids") or []:
-                    if lid in allowed_ids:
-                        priority_lids.append(lid)
+        instr_lids, prof_lids = exam_service.match_lessons_to_focus_text(
+            allowed,
+            instructions=payload.instructions,
+            exam_profile=exam_prof.get("profile"),
+        )
+        priority_lids: list[str] = []
+        seen_prio: set[str] = set()
+        for lid in instr_lids:
+            if lid in allowed_ids and lid not in seen_prio:
+                seen_prio.add(lid)
+                priority_lids.append(lid)
+        for it in effective_ref_items:
+            for lid in it.get("lesson_ids") or []:
+                sl = str(lid)
+                if sl in allowed_ids and sl not in seen_prio:
+                    seen_prio.add(sl)
+                    priority_lids.append(sl)
+        for lid in prof_lids:
+            if lid in allowed_ids and lid not in seen_prio:
+                seen_prio.add(lid)
+                priority_lids.append(lid)
 
-            ctx_bundle = exam_service.build_course_context_bundle(
-                conn,
-                course,
-                allowed,
-                priority_lesson_ids=priority_lids,
-                prioritize_weak=payload.prioritize_weak,
-            )
-            exam_prof = exam_service.get_course_exam_profile(conn, course_id)
-            profile_digest = exam_service.format_exam_profile_digest(exam_prof.get("profile"))
-            model = _resolve_exam_model(conn, payload.model)
-        return course, allowed, excluded, allowed_ids, ref_items, ctx_bundle, exam_prof, profile_digest, model
-
-    course, allowed, excluded, allowed_ids, ref_items, ctx_bundle, exam_prof, profile_digest, model = await asyncio.to_thread(_prepare)
+        ctx_bundle = exam_service.build_course_context_bundle(
+            conn,
+            course,
+            allowed,
+            priority_lesson_ids=priority_lids,
+            prioritize_weak=payload.prioritize_weak,
+        )
+        recent_sessions_text = exam_service.collect_recent_sessions_summary(
+            conn,
+            course_id,
+            mode=payload.mode,
+            exclude_session_id=exclude_session_id,
+        )
+        model = _resolve_exam_model(conn, payload.model)
 
     eff_strategy_prefs = exam_prompts.normalize_strategy_prefs(payload.strategy_prefs)
     eff_duration = payload.timer_minutes
     if eff_duration is None and payload.mode == "written_mock":
         eff_duration = exam_prof.get("default_written_duration_minutes")
+    difficulty = payload.difficulty if payload.difficulty in exam_service.VALID_DIFFICULTIES else "esame"
+    has_explicit_ids = bool(src_ids)
+
+    gen_params_snapshot = {
+        "mode": payload.mode,
+        "title": payload.title,
+        "scope_mode": payload.scope_mode,
+        "range_end_position": payload.range_end_position,
+        "manual_lesson_ids": list(payload.manual_lesson_ids),
+        "source_item_ids": src_ids,
+        "has_explicit_ids": has_explicit_ids,
+        "use_verbatim": bool(payload.use_verbatim),
+        "adapt_mixed": bool(payload.adapt_mixed),
+        "prioritize_weak": bool(payload.prioritize_weak),
+        "num_items": int(payload.num_items),
+        "auto_num_items": bool(payload.auto_num_items),
+        "difficulty": difficulty,
+        "timer_minutes": eff_duration,
+        "strategy_prefs": eff_strategy_prefs,
+        "instructions": payload.instructions,
+        "model": model,
+        "fast_two_phase": bool(payload.fast_two_phase),
+    }
+
+    return {
+        "course": course,
+        "allowed": allowed,
+        "excluded": excluded,
+        "allowed_ids": allowed_ids,
+        "allowed_id_list": [str(l["id"]) for l in allowed],
+        "ref_items": effective_ref_items,
+        "src_id_list": [it["id"] for it in effective_ref_items],
+        "has_explicit_ids": has_explicit_ids,
+        "ctx_bundle": ctx_bundle,
+        "exam_prof": exam_prof,
+        "profile_digest": profile_digest,
+        "recent_sessions_text": recent_sessions_text,
+        "model": model,
+        "difficulty": difficulty,
+        "eff_strategy_prefs": eff_strategy_prefs,
+        "eff_duration": eff_duration,
+        "gen_params_snapshot": gen_params_snapshot,
+    }
+
+
+@router.post("/api/courses/{course_id}/exam/sessions/generate")
+async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerateRequest):
+    if payload.mode not in exam_service.VALID_SESSION_MODES:
+        raise HTTPException(status_code=400, detail="Modalità sessione non valida.")
+
+    prep = await asyncio.to_thread(_prepare_session_generation_sync, course_id, payload)
+    course = prep["course"]
+    excluded = prep["excluded"]
+    allowed_ids = prep["allowed_ids"]
+    allowed_id_list = prep["allowed_id_list"]
+    ref_items = prep["ref_items"]
+    src_id_list = prep["src_id_list"]
+    has_explicit_ids = prep["has_explicit_ids"]
+    ctx_bundle = prep["ctx_bundle"]
+    profile_digest = prep["profile_digest"]
+    recent_sessions_text = prep["recent_sessions_text"]
+    model = prep["model"]
+    difficulty = prep["difficulty"]
+    eff_strategy_prefs = prep["eff_strategy_prefs"]
+    eff_duration = prep["eff_duration"]
+    gen_params_snapshot = prep["gen_params_snapshot"]
 
     sid = new_id()
     ts = now_iso()
-    allowed_id_list = [str(l["id"]) for l in allowed]
-    src_id_list = [it["id"] for it in ref_items]
-    has_explicit_ids = bool(payload.source_item_ids)
 
     # Option 1: Verbatim mode (0 tokens) for written selected items
     if payload.use_verbatim and payload.source_item_ids and payload.mode in ("written_single", "written_mock"):
@@ -972,6 +1071,8 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                     "topics": it.get("topics") or [],
                     "hints": [],
                     "solution_md": it.get("solution_md") or "",
+                    "solution_status": "ready" if (it.get("solution_md") or "").strip() else "pending",
+                    "solution_error": "",
                     "strategy": it.get("strategy"),
                     "user_answer_md": "",
                     "answer_attachments": [],
@@ -986,8 +1087,8 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                     """INSERT INTO exam_sessions
                        (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
                         source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
-                        strategy_prefs_json, exercises_json, evaluation_json, generation_error, model, obsidian_rel_path, created_at, updated_at)
-                       VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?, NULL, '', '', '', ?,?)""",
+                        strategy_prefs_json, exercises_json, evaluation_json, generation_error, generation_params_json, model, obsidian_rel_path, created_at, updated_at)
+                       VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?, NULL, '', ?, '', '', ?,?)""",
                     (
                         sid,
                         course_id,
@@ -1002,6 +1103,7 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                         eff_duration,
                         json.dumps(eff_strategy_prefs),
                         json.dumps(exercises, ensure_ascii=False),
+                        json.dumps(gen_params_snapshot, ensure_ascii=False),
                         ts,
                         ts,
                     ),
@@ -1040,6 +1142,9 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
         "num_items": payload.num_items,
         "auto_num_items": payload.auto_num_items,
         "instructions": payload.instructions,
+        "recent_sessions_text": recent_sessions_text,
+        "fast_two_phase": bool(payload.fast_two_phase),
+        "gen_params_snapshot": gen_params_snapshot,
     }
 
     if payload.async_mode:
@@ -1051,8 +1156,8 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                     """INSERT INTO exam_sessions
                        (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
                         source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
-                        strategy_prefs_json, exercises_json, evaluation_json, generation_error, model, obsidian_rel_path, created_at, updated_at)
-                       VALUES (?,?,?,?, 'generating', ?,?,?,?,?,?,?,?,?, NULL, '', ?, '', ?,?)""",
+                        strategy_prefs_json, exercises_json, evaluation_json, generation_error, generation_params_json, model, obsidian_rel_path, created_at, updated_at)
+                       VALUES (?,?,?,?, 'generating', ?,?,?,?,?,?,?,?,?, NULL, '', ?, ?, '', ?,?)""",
                     (
                         sid,
                         course_id,
@@ -1067,6 +1172,7 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                         eff_duration if payload.mode != "oral_interview" else None,
                         json.dumps(eff_strategy_prefs),
                         "[]",
+                        json.dumps(gen_params_snapshot, ensure_ascii=False),
                         model,
                         ts,
                         ts,
@@ -1097,6 +1203,170 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
         logger.exception("Errore generazione sessione esame (sync) %s", payload.mode)
         prefix = err_prefixes.get(payload.mode, "Errore generazione sessione")
         raise HTTPException(status_code=500, detail=f"{prefix}: {exc or type(exc).__name__}")
+
+
+@router.post("/api/exam/sessions/{session_id}/retry")
+async def api_retry_exam_session(session_id: str, payload: ExamSessionRetryRequest | None = None):
+    body = payload or ExamSessionRetryRequest()
+
+    def _load_failed() -> tuple[dict[str, Any], ExamSessionGenerateRequest]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Sessione non trovata")
+            sess = exam_service._session_row_to_dict(row)
+            if sess.get("status") != "failed":
+                raise HTTPException(status_code=400, detail="Puoi riprovare solo una sessione fallita.")
+            saved = sess.get("generation_params") or {}
+            scope_mode = saved.get("scope_mode") or sess.get("scope_mode") or "completed"
+            manual_lids = list(saved.get("manual_lesson_ids") or [])
+            if scope_mode == "manual" and not manual_lids:
+                manual_lids = list(sess.get("scope_lesson_ids") or [])
+            src_ids = list(saved.get("source_item_ids") or [])
+            if not src_ids and saved.get("has_explicit_ids"):
+                src_ids = list(sess.get("source_item_ids") or [])
+            raw_num = saved.get("num_items")
+            num_items = max(1, min(8, int(raw_num))) if raw_num is not None else 2
+            req = ExamSessionGenerateRequest(
+                mode=saved.get("mode") or sess.get("mode") or "written_single",
+                title=saved.get("title") or "",
+                scope_mode=scope_mode,
+                range_end_position=saved.get("range_end_position"),
+                manual_lesson_ids=manual_lids,
+                source_item_ids=src_ids,
+                use_verbatim=False,
+                adapt_mixed=bool(saved.get("adapt_mixed", sess.get("adapt_mixed", True))),
+                prioritize_weak=bool(saved.get("prioritize_weak", sess.get("prioritize_weak", True))),
+                num_items=num_items,
+                auto_num_items=bool(saved.get("auto_num_items", False)),
+                difficulty=saved.get("difficulty") or sess.get("difficulty") or "esame",
+                timer_minutes=saved.get("timer_minutes", sess.get("timer_minutes")),
+                strategy_prefs=list(saved.get("strategy_prefs") or sess.get("strategy_prefs") or []),
+                instructions=saved.get("instructions") or "",
+                model=(body.model or "").strip() or saved.get("model") or sess.get("model") or "",
+                async_mode=bool(body.async_mode),
+                fast_two_phase=bool(saved.get("fast_two_phase", False))
+                if body.fast_two_phase is None
+                else bool(body.fast_two_phase),
+            )
+            return sess, req
+
+    sess, req = await asyncio.to_thread(_load_failed)
+    prep = await asyncio.to_thread(
+        _prepare_session_generation_sync,
+        sess["course_id"],
+        req,
+        exclude_session_id=session_id,
+    )
+    ts = now_iso()
+    pending_title = req.title.strip() or exam_service.default_session_title(req.mode, prep["difficulty"])
+
+    def _reset_placeholder() -> dict[str, Any]:
+        with get_db() as conn:
+            conn.execute(
+                """UPDATE exam_sessions
+                   SET title = ?, status = 'generating', generation_error = '', exercises_json = '[]',
+                       model = ?, generation_params_json = ?, updated_at = ?
+                   WHERE id = ?""",
+                (
+                    pending_title,
+                    prep["model"],
+                    json.dumps(prep["gen_params_snapshot"], ensure_ascii=False),
+                    ts,
+                    session_id,
+                ),
+            )
+            return exam_service._session_row_to_dict(
+                conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
+            )
+
+    placeholder = await asyncio.to_thread(_reset_placeholder)
+    gen_kwargs: dict[str, Any] = {
+        "sid": session_id,
+        "ts": ts,
+        "course": prep["course"],
+        "mode": req.mode,
+        "requested_title": req.title,
+        "scope_mode": req.scope_mode,
+        "allowed_id_list": prep["allowed_id_list"],
+        "allowed_ids": prep["allowed_ids"],
+        "excluded": prep["excluded"],
+        "src_id_list": prep["src_id_list"],
+        "has_explicit_ids": prep["has_explicit_ids"],
+        "ref_items": prep["ref_items"],
+        "ctx_bundle": prep["ctx_bundle"],
+        "profile_digest": prep["profile_digest"],
+        "model": prep["model"],
+        "difficulty": prep["difficulty"],
+        "adapt_mixed": req.adapt_mixed,
+        "prioritize_weak": req.prioritize_weak,
+        "eff_duration": prep["eff_duration"],
+        "eff_strategy_prefs": prep["eff_strategy_prefs"],
+        "num_items": req.num_items,
+        "auto_num_items": req.auto_num_items,
+        "instructions": req.instructions,
+        "recent_sessions_text": prep["recent_sessions_text"],
+        "fast_two_phase": bool(req.fast_two_phase),
+        "gen_params_snapshot": prep["gen_params_snapshot"],
+    }
+
+    if req.async_mode:
+        exam_service.start_session_generation_task(**gen_kwargs)
+        return {
+            "session": exam_service.enrich_session_dict(placeholder),
+            "messages": [],
+            "usage": {},
+            "async": True,
+        }
+
+    try:
+        return await exam_service.execute_session_generation(persist_placeholder=True, **gen_kwargs)
+    except Exception as exc:
+        logger.exception("Errore retry sessione esame %s", session_id)
+        raise HTTPException(status_code=500, detail=f"Errore retry generazione: {exc or type(exc).__name__}")
+
+
+@router.post("/api/exam/sessions/{session_id}/exercises/{ex_idx}/solution")
+async def api_generate_exam_exercise_solution(
+    session_id: str,
+    ex_idx: int,
+    payload: ExamSolutionGenerateRequest | None = None,
+):
+    body = payload or ExamSolutionGenerateRequest()
+
+    def _validate() -> tuple[dict[str, Any], str]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Sessione non trovata")
+            sess = exam_service._session_row_to_dict(row)
+            if sess.get("status") in ("generating", "failed"):
+                raise HTTPException(status_code=400, detail="Sessione non ancora pronta o fallita.")
+            if sess.get("mode") not in ("written_single", "written_mock"):
+                raise HTTPException(status_code=400, detail="Soluzione passo-passo disponibile solo per prove scritte.")
+            exercises = sess.get("exercises") or []
+            if ex_idx < 0 or ex_idx >= len(exercises):
+                raise HTTPException(status_code=404, detail="Esercizio non trovato")
+            eff_model = _resolve_exam_model(conn, body.model or sess.get("model") or "")
+            return sess, eff_model
+
+    sess, eff_model = await asyncio.to_thread(_validate)
+    try:
+        res = await exam_service.generate_session_solutions_bg(
+            session_id,
+            course_id=sess["course_id"],
+            model=eff_model,
+            strategy_prefs=sess.get("strategy_prefs"),
+            target_indices=[ex_idx],
+            priority=0,
+        )
+    except Exception as exc:
+        logger.exception("Errore generazione soluzione sessione %s ex %s", session_id, ex_idx)
+        raise HTTPException(status_code=500, detail=f"Errore generazione soluzione: {exc or type(exc).__name__}")
+
+    latest_exs = res.get("exercises") or []
+    updated_ex = latest_exs[ex_idx] if 0 <= ex_idx < len(latest_exs) else None
+    return {"exercise": updated_ex, "usage": res.get("usage") or {}}
 
 
 @router.post("/api/exam/sessions/{session_id}/cancel")
@@ -1141,6 +1411,7 @@ def api_get_exam_session(session_id: str):
 
 @router.delete("/api/exam/sessions/{session_id}")
 async def api_delete_exam_session(session_id: str):
+    await exam_service.cancel_session_solutions_task(session_id)
     task = exam_service._ACTIVE_GENERATION_TASKS.get(session_id)
     if task and not task.done():
         task.cancel()
@@ -1426,16 +1697,21 @@ async def api_oral_interview_turn(
                 manual_lesson_ids=list(scope_ids),
             )
             src_ids = sess.get("source_item_ids") or []
+            user_selected_items = bool((sess.get("generation_params") or {}).get("has_explicit_ids", False))
             ref_items = []
             if src_ids:
                 placeholders = ",".join("?" for _ in src_ids)
                 ref_items = [
-                    exam_service._bank_item_row_to_dict(r)
+                    exam_service._bank_item_row_to_dict(r, allowed_ids=set(scope_ids) if scope_ids else None, lesson_map=lesson_map)
                     for r in conn.execute(
                         f"SELECT * FROM exam_bank_items WHERE id IN ({placeholders})",
                         tuple(src_ids),
                     ).fetchall()
                 ]
+                if not user_selected_items:
+                    ref_items = ref_items[:4]
+            exam_prof = exam_service.get_course_exam_profile(conn, course["id"])
+            profile_digest = exam_service.format_exam_profile_digest(exam_prof.get("profile"))
             ctx = exam_service.build_course_context_bundle(
                 conn, course, allowed, prioritize_weak=bool(sess.get("prioritize_weak", True))
             )
@@ -1449,9 +1725,9 @@ async def api_oral_interview_turn(
             eff_model = _resolve_exam_model(conn, model or sess.get("model") or "")
             if files and not model.strip():
                 eff_model = get_setting(conn, "vision_model", eff_model) or eff_model
-        return sess, course, excluded, ref_items, ctx, history, eff_model
+        return sess, course, excluded, ref_items, ctx, history, eff_model, profile_digest, user_selected_items
 
-    sess, course, excluded, ref_items, ctx, history, eff_model = await asyncio.to_thread(_prepare)
+    sess, course, excluded, ref_items, ctx, history, eff_model, profile_digest, user_selected_items = await asyncio.to_thread(_prepare)
 
     s_dir = exam_service.exam_session_uploads_dir(course["id"], session_id)
     att_urls: list[str] = []
@@ -1519,6 +1795,8 @@ async def api_oral_interview_turn(
             history=history,
             current_user_message=saved_user_content,
             image_entries=prep_paths,
+            exam_profile_text=profile_digest,
+            user_selected_items=user_selected_items,
         )
     except Exception:
         if prep_dir_obj is not None:

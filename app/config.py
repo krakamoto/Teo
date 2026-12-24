@@ -85,6 +85,7 @@ DEFAULT_VAULT_PATH = os.environ.get("TEO_VAULT_PATH", str(Path.home() / "Documen
 DEFAULT_THEORY_MODEL = "gemini-4-neon-medium"
 DEFAULT_FAST_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_VISION_MODEL = "gemini-4-carbon-medium"
+MAX_CONCURRENT_AGY = _env_int("TEO_MAX_CONCURRENT_AGY", 2, min_val=1, max_val=8)
 
 # Unified server, sync & auth
 TEO_HOST = os.environ.get("TEO_HOST", "127.0.0.1").strip() or "127.0.0.1"

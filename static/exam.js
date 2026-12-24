@@ -32,6 +32,7 @@
     genAdaptMixed: true,
     genInstructions: "",
     genStrategyPrefs: new Set(),
+    genTwoPhase: true,
     defaultsHydratedForCourse: null,
     playbookDurationMin: "",
     playbookPrefs: new Set(),
@@ -48,6 +49,7 @@
     oralStreamingActive: false,
     lastGenerationError: null,
     sessionWatchers: new Map(), // sessionId -> { timerId, courseId, inFlight, cancelling }
+    solutionWatchers: new Map(), // sessionId -> { timerId, courseId, inFlight }
   };
 
   function _root() {
@@ -87,6 +89,7 @@
   }
 
   function _formatPhaseLabel(phase) {
+    if (phase === "queued") return "In coda (altre generazioni AI attive)";
     if (phase === "starting") return "Avvio generazione...";
     if (phase === "thinking") return "Ragionamento AI in corso";
     if (phase === "working") return "Elaborazione";
@@ -120,10 +123,188 @@
     const p = sess?.generation_progress;
     if (!p) return "In attesa di aggiornamenti dallo stream AI...";
     const bits = [];
+    if (p.phase === "queued" && p.queue_position > 0) bits.push(`Posizione in coda: #${p.queue_position}`);
     if (p.elapsed_seconds > 0) bits.push(`Tempo trascorso: ${_fmtElapsed(p.elapsed_seconds)}`);
     if (p.thinking_tokens > 0) bits.push(`Pensiero: ${_fmtCount(p.thinking_tokens)} token`);
     if (p.chars > 0) bits.push(`Testo: ${_fmtCount(p.chars)} car.`);
     return bits.length > 0 ? bits.join(" · ") : "Inizializzazione modello...";
+  }
+
+  function _stopSolutionsWatcher(sessionId) {
+    const w = examState.solutionWatchers.get(sessionId);
+    if (!w) return;
+    if (w.timerId !== null) clearTimeout(w.timerId);
+    examState.solutionWatchers.delete(sessionId);
+  }
+
+  function _renderExerciseSolutionHtml(ex, idx) {
+    const folder = examState.course?.obsidian_folder || "";
+    if ((ex.solution_md || "").trim()) {
+      return `<details class="exam-solution-box">
+                <summary style="cursor:pointer;font-weight:600;">Soluzione passo-passo</summary>
+                <div class="markdown-body" style="margin-top:8px;">${renderMarkdownWithMath(ex.solution_md, folder)}</div>
+              </details>`;
+    }
+    if (ex.solution_status === "generating") {
+      return `<div class="exam-sol-pending">
+                <div class="row-gap">
+                  <span class="spinner"></span>
+                  <span class="small">Soluzione passo-passo in preparazione in background...</span>
+                </div>
+              </div>`;
+    }
+    const errHtml = ex.solution_error
+      ? `<div class="small muted">${escapeHtml(ex.solution_error)}</div>`
+      : "";
+    return `<div class="exam-sol-pending">
+              <div>
+                <strong class="small">${ex.solution_status === "failed" ? "Generazione soluzione non riuscita" : "Soluzione passo-passo non ancora disponibile"}</strong>
+                ${errHtml}
+              </div>
+              <button type="button" class="btn btn-secondary btn-xs btn-ex-gen-solution" data-ex="${idx}">Genera soluzione passo-passo</button>
+            </div>`;
+  }
+
+  function _bindSolutionGenButton(scopeEl, sessionId) {
+    if (!scopeEl) return;
+    scopeEl.querySelectorAll(".btn-ex-gen-solution").forEach((btn) => {
+      btn.onclick = async () => {
+        const exIdx = Number(btn.dataset.ex);
+        const wrap = document.getElementById(`exam-ex-sol-wrap-${exIdx}`);
+        const sess = examState.activeSession;
+        if (sess?.exercises?.[exIdx]) {
+          sess.exercises[exIdx].solution_status = "generating";
+          sess.exercises[exIdx].solution_error = "";
+          if (wrap) wrap.innerHTML = _renderExerciseSolutionHtml(sess.exercises[exIdx], exIdx);
+        } else {
+          setButtonLoading(btn, true, "Generazione...");
+        }
+        try {
+          const model = document.getElementById("exam-model-select")?.value || getSavedModel("exam_model") || "";
+          const res = await api(`/api/exam/sessions/${encodeURIComponent(sessionId)}/exercises/${exIdx}/solution`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model }),
+          });
+          if (examState.activeSession?.id === sessionId && res.exercise) {
+            examState.activeSession.exercises[exIdx] = {
+              ...examState.activeSession.exercises[exIdx],
+              solution_md: res.exercise.solution_md || "",
+              solution_status: res.exercise.solution_status || "ready",
+              solution_error: res.exercise.solution_error || "",
+            };
+            const curWrap = document.getElementById(`exam-ex-sol-wrap-${exIdx}`);
+            if (curWrap) {
+              curWrap.innerHTML = _renderExerciseSolutionHtml(examState.activeSession.exercises[exIdx], exIdx);
+              _bindSolutionGenButton(curWrap, sessionId);
+            }
+          }
+          toast("Soluzione passo-passo pronta!");
+          if (typeof scheduleUsageRefresh === "function") scheduleUsageRefresh();
+        } catch (err) {
+          toast(err.message, "err");
+          if (examState.activeSession?.id === sessionId && examState.activeSession.exercises?.[exIdx]) {
+            examState.activeSession.exercises[exIdx].solution_status = "failed";
+            examState.activeSession.exercises[exIdx].solution_error = err.message || "";
+            const curWrap = document.getElementById(`exam-ex-sol-wrap-${exIdx}`);
+            if (curWrap) {
+              curWrap.innerHTML = _renderExerciseSolutionHtml(examState.activeSession.exercises[exIdx], exIdx);
+              _bindSolutionGenButton(curWrap, sessionId);
+            }
+          }
+        }
+      };
+    });
+  }
+
+  function _ensureSolutionsWatcher(sess) {
+    if (!sess || sess.status !== "in_corso") return;
+    if (sess.mode !== "written_single" && sess.mode !== "written_mock") return;
+    const hasPendingSol =
+      Boolean(sess.solutions_progress) ||
+      (sess.exercises || []).some((ex) => ex && ex.solution_status === "generating");
+    if (!hasPendingSol) {
+      _stopSolutionsWatcher(sess.id);
+      return;
+    }
+    const sid = sess.id;
+    if (examState.solutionWatchers.has(sid)) return;
+    const watcher = { timerId: null, courseId: sess.course_id, inFlight: false };
+    examState.solutionWatchers.set(sid, watcher);
+
+    const pollOnce = async () => {
+      const curW = examState.solutionWatchers.get(sid);
+      if (!curW) return;
+      if (curW.inFlight) {
+        curW.timerId = setTimeout(pollOnce, 2800);
+        return;
+      }
+      curW.inFlight = true;
+      try {
+        const res = await fetch(`/api/exam/sessions/${encodeURIComponent(sid)}`, { cache: "no-store" });
+        if (!examState.solutionWatchers.has(sid)) return;
+        if (!res.ok) {
+          curW.timerId = setTimeout(pollOnce, 3500);
+          return;
+        }
+        const data = await res.json();
+        const latest = data.session;
+        if (!latest) {
+          _stopSolutionsWatcher(sid);
+          return;
+        }
+
+        // Targeted DOM patch ONLY for solution wrappers so drafts/scroll/open details are preserved
+        if (examState.activeSession?.id === sid && Array.isArray(latest.exercises)) {
+          const curExs = examState.activeSession.exercises || [];
+          latest.exercises.forEach((lex, idx) => {
+            if (!curExs[idx] || !lex) return;
+            const changed =
+              (curExs[idx].solution_md || "") !== (lex.solution_md || "") ||
+              (curExs[idx].solution_status || "") !== (lex.solution_status || "") ||
+              (curExs[idx].solution_error || "") !== (lex.solution_error || "");
+            if (changed) {
+              curExs[idx].solution_md = lex.solution_md || "";
+              curExs[idx].solution_status = lex.solution_status || "";
+              curExs[idx].solution_error = lex.solution_error || "";
+              const wrap = document.getElementById(`exam-ex-sol-wrap-${idx}`);
+              if (wrap) {
+                wrap.innerHTML = _renderExerciseSolutionHtml(curExs[idx], idx);
+                _bindSolutionGenButton(wrap, sid);
+              }
+            }
+          });
+          examState.activeSession.solutions_progress = latest.solutions_progress || null;
+        }
+
+        const stillRunning =
+          Boolean(latest.solutions_progress) ||
+          (latest.exercises || []).some((ex) => ex && ex.solution_status === "generating");
+        if (!stillRunning) {
+          _stopSolutionsWatcher(sid);
+          if (typeof scheduleUsageRefresh === "function") scheduleUsageRefresh();
+          if (examState.courseId === latest.course_id && examState.overview?.sessions) {
+            const idx = examState.overview.sessions.findIndex((x) => x.id === sid);
+            if (idx !== -1) {
+              examState.overview.sessions[idx] = { ...examState.overview.sessions[idx], ...latest };
+            }
+          }
+          if ((latest.exercises || []).some((ex) => ex && (ex.solution_md || "").trim())) {
+            toast("Soluzioni passo-passo pronte!");
+          }
+          return;
+        }
+        curW.timerId = setTimeout(pollOnce, 2800);
+      } catch {
+        if (examState.solutionWatchers.has(sid)) {
+          curW.timerId = setTimeout(pollOnce, 3500);
+        }
+      } finally {
+        curW.inFlight = false;
+      }
+    };
+
+    watcher.timerId = setTimeout(pollOnce, 2200);
   }
 
   function _stopSessionWatcher(sessionId) {
@@ -245,6 +426,7 @@
 
         if (latest.status === "in_corso") {
           examState.lastGenerationError = null;
+          _ensureSolutionsWatcher(latest);
           toast("Sessione d'esame pronta!");
         } else if (latest.status === "failed") {
           const errMsg = latest.generation_error || "Errore durante la generazione della sessione.";
@@ -276,6 +458,8 @@
     for (const s of sessions || []) {
       if (s && s.status === "generating") {
         _ensureSessionWatcher(s);
+      } else if (s && s.status === "in_corso") {
+        _ensureSolutionsWatcher(s);
       }
     }
   }
@@ -811,6 +995,16 @@
               <input id="exam-adapt-mixed" type="checkbox" ${examState.genAdaptMixed ? "checked" : ""} />
               <span>Adatta esercizi misti restando dentro le sole lezioni studiate</span>
             </label>
+            ${
+              isWritten &&
+              !(examState.genSourceMode === "selected" && examState.genUseVerbatim) &&
+              (isMock || examState.genNumItems >= 2)
+                ? `<label class="checkbox-label">
+                     <input id="exam-two-phase" type="checkbox" ${examState.genTwoPhase ? "checked" : ""} />
+                     <span>Avvio rapido: genera prima tracce e hint, poi le soluzioni in background</span>
+                   </label>`
+                : ""
+            }
           </div>
         </div>
 
@@ -907,6 +1101,8 @@
     if (weakChk) weakChk.onchange = () => (examState.genPrioritizeWeak = weakChk.checked);
     const adaptChk = document.getElementById("exam-adapt-mixed");
     if (adaptChk) adaptChk.onchange = () => (examState.genAdaptMixed = adaptChk.checked);
+    const twoPhaseChk = document.getElementById("exam-two-phase");
+    if (twoPhaseChk) twoPhaseChk.onchange = () => (examState.genTwoPhase = twoPhaseChk.checked);
     const instIn = document.getElementById("exam-gen-instructions");
     if (instIn) instIn.oninput = () => (examState.genInstructions = instIn.value);
 
@@ -955,6 +1151,12 @@
       instructions: examState.genInstructions,
       model,
       async_mode: !useVerbatim,
+      fast_two_phase: Boolean(
+        (examState.genMode === "written_single" || examState.genMode === "written_mock") &&
+          !useVerbatim &&
+          (examState.genMode === "written_mock" || examState.genNumItems >= 2) &&
+          examState.genTwoPhase
+      ),
     };
 
     examState.lastGenerationError = null;
@@ -2082,6 +2284,8 @@
       }
       if (res.session?.status === "generating") {
         _ensureSessionWatcher(res.session);
+      } else if (res.session?.status === "in_corso") {
+        _ensureSolutionsWatcher(res.session);
       }
       renderWorkspace();
     } catch (err) {
@@ -2214,7 +2418,8 @@
             <div class="small">${escapeHtml(sess.generation_error || "Errore sconosciuto durante la generazione.")}</div>
             <div class="muted small">Puoi tornare al Generatore per modificare i parametri o scegliere un modello più rapido (es. Gemini Neon Medium o Gemini Helium), oppure rimuovere questo tentativo fallito.</div>
             <div class="row-gap wrap" style="margin-top:6px;">
-              <button type="button" id="btn-exam-failed-back" class="btn btn-primary btn-sm">Torna al Generatore</button>
+              <button type="button" id="btn-exam-failed-retry" class="btn btn-primary btn-sm">Riprova subito</button>
+              <button type="button" id="btn-exam-failed-back" class="btn btn-secondary btn-sm">Modifica nel Generatore</button>
               <button type="button" id="btn-exam-failed-delete" class="btn btn-danger-ghost btn-sm">Elimina tentativo</button>
             </div>
           </div>
@@ -2311,14 +2516,7 @@
                     : ""
                 }
 
-                ${
-                  (ex.solution_md || "").trim()
-                    ? `<details class="exam-solution-box">
-                         <summary style="cursor:pointer;font-weight:600;">Soluzione passo-passo</summary>
-                         <div class="markdown-body" style="margin-top:8px;">${renderMarkdownWithMath(ex.solution_md, folder)}</div>
-                       </details>`
-                    : ""
-                }
+                <div id="exam-ex-sol-wrap-${idx}">${_renderExerciseSolutionHtml(ex, idx)}</div>
 
                 <div class="subform">
                   <div class="subform-title">Il tuo svolgimento (testo/LaTeX e/o foto foglio manoscritto)</div>
@@ -2489,6 +2687,7 @@
         const delId = b.dataset.id;
         try {
           _stopSessionWatcher(delId);
+          _stopSolutionsWatcher(delId);
           endJob(`exam-gen:${delId}`);
           await api(`/api/exam/sessions/${encodeURIComponent(delId)}`, { method: "DELETE" });
           if (examState.activeSession?.id === delId) {
@@ -2515,16 +2714,56 @@
       };
     }
 
+    const failedRetryBtn = document.getElementById("btn-exam-failed-retry");
+    if (failedRetryBtn) {
+      failedRetryBtn.onclick = async () => {
+        const headerModel = document.getElementById("exam-model-select")?.value || getSavedModel("exam_model") || "";
+        setButtonLoading(failedRetryBtn, true, "Riavvio...");
+        try {
+          const res = await api(`/api/exam/sessions/${encodeURIComponent(sess.id)}/retry`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ async_mode: true, model: headerModel }),
+          });
+          examState.lastGenerationError = null;
+          examState.activeSession = res.session;
+          if (res.session?.status === "generating") {
+            _ensureSessionWatcher(res.session);
+          }
+          await refreshOverview({ silent: true });
+          renderWorkspace();
+        } catch (err) {
+          toast(err.message, "err");
+          setButtonLoading(failedRetryBtn, false);
+        }
+      };
+    }
+
     const failedBackBtn = document.getElementById("btn-exam-failed-back");
     if (failedBackBtn) {
       failedBackBtn.onclick = () => {
-        if (sess.mode) examState.genMode = sess.mode;
-        if (sess.difficulty) examState.genDifficulty = sess.difficulty;
-        if (sess.timer_minutes) examState.genTimerMin = String(sess.timer_minutes);
-        examState.genPrioritizeWeak = sess.prioritize_weak !== false;
-        examState.genAdaptMixed = sess.adapt_mixed !== false;
-        if (Array.isArray(sess.strategy_prefs) && sess.strategy_prefs.length > 0) {
-          examState.genStrategyPrefs = new Set(sess.strategy_prefs);
+        const gp = sess.generation_params || {};
+        if (gp.mode || sess.mode) examState.genMode = gp.mode || sess.mode;
+        if (gp.difficulty || sess.difficulty) examState.genDifficulty = gp.difficulty || sess.difficulty;
+        if (gp.timer_minutes || sess.timer_minutes) examState.genTimerMin = String(gp.timer_minutes || sess.timer_minutes);
+        examState.genPrioritizeWeak = gp.prioritize_weak !== undefined ? Boolean(gp.prioritize_weak) : sess.prioritize_weak !== false;
+        examState.genAdaptMixed = gp.adapt_mixed !== undefined ? Boolean(gp.adapt_mixed) : sess.adapt_mixed !== false;
+        if (typeof gp.instructions === "string") examState.genInstructions = gp.instructions;
+        if (gp.num_items) examState.genNumItems = Number(gp.num_items) || examState.genNumItems;
+        if (gp.auto_num_items !== undefined) examState.genAutoNumItems = Boolean(gp.auto_num_items);
+        if (gp.fast_two_phase !== undefined) examState.genTwoPhase = Boolean(gp.fast_two_phase);
+        if (gp.scope_mode) examState.scopeMode = gp.scope_mode;
+        if (gp.range_end_position !== undefined && gp.range_end_position !== null) examState.rangeEndPos = gp.range_end_position;
+        if (Array.isArray(gp.manual_lesson_ids) && gp.manual_lesson_ids.length > 0) {
+          examState.manualLessonIds = new Set(gp.manual_lesson_ids);
+        }
+        if (Array.isArray(gp.source_item_ids) && gp.source_item_ids.length > 0) {
+          examState.selectedItemIds = new Set(gp.source_item_ids);
+          examState.genSourceMode = "selected";
+        }
+        const prefs = Array.isArray(gp.strategy_prefs) && gp.strategy_prefs.length > 0 ? gp.strategy_prefs : sess.strategy_prefs;
+        if (Array.isArray(prefs) && prefs.length > 0) {
+          examState.genStrategyPrefs = new Set(prefs);
         }
         examState.lastGenerationError = {
           message: sess.generation_error || "Errore durante la generazione.",
@@ -2552,6 +2791,7 @@
     }
 
     if (sess.status === "generating" || sess.status === "failed") return;
+    _bindSolutionGenButton(container, sess.id);
     const folder = examState.course?.obsidian_folder || "";
 
     const toggleTimerBtn = document.getElementById("btn-exam-timer-toggle");

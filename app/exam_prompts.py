@@ -159,6 +159,63 @@ WRITTEN_SESSION_SCHEMA: dict[str, Any] = {
     "required": ["title", "exercises"],
 }
 
+WRITTEN_STATEMENTS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "exercises": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "statement_md": {"type": "string"},
+                    "points": {"type": "string"},
+                    "estimated_minutes": {"type": "integer", "minimum": 1},
+                    "difficulty": {"type": "string", "enum": ["base", "esame", "lode"]},
+                    "lesson_ids": {"type": "array", "items": {"type": "string"}},
+                    "topics": {"type": "array", "items": {"type": "string"}},
+                    "hints": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                    },
+                },
+                "required": [
+                    "title",
+                    "statement_md",
+                    "estimated_minutes",
+                    "lesson_ids",
+                    "topics",
+                    "hints",
+                ],
+            },
+        },
+    },
+    "required": ["title", "exercises"],
+}
+
+WRITTEN_SOLUTIONS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "solutions": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "exercise_index": {"type": "integer", "minimum": 0},
+                    "solution_md": {"type": "string"},
+                },
+                "required": ["exercise_index", "solution_md"],
+            },
+        }
+    },
+    "required": ["solutions"],
+}
+
 WRITTEN_GRADING_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -540,6 +597,8 @@ def build_written_generate_prompt(
     exam_profile_text: str = "",
     strategy_prefs: list[str] | None = None,
     user_selected_items: bool = False,
+    recent_sessions_text: str = "",
+    include_solutions: bool = True,
 ) -> str:
     mode_desc = (
         "Simulazione completa di prova scritta d'esame (tracce articolate con più punti a, b, c e punteggi)"
@@ -582,6 +641,13 @@ def build_written_generate_prompt(
         if exam_profile_text.strip()
         else ""
     )
+    recent_block = (
+        f"\n### SESSIONI GIÀ GENERATE DI RECENTE (EVITA RIPETIZIONI)\n"
+        f"Evita di riproporre gli stessi schemi, dati numerici o esercizi appena svolti qui sotto:\n"
+        f"{recent_sessions_text.strip()}\n"
+        if recent_sessions_text.strip()
+        else ""
+    )
     constraints_text = format_strategy_constraints(strategy_prefs, user_instructions)
     extra = f"\n### VINCOLI E SPECIFICHE OPERATIVE DELLO STUDENTE\n{constraints_text}\n" if constraints_text else ""
     notation_block = f"\n### NOTAZIONE UFFICIALE DEL CORSO (OBBLIGATORIA)\n{course_notation.strip()}\n" if course_notation.strip() else ""
@@ -594,19 +660,26 @@ def build_written_generate_prompt(
         compact_partial_solutions=use_compact_refs or (not user_selected_items),
     )
 
+    if include_solutions:
+        solution_rule = (
+            "  - `solution_md`: svolgimento completo passo-passo, con verifica ipotesi, "
+            "passaggi algebrici intermedi, controllo dimensionale e risultato finale."
+        )
+    else:
+        solution_rule = (
+            "  - Nota importante: `solution_md` verrà generato in una fase separata: NON includerlo nel JSON; "
+            "assicurati che ogni traccia abbia dati numerici/simbolici ben posti, coerenti e 100% risolvibili nel perimetro."
+        )
+
     return f"""Sei un docente universitario di Ingegneria Spaziale che prepara una prova scritta personalizzata per il corso "{course_name}".
-Modalità: {mode_desc}
-{count_line}
-Livello di difficoltà target: {difficulty}
 
 ### REGOLA INDEROGABILE SUL PERIMETRO DI STUDIO
 Lo studente ha preparato finora SOLO le lezioni nel PERIMETRO AUTORIZZATO qui sotto.
 **VIETATO** inserire richieste, teoremi, formule o tecniche appartenenti alle LEZIONI ESCLUSE.
-{adapt_rule}
 
 ### LEZIONI ESCLUSE (NON ANCORA STUDIATE — DIVIETO ASSOLUTO)
 {_format_excluded_lessons(excluded_lessons)}
-{notation_block}{timing_block}{profile_block}
+{notation_block}{profile_block}
 ### PERIMETRO AUTORIZZATO (LEZIONI STUDIATE)
 {allowed_lessons_context}
 
@@ -615,7 +688,13 @@ Lo studente ha preparato finora SOLO le lezioni nel PERIMETRO AUTORIZZATO qui so
 
 ### VECCHI ESERCIZI D'ESAME DI RIFERIMENTO (STILE E TIPOLOGIA DEL CORSO)
 {ref_block}
-{extra}
+{recent_block}
+### PARAMETRI DI QUESTA PROVA
+- Modalità: {mode_desc}
+- {count_line}
+- Livello di difficoltà target: {difficulty}
+- Adattamento tracce miste: {adapt_rule}
+{timing_block}{extra}
 ### FORMATO DI OUTPUT E QUALITÀ DIDATTICA
 - {json_count_rule}
 - Ogni esercizio deve avere:
@@ -627,7 +706,58 @@ Lo studente ha preparato finora SOLO le lezioni nel PERIMETRO AUTORIZZATO qui so
   - `lesson_ids`: array non vuoto di UUID presi SOLO dal PERIMETRO AUTORIZZATO;
   - `topics`: lista di 2-4 argomenti sintetici;
   - `hints`: esattamente 3 suggerimenti progressivi (`[hint1_concettuale, hint2_impostazione, hint3_passaggio_chiave]`);
-  - `solution_md`: svolgimento completo passo-passo, con verifica ipotesi, passaggi algebrici intermedi, controllo dimensionale e risultato finale."""
+{solution_rule}"""
+
+
+def build_written_solutions_prompt(
+    *,
+    course_name: str,
+    exercises: list[dict[str, Any]],
+    target_indices: list[int],
+    allowed_lessons_context: str,
+    course_notation: str = "",
+    strategy_prefs: list[str] | None = None,
+) -> str:
+    notation_block = (
+        f"\n### NOTAZIONE UFFICIALE DEL CORSO (OBBLIGATORIA)\n{course_notation.strip()}\n"
+        if course_notation.strip()
+        else ""
+    )
+    strat_text = format_strategy_constraints(strategy_prefs)
+    strat_block = (
+        f"\n### CRITERI DI SVOLGIMENTO RICHIESTI\n{strat_text}\n"
+        if strat_text
+        else ""
+    )
+    ex_blocks: list[str] = []
+    for idx in target_indices:
+        if idx < 0 or idx >= len(exercises):
+            continue
+        ex = exercises[idx]
+        hints = [str(h).strip() for h in (ex.get("hints") or []) if str(h).strip()]
+        hints_txt = (
+            "\nSuggerimenti forniti allo studente:\n" + "\n".join(f"- {h}" for h in hints)
+            if hints
+            else ""
+        )
+        ex_blocks.append(
+            f"#### exercise_index={idx} — {ex.get('title', f'Esercizio {idx + 1}')} "
+            f"(punti: {ex.get('points') or '-'})\n"
+            f"{(ex.get('statement_md') or '').strip()}{hints_txt}"
+        )
+
+    return f"""Sei un docente universitario di Ingegneria Spaziale che redige le soluzioni ufficiali passo-passo per il corso "{course_name}".
+{notation_block}
+### PERIMETRO AUTORIZZATO (LEZIONI STUDIATE — USA SOLO QUESTI METODI)
+{allowed_lessons_context[:22000]}
+{strat_block}
+### ESERCIZI DA RISOLVERE
+{chr(10).join(ex_blocks)}
+
+### FORMATO DI OUTPUT (JSON)
+Restituisci un JSON conforme allo schema con `solutions`: un oggetto per ciascun `exercise_index` elencato sopra, contenente:
+- `exercise_index`: indice intero esatto dell'esercizio;
+- `solution_md`: svolgimento completo passo-passo in italiano con LaTeX (`$...$` / `$$...$$`), verifica delle ipotesi, passaggi algebrici intermedi, controllo dimensionale SI, risultato finale evidenziato e, se utile, un eventuale diagramma `<teo-file name="fig-sol-{target_indices[0] + 1 if target_indices else 1}.svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 280" width="460" height="280">...</svg></teo-file>` (XML valido, sfondo bianco `#ffffff`)."""
 
 
 def build_written_grading_prompt(
@@ -652,6 +782,11 @@ def build_written_grading_prompt(
     notation_block = f"\n### NOTAZIONE DEL CORSO\n{course_notation.strip()}\n" if course_notation.strip() else ""
     text_part = answer_text.strip() if answer_text.strip() else "(Nessun testo digitato: valuta lo svolgimento dalle foto allegate.)"
 
+    sol_ref = (exercise.get("solution_md") or "").strip() or (
+        "(Soluzione di riferimento non ancora generata: risolvi autonomamente l'esercizio "
+        "passo-passo rispettando notazione e perimetro prima di valutare lo svolgimento dello studente.)"
+    )
+
     return f"""Sei un docente universitario di Ingegneria Spaziale che corregge lo svolgimento scritto di uno studente per il corso "{course_name}".
 
 ### TRACCIA DELL'ESERCIZIO ({exercise.get('points') or 'punteggio standard'})
@@ -659,7 +794,7 @@ def build_written_grading_prompt(
 {exercise.get('statement_md', '')}
 
 ### SOLUZIONE DI RIFERIMENTO
-{exercise.get('solution_md', '')}
+{sol_ref}
 {notation_block}
 ### CATALOGO LEZIONI PER MAPPATURA ERRORI (usa solo questi `id` in `errors[].lesson_id`)
 {_format_lessons_catalog(allowed_lessons_catalog)}
@@ -743,6 +878,7 @@ def build_oral_cards_prompt(
     user_instructions: str = "",
     exam_profile_text: str = "",
     user_selected_items: bool = False,
+    recent_sessions_text: str = "",
 ) -> str:
     adapt_rule = (
         "Se una domanda d'esempio tocca argomenti esclusi, riformulala mantenendo il taglio da esame orale del corso ma restando al 100% dentro le lezioni autorizzate."
@@ -752,13 +888,18 @@ def build_oral_cards_prompt(
     extra = f"\n### ISTRUZIONI SPECIFICHE DELLO STUDENTE\n{user_instructions.strip()}\n" if user_instructions.strip() else ""
     notation_block = f"\n### NOTAZIONE UFFICIALE DEL CORSO\n{course_notation.strip()}\n" if course_notation.strip() else ""
     profile_block = f"\n### PROFILO ESAME DEL CORSO\n{exam_profile_text.strip()}\n" if exam_profile_text.strip() else ""
+    recent_block = (
+        f"\n### SESSIONI GIÀ GENERATE DI RECENTE (EVITA RIPETIZIONI)\n"
+        f"{recent_sessions_text.strip()}\n"
+        if recent_sessions_text.strip()
+        else ""
+    )
+    use_compact_refs = (not user_selected_items) and bool(exam_profile_text.strip())
 
-    return f"""Sei un docente universitario di Ingegneria Spaziale che prepara {num_cards} schede di allenamento per l'esame ORALE del corso "{course_name}".
-Difficoltà target: {difficulty}.
+    return f"""Sei un docente universitario di Ingegneria Spaziale che prepara schede di allenamento per l'esame ORALE del corso "{course_name}".
 
 ### REGOLA INDEROGABILE SUL PERIMETRO
 VIETATO inserire domande o dimostrazioni che richiedano le LEZIONI ESCLUSE.
-{adapt_rule}
 
 ### LEZIONI ESCLUSE (NON STUDIATE)
 {_format_excluded_lessons(excluded_lessons)}
@@ -770,7 +911,12 @@ VIETATO inserire domande o dimostrazioni che richiedano le LEZIONI ESCLUSE.
 {weak_signals_text}
 
 ### ESEMPI DI DOMANDE D'ORALE DEL CORSO
-{_format_reference_items(reference_items, max_chars=9000 if (not user_selected_items and exam_profile_text.strip()) else 20000, max_items=4 if not user_selected_items else None, compact_partial_solutions=not user_selected_items)}
+{_format_reference_items(reference_items, max_chars=9000 if use_compact_refs else 20000, max_items=4 if not user_selected_items else None, compact_partial_solutions=not user_selected_items)}
+{recent_block}
+### PARAMETRI DI QUESTA SESSIONE
+- Numero schede da generare: {num_cards}
+- Difficoltà target: {difficulty}
+- Adattamento domande miste: {adapt_rule}
 {extra}
 ### FORMATO OUTPUT (JSON)
 Genera esattamente {num_cards} schede in `cards`. Ciascuna deve contenere:
@@ -799,11 +945,18 @@ def build_oral_interview_turn_prompt(
     user_instructions: str = "",
     exam_profile_text: str = "",
     user_selected_items: bool = False,
+    recent_sessions_text: str = "",
 ) -> str:
     is_opening = len(history) == 0 and not current_user_message.strip()
     notation_block = f"\n### NOTAZIONE UFFICIALE DEL CORSO\n{course_notation.strip()}\n" if course_notation.strip() else ""
     profile_block = f"\n### PROFILO ESAME DEL CORSO\n{exam_profile_text.strip()}\n" if exam_profile_text.strip() else ""
     extra = f"\n### ISTRUZIONI INIZIALI DELLO STUDENTE\n{user_instructions.strip()}\n" if user_instructions.strip() else ""
+    recent_block = (
+        f"\n### SESSIONI GIÀ GENERATE DI RECENTE (EVITA RIPETIZIONI)\n"
+        f"{recent_sessions_text.strip()}\n"
+        if (is_opening and recent_sessions_text.strip())
+        else ""
+    )
 
     hist_lines = []
     for msg in history[-16:]:
@@ -837,13 +990,15 @@ def build_oral_interview_turn_prompt(
         else "Non toccare mai le lezioni escluse."
     )
 
-    return f"""Sei il professore universitario di Ingegneria Spaziale durante un colloquio d'esame ORALE del corso "{course_name}" (difficoltà: {difficulty}).
+    use_compact_refs = (not user_selected_items) and bool(exam_profile_text.strip())
+    ref_block = _format_reference_items(
+        reference_items,
+        max_chars=7000 if use_compact_refs else 12000,
+        max_items=4 if not user_selected_items else None,
+        compact_partial_solutions=not user_selected_items,
+    )
 
-### REGOLE DEL COLLOQUIO
-1. Parla in italiano in prima persona come docente in sede d'esame, usando LaTeX (`$...$` e `$$...$$`) per simboli e passaggi.
-2. **ISOLAMENTO PERIMETRO RIGOROSO**: puoi interrogare SOLO sulle LEZIONI AUTORIZZATE. **VIETATO** fare domande sulle LEZIONI ESCLUSE. {adapt_rule}
-3. {turn_instruction}
-4. Mantieni il turno focalizzato (massimo 1 domanda principale o 1-2 brevi sotto-domande collegate per turno).
+    return f"""Sei il professore universitario di Ingegneria Spaziale durante un colloquio d'esame ORALE del corso "{course_name}".
 
 ### LEZIONI ESCLUSE (NON CHIEDERE MAI)
 {_format_excluded_lessons(excluded_lessons)}
@@ -855,7 +1010,14 @@ def build_oral_interview_turn_prompt(
 {weak_signals_text}
 
 ### ESEMPI DI DOMANDE D'ORALE DEL CORSO
-{_format_reference_items(reference_items, max_chars=12000)}
+{ref_block}
+{recent_block}
+### REGOLE DEL COLLOQUIO (TURNO CORRENTE)
+- Difficoltà target: {difficulty}.
+1. Parla in italiano in prima persona come docente in sede d'esame, usando LaTeX (`$...$` e `$$...$$`) per simboli e passaggi.
+2. **ISOLAMENTO PERIMETRO RIGOROSO**: puoi interrogare SOLO sulle LEZIONI AUTORIZZATE. **VIETATO** fare domande sulle LEZIONI ESCLUSE. {adapt_rule}
+3. {turn_instruction}
+4. Mantieni il turno focalizzato (massimo 1 domanda principale o 1-2 brevi sotto-domande collegate per turno).
 {extra}
 ### TRASCRIZIONE FINORA
 {hist_block}

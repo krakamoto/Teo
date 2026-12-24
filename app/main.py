@@ -78,6 +78,7 @@ async def lifespan(_: FastAPI):
     sync_client.set_event_loop(None)
     tasks = [quota_task, sync_task, sync_loop_task]
     tasks.extend(t for t in exam_service._ACTIVE_GENERATION_TASKS.values() if not t.done())
+    tasks.extend(t for t in exam_service._ACTIVE_SOLUTION_TASKS.values() if not t.done())
     tasks.extend(t for t in exam_service._ACTIVE_EXTRACTION_TASKS.values() if not t.done())
     if quota._pending_task and not quota._pending_task.done():
         tasks.append(quota._pending_task)

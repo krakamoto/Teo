@@ -10,6 +10,7 @@ import statistics
 import tempfile
 import time
 import weakref
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -31,7 +32,9 @@ logger = logging.getLogger("teo.exam")
 
 _ACTIVE_EXTRACTION_TASKS: dict[str, asyncio.Task] = {}
 _ACTIVE_GENERATION_TASKS: dict[str, asyncio.Task] = {}
+_ACTIVE_SOLUTION_TASKS: dict[str, asyncio.Task] = {}
 _GENERATION_PROGRESS: dict[str, dict[str, Any]] = {}
+_SOLUTION_PROGRESS: dict[str, dict[str, Any]] = {}
 _EXTRACTION_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     weakref.WeakKeyDictionary()
 )
@@ -235,15 +238,272 @@ def collect_weak_signals(
         if missed_count >= 15:
             break
 
+    # Past exam session errors (written grading errors, oral evaluation gaps, self_rating='rivedere')
+    exam_rows = conn.execute(
+        "SELECT id, mode, exercises_json, evaluation_json FROM exam_sessions "
+        "WHERE course_id = ? AND status NOT IN ('generating', 'failed') "
+        "ORDER BY updated_at DESC LIMIT 12",
+        (course_id,),
+    ).fetchall()
+    exam_error_count = 0
+    review_count = 0
+    seen_exam_err: set[tuple[str, str]] = set()
+    for er in exam_rows:
+        if exam_error_count >= 12 and review_count >= 6:
+            break
+        try:
+            exs = json.loads(er["exercises_json"] or "[]")
+        except Exception:
+            exs = []
+        for ex in exs:
+            if not isinstance(ex, dict):
+                continue
+            ex_lids = [str(x) for x in (ex.get("lesson_ids") or []) if str(x) in allowed_ids]
+            fallback_lid = ex_lids[0] if ex_lids else ""
+            grading = ex.get("grading")
+            grading_errors = grading.get("errors") if isinstance(grading, dict) else None
+            if isinstance(grading_errors, list) and grading_errors:
+                for gerr in grading_errors:
+                    if exam_error_count >= 12:
+                        break
+                    if not isinstance(gerr, dict):
+                        continue
+                    raw_lid = str(gerr.get("lesson_id") or "").strip()
+                    lid = raw_lid if raw_lid in allowed_ids else fallback_lid
+                    if not lid:
+                        continue
+                    topic = str(gerr.get("topic") or "Errore").strip()
+                    detail = str(gerr.get("detail") or "").strip()
+                    ekey = (lid, topic[:80].lower())
+                    if ekey in seen_exam_err:
+                        continue
+                    seen_exam_err.add(ekey)
+                    exam_error_count += 1
+                    if lid not in seen_weak_lids:
+                        seen_weak_lids.add(lid)
+                        weak_lesson_ids.append(lid)
+                    linfo = lesson_map.get(lid) or {}
+                    pref = linfo.get("number_prefix") or ""
+                    lines.append(
+                        f"- [Errore esame {pref} {linfo.get('title', '')}] **{topic}**: {detail[:240]}"
+                    )
+            elif review_count < 6 and fallback_lid:
+                verdict = str(grading.get("verdict") or "") if isinstance(grading, dict) else ""
+                if ex.get("self_rating") == "rivedere" or verdict in ("errato", "parziale"):
+                    ex_title = str(ex.get("title") or "Esercizio").strip()
+                    ekey = (fallback_lid, ex_title[:80].lower())
+                    if ekey not in seen_exam_err:
+                        seen_exam_err.add(ekey)
+                        review_count += 1
+                        if fallback_lid not in seen_weak_lids:
+                            seen_weak_lids.add(fallback_lid)
+                            weak_lesson_ids.append(fallback_lid)
+                        linfo = lesson_map.get(fallback_lid) or {}
+                        pref = linfo.get("number_prefix") or ""
+                        lines.append(
+                            f"- [Esercizio da rivedere {pref} {linfo.get('title', '')}] {ex_title[:160]}"
+                        )
+
+        eval_raw = er["evaluation_json"]
+        if eval_raw and exam_error_count < 12:
+            try:
+                eval_obj = json.loads(eval_raw)
+            except Exception:
+                eval_obj = None
+            gaps = eval_obj.get("gaps") if isinstance(eval_obj, dict) else None
+            if isinstance(gaps, list):
+                for gap in gaps:
+                    if exam_error_count >= 12:
+                        break
+                    if not isinstance(gap, dict):
+                        continue
+                    lid = str(gap.get("lesson_id") or "").strip()
+                    if lid not in allowed_ids:
+                        continue
+                    topic = str(gap.get("topic") or "Lacuna").strip()
+                    detail = str(gap.get("detail") or "").strip()
+                    ekey = (lid, topic[:80].lower())
+                    if ekey in seen_exam_err:
+                        continue
+                    seen_exam_err.add(ekey)
+                    exam_error_count += 1
+                    if lid not in seen_weak_lids:
+                        seen_weak_lids.add(lid)
+                        weak_lesson_ids.append(lid)
+                    linfo = lesson_map.get(lid) or {}
+                    pref = linfo.get("number_prefix") or ""
+                    lines.append(
+                        f"- [Lacuna orale {pref} {linfo.get('title', '')}] **{topic}**: {detail[:240]}"
+                    )
+
     text = "\n".join(lines) if lines else "(Nessun dubbio aperto o errore quiz recente nel perimetro selezionato.)"
     if len(text) > max_chars:
         text = text[:max_chars].rstrip() + "\n[...]"
     summary = {
         "open_doubts": open_doubts,
         "missed_quiz_questions": missed_count,
+        "exam_errors": exam_error_count,
         "weak_lesson_ids": weak_lesson_ids,
     }
     return text, summary
+
+
+_FOCUS_STOPWORDS = frozenset({
+    "di", "del", "della", "delle", "dei", "degli", "con", "per", "tra", "fra",
+    "sul", "sulla", "sulle", "sui", "una", "uno", "gli", "che", "non", "piu",
+    "più", "sono", "come", "solo", "senza", "esercizio", "esercizi", "prova",
+    "esame", "esami", "scritta", "scritto", "orale", "fammi", "genera", "voglio",
+    "domanda", "domande", "punti", "calcolo", "simulazione", "lezione", "lezioni",
+})
+_FOCUS_TOKEN_RE = re.compile(r"[a-zA-Z0-9àèéìòùÀÈÉÌÒÙ]{3,}")
+_FOCUS_LESSON_NUM_RE = re.compile(r"(?:lezione|lez\.?|#)\s*0*(\d+)", re.IGNORECASE)
+_MD_HEADING_LINE_RE = re.compile(r"^#{1,4}\s+(.+?)\s*$", re.MULTILINE)
+
+
+def _extract_focus_tokens(text: str) -> set[str]:
+    if not text:
+        return set()
+    return {
+        tok.lower()
+        for tok in _FOCUS_TOKEN_RE.findall(text)
+        if tok.lower() not in _FOCUS_STOPWORDS
+    }
+
+
+def _score_lessons_against_tokens(
+    allowed_lessons: list[dict[str, Any]],
+    tokens: set[str],
+    explicit_nums: set[int] | None = None,
+    *,
+    limit: int = 8,
+) -> list[str]:
+    if not tokens and not explicit_nums:
+        return []
+    scored: list[tuple[int, int, str]] = []
+    for idx, l in enumerate(allowed_lessons):
+        lid = str(l["id"])
+        score = 0
+        if explicit_nums:
+            pref_raw = str(l.get("number_prefix") or "").strip()
+            pref_num = int(pref_raw) if pref_raw.isdigit() else None
+            pos_num = int(l["position"]) if l.get("position") is not None else None
+            if (pref_num is not None and pref_num in explicit_nums) or (
+                pos_num is not None and pos_num in explicit_nums
+            ):
+                score += 8
+        if tokens:
+            title_l = str(l.get("title") or "").lower()
+            body = str(l.get("content_md") or "")
+            headings_l = " ".join(_MD_HEADING_LINE_RE.findall(body)).lower()
+            body_l = body.lower()
+            for tok in tokens:
+                if tok in title_l:
+                    score += 4
+                elif tok in headings_l:
+                    score += 2
+                elif tok in body_l:
+                    score += 1
+        if score > 0:
+            scored.append((score, -idx, lid))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [lid for _, _, lid in scored[:limit]]
+
+
+def match_lessons_to_focus_text(
+    allowed_lessons: list[dict[str, Any]],
+    *,
+    instructions: str = "",
+    exam_profile: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return (instruction_lesson_ids, profile_lesson_ids) ranked by lexical relevance."""
+    instr = (instructions or "").strip()
+    instr_tokens = _extract_focus_tokens(instr)
+    explicit_nums = {int(n) for n in _FOCUS_LESSON_NUM_RE.findall(instr)} if instr else set()
+    instr_lids = _score_lessons_against_tokens(
+        allowed_lessons, instr_tokens, explicit_nums, limit=8
+    )
+
+    prof_lids: list[str] = []
+    if isinstance(exam_profile, dict) and exam_profile:
+        prof_parts: list[str] = []
+        for arch in exam_profile.get("recurring_archetypes") or []:
+            if isinstance(arch, dict) and str(arch.get("frequency") or "").lower() in (
+                "molto_alta",
+                "alta",
+            ):
+                prof_parts.append(str(arch.get("name") or ""))
+                prof_parts.append(str(arch.get("description_md") or "")[:180])
+        weights = [
+            tw for tw in (exam_profile.get("topics_weight") or []) if isinstance(tw, dict)
+        ]
+        weights.sort(key=lambda item: float(item.get("weight_pct") or item.get("weight") or 0), reverse=True)
+        for tw in weights[:5]:
+            prof_parts.append(str(tw.get("topic") or tw.get("name") or ""))
+        prof_tokens = _extract_focus_tokens(" ".join(prof_parts))
+        prof_lids = _score_lessons_against_tokens(
+            allowed_lessons, prof_tokens, None, limit=4
+        )
+
+    return instr_lids, prof_lids
+
+
+def collect_recent_sessions_summary(
+    conn,
+    course_id: str,
+    *,
+    mode: str | None = None,
+    exclude_session_id: str | None = None,
+    limit: int = 6,
+    max_chars: int = 1200,
+) -> str:
+    """Summarize recent completed/active exam sessions to discourage repeating identical problems."""
+    params: list[Any] = [course_id]
+    where_extra = ""
+    if exclude_session_id:
+        where_extra += " AND id != ?"
+        params.append(exclude_session_id)
+    if mode in ("written_single", "written_mock"):
+        where_extra += " AND mode IN ('written_single', 'written_mock')"
+    elif mode in ("oral_cards", "oral_interview"):
+        where_extra += " AND mode IN ('oral_cards', 'oral_interview')"
+    params.append(max(1, int(limit)))
+
+    rows = conn.execute(
+        f"SELECT title, mode, exercises_json FROM exam_sessions "
+        f"WHERE course_id = ? AND status NOT IN ('generating', 'failed'){where_extra} "
+        f"ORDER BY created_at DESC LIMIT ?",
+        tuple(params),
+    ).fetchall()
+    if not rows:
+        return ""
+
+    out_lines: list[str] = []
+    used = 0
+    for r in rows:
+        s_title = str(r["title"] or "").strip()
+        try:
+            exs = json.loads(r["exercises_json"] or "[]")
+        except Exception:
+            exs = []
+        item_bits: list[str] = []
+        for ex in exs[:4]:
+            if not isinstance(ex, dict):
+                continue
+            et = str(ex.get("title") or "").strip()
+            topics = [str(t).strip() for t in (ex.get("topics") or [])[:2] if str(t).strip()]
+            if et and topics:
+                item_bits.append(f"{et} ({', '.join(topics)})")
+            elif et:
+                item_bits.append(et)
+        line = f"- {s_title}" + (f": {'; '.join(item_bits)}" if item_bits else "")
+        sep = 1 if out_lines else 0
+        if used + sep + len(line) > max_chars:
+            if not out_lines:
+                out_lines.append(line[: max(0, max_chars - 3)].rstrip() + "...")
+            break
+        out_lines.append(line)
+        used += sep + len(line)
+    return "\n".join(out_lines)
 
 
 def build_course_context_bundle(
@@ -338,9 +598,9 @@ def build_course_context_bundle(
             seen_p.add(lid)
             priority_order.append(lid)
 
-    excerpt_budget = 34000
+    excerpt_budget = 26000
     target_slots = max(1, min(len(priority_order), 12))
-    per_excerpt_cap = min(3400, max(1600, excerpt_budget // target_slots))
+    per_excerpt_cap = min(2600, max(1400, excerpt_budget // target_slots))
     excerpt_blocks: list[str] = []
     used_excerpts = 0
     for lid in priority_order:
@@ -354,7 +614,9 @@ def build_course_context_bundle(
         cap = min(per_excerpt_cap, excerpt_budget - used_excerpts)
         if cap < 300:
             break
-        snippet = body[:cap]
+        snippet = prompts.extract_high_density_lesson_excerpt(body, max_chars=cap)
+        if not snippet:
+            continue
         block = f"#### [{pref}] {l.get('title', '')}\n{snippet}"
         excerpt_blocks.append(block)
         used_excerpts += len(block)
@@ -427,6 +689,12 @@ def _session_row_to_dict(row: Any) -> dict[str, Any]:
     d["exercises"] = json.loads(d.pop("exercises_json", "[]") or "[]")
     eval_raw = d.pop("evaluation_json", None)
     d["evaluation"] = json.loads(eval_raw) if eval_raw else None
+    raw_params = d.pop("generation_params_json", "{}") or "{}"
+    try:
+        parsed_params = json.loads(raw_params)
+        d["generation_params"] = parsed_params if isinstance(parsed_params, dict) else {}
+    except Exception:
+        d["generation_params"] = {}
     return d
 
 
@@ -446,15 +714,43 @@ def get_generation_progress(session_id: str) -> dict[str, Any] | None:
         "elapsed_seconds": elapsed,
         "thinking_tokens": int(cur.get("thinking_tokens") or 0),
         "chars": int(cur.get("chars") or 0),
+        "queue_position": int(cur.get("queue_position") or 0),
+    }
+
+
+def get_solutions_progress(session_id: str) -> dict[str, Any] | None:
+    """Return live Phase-2 background solutions progress for a session, if running."""
+    cur = _SOLUTION_PROGRESS.get(str(session_id))
+    if not cur:
+        return None
+    started_at = cur.get("started_at")
+    elapsed = (
+        round(max(0.0, time.monotonic() - float(started_at)), 1)
+        if started_at is not None
+        else float(cur.get("elapsed_seconds") or 0.0)
+    )
+    return {
+        "phase": cur.get("phase") or "starting",
+        "elapsed_seconds": elapsed,
+        "thinking_tokens": int(cur.get("thinking_tokens") or 0),
+        "chars": int(cur.get("chars") or 0),
+        "queue_position": int(cur.get("queue_position") or 0),
+        "pending_count": int(cur.get("pending_count") or 0),
     }
 
 
 def enrich_session_dict(sess: dict[str, Any]) -> dict[str, Any]:
-    """Attach live in-memory generation progress to a serialized exam session when generating."""
+    """Attach live in-memory generation/solutions progress to a serialized exam session."""
+    sid = str(sess["id"])
     if sess.get("status") == "generating":
-        sess["generation_progress"] = get_generation_progress(str(sess["id"]))
+        sess["generation_progress"] = get_generation_progress(sid)
+        sess["solutions_progress"] = None
+    elif sess.get("status") == "in_corso":
+        sess["generation_progress"] = None
+        sess["solutions_progress"] = get_solutions_progress(sid)
     else:
         sess["generation_progress"] = None
+        sess["solutions_progress"] = None
     return sess
 
 
@@ -513,6 +809,7 @@ async def call_structured_json(
     timeout: float = 600.0,
     stall_timeout: float = 240.0,
     on_progress: Callable[[dict[str, Any]], Any] | None = None,
+    priority: int | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Execute structured JSON prompt via stream-json (honoring patched run_prompt_json in tests)."""
     if agy_client.run_prompt_json is not agy_client._DEFAULT_RUN_PROMPT_JSON:
@@ -535,20 +832,20 @@ async def call_structured_json(
         timeout=timeout,
         stall_timeout=stall_timeout,
         on_progress=on_progress,
+        priority=priority,
     )
 
 
 def recover_interrupted_sessions() -> int:
-    """Mark any local 'generating' sessions orphaned by a server restart as failed."""
+    """Mark orphaned 'generating' sessions as failed and reset stuck 'solution_status=generating' flags."""
     ts = now_iso()
     with get_db() as conn:
+        active_ids = {sid for sid, t in _ACTIVE_GENERATION_TASKS.items() if not t.done()}
+        active_sol_ids = {sid for sid, t in _ACTIVE_SOLUTION_TASKS.items() if not t.done()}
+        recovered = 0
         rows = conn.execute(
             "SELECT id FROM exam_sessions WHERE status = 'generating'"
         ).fetchall()
-        if not rows:
-            return 0
-        active_ids = {sid for sid, t in _ACTIVE_GENERATION_TASKS.items() if not t.done()}
-        recovered = 0
         for r in rows:
             sid = str(r["id"])
             if sid in active_ids:
@@ -559,6 +856,29 @@ def recover_interrupted_sessions() -> int:
                 ("Generazione interrotta dal riavvio del server. Puoi riprovare.", ts, sid),
             )
             recovered += 1
+
+        sol_rows = conn.execute(
+            "SELECT id, exercises_json FROM exam_sessions "
+            "WHERE status = 'in_corso' AND exercises_json LIKE '%\"solution_status\"%\"generating\"%'"
+        ).fetchall()
+        for sr in sol_rows:
+            sid = str(sr["id"])
+            if sid in active_sol_ids:
+                continue
+            try:
+                exs = json.loads(sr["exercises_json"] or "[]")
+            except Exception:
+                continue
+            changed = False
+            for ex in exs:
+                if isinstance(ex, dict) and ex.get("solution_status") == "generating":
+                    ex["solution_status"] = "pending"
+                    changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE exam_sessions SET exercises_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(exs, ensure_ascii=False), ts, sid),
+                )
         return recovered
 
 
@@ -973,6 +1293,9 @@ async def execute_session_generation(
     num_items: int,
     auto_num_items: bool,
     instructions: str,
+    recent_sessions_text: str = "",
+    fast_two_phase: bool = False,
+    gen_params_snapshot: dict[str, Any] | None = None,
     persist_placeholder: bool = False,
 ) -> dict[str, Any]:
     """Generate exercises/cards/opening turn for an exam session (sync or background)."""
@@ -982,6 +1305,7 @@ async def execute_session_generation(
         "elapsed_seconds": 0.0,
         "thinking_tokens": 0,
         "chars": 0,
+        "queue_position": 0,
         "started_at": time.monotonic(),
     }
 
@@ -997,6 +1321,8 @@ async def execute_session_generation(
             cur["chars"] = int(ev["chars"] or 0)
         if "elapsed_seconds" in ev:
             cur["elapsed_seconds"] = float(ev["elapsed_seconds"] or 0.0)
+        if "queue_position" in ev:
+            cur["queue_position"] = int(ev["queue_position"] or 0)
 
     usage_data: dict[str, Any] = {}
     exercises: list[dict[str, Any]] = []
@@ -1021,15 +1347,24 @@ async def execute_session_generation(
                 exam_profile_text=profile_digest,
                 strategy_prefs=eff_strategy_prefs,
                 user_selected_items=has_explicit_ids,
+                recent_sessions_text=recent_sessions_text,
+                include_solutions=not fast_two_phase,
             )
+            use_schema = (
+                exam_prompts.WRITTEN_STATEMENTS_SCHEMA
+                if fast_two_phase
+                else exam_prompts.WRITTEN_SESSION_SCHEMA
+            )
+            use_purpose = "esame_scritto_tracce" if fast_two_phase else "esame_scritto_genera"
             data, usage_data = await call_structured_json(
                 prompt=prompt,
-                schema=exam_prompts.WRITTEN_SESSION_SCHEMA,
+                schema=use_schema,
                 model=model,
-                purpose="esame_scritto_genera",
+                purpose=use_purpose,
                 timeout=600.0,
                 stall_timeout=240.0,
                 on_progress=_on_progress,
+                priority=1,
             )
             raw_exs = data.get("exercises") if isinstance(data, dict) else None
             if not isinstance(raw_exs, list) or not raw_exs:
@@ -1047,12 +1382,17 @@ async def execute_session_generation(
                     course_id,
                     sid,
                 )
-                sol = await asyncio.to_thread(
-                    _materialize_session_svgs,
-                    str(ex.get("solution_md") or "").strip(),
-                    course_id,
-                    sid,
-                )
+                if fast_two_phase:
+                    sol = ""
+                    sol_status = "pending"
+                else:
+                    sol = await asyncio.to_thread(
+                        _materialize_session_svgs,
+                        str(ex.get("solution_md") or "").strip(),
+                        course_id,
+                        sid,
+                    )
+                    sol_status = "ready" if sol else "pending"
                 valid_lids = [str(x) for x in (ex.get("lesson_ids") or []) if str(x) in allowed_ids]
                 try:
                     est_min = int(ex.get("estimated_minutes") or 0)
@@ -1069,6 +1409,8 @@ async def execute_session_generation(
                         "topics": [str(t).strip() for t in (ex.get("topics") or []) if str(t).strip()],
                         "hints": [str(h).strip() for h in (ex.get("hints") or []) if str(h).strip()][:3],
                         "solution_md": sol,
+                        "solution_status": sol_status,
+                        "solution_error": "",
                         "strategy": None,
                         "user_answer_md": "",
                         "answer_attachments": [],
@@ -1092,6 +1434,7 @@ async def execute_session_generation(
                 user_instructions=instructions,
                 exam_profile_text=profile_digest,
                 user_selected_items=has_explicit_ids,
+                recent_sessions_text=recent_sessions_text,
             )
             data, usage_data = await call_structured_json(
                 prompt=prompt,
@@ -1101,6 +1444,7 @@ async def execute_session_generation(
                 timeout=600.0,
                 stall_timeout=240.0,
                 on_progress=_on_progress,
+                priority=1,
             )
             raw_cards = data.get("cards") if isinstance(data, dict) else None
             if not isinstance(raw_cards, list) or not raw_cards:
@@ -1141,29 +1485,35 @@ async def execute_session_generation(
                 current_user_message="",
                 user_instructions=instructions,
                 exam_profile_text=profile_digest,
+                user_selected_items=has_explicit_ids,
+                recent_sessions_text=recent_sessions_text,
             )
-            async for ev in agy_client.stream_prompt(
-                prompt,
-                model=model,
-                purpose="esame_orale_colloquio",
-                timeout=600.0,
-                stall_timeout=240.0,
-            ):
-                if ev["type"] in ("progress", "heartbeat"):
-                    _on_progress(ev)
-                elif ev["type"] == "delta":
-                    cur = _GENERATION_PROGRESS.get(sid)
-                    if cur is not None:
-                        cur["phase"] = "writing"
-                        cur["chars"] = int(cur.get("chars") or 0) + len(ev.get("text") or "")
-                elif ev["type"] == "error":
-                    msg = ev.get("message") or "Errore avvio colloquio orale."
-                    if ev.get("error_kind") in ("timeout", "stall_timeout"):
-                        raise asyncio.TimeoutError(msg)
-                    raise RuntimeError(msg)
-                elif ev["type"] == "done":
-                    opening_text = (ev.get("response") or "").strip()
-                    usage_data = ev.get("usage") or {}
+            async with aclosing(
+                agy_client.stream_prompt(
+                    prompt,
+                    model=model,
+                    purpose="esame_orale_colloquio",
+                    timeout=600.0,
+                    stall_timeout=240.0,
+                    priority=0,
+                )
+            ) as stream:
+                async for ev in stream:
+                    if ev["type"] in ("progress", "heartbeat"):
+                        _on_progress(ev)
+                    elif ev["type"] == "delta":
+                        cur = _GENERATION_PROGRESS.get(sid)
+                        if cur is not None:
+                            cur["phase"] = "writing"
+                            cur["chars"] = int(cur.get("chars") or 0) + len(ev.get("text") or "")
+                    elif ev["type"] == "error":
+                        msg = ev.get("message") or "Errore avvio colloquio orale."
+                        if ev.get("error_kind") in ("timeout", "stall_timeout"):
+                            raise asyncio.TimeoutError(msg)
+                        raise RuntimeError(msg)
+                    elif ev["type"] == "done":
+                        opening_text = (ev.get("response") or "").strip()
+                        usage_data = ev.get("usage") or {}
 
             if not opening_text:
                 raise ValueError("Il docente AI non ha formulato la domanda iniziale.")
@@ -1187,8 +1537,8 @@ async def execute_session_generation(
                         """INSERT INTO exam_sessions
                            (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
                             source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
-                            strategy_prefs_json, exercises_json, evaluation_json, generation_error, model, obsidian_rel_path, created_at, updated_at)
-                           VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?,?, '', ?, '', ?,?)""",
+                            strategy_prefs_json, exercises_json, evaluation_json, generation_error, generation_params_json, model, obsidian_rel_path, created_at, updated_at)
+                           VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?,?, '', ?, ?, '', ?,?)""",
                         (
                             sid,
                             course_id,
@@ -1204,6 +1554,7 @@ async def execute_session_generation(
                             json.dumps(eff_strategy_prefs),
                             json.dumps(exercises, ensure_ascii=False),
                             None,
+                            json.dumps(gen_params_snapshot or {}, ensure_ascii=False),
                             model,
                             ts,
                             ts,
@@ -1235,6 +1586,13 @@ async def execute_session_generation(
 
         sess, msgs = await asyncio.to_thread(_persist_ready)
         sync_client.schedule_push()
+        if fast_two_phase and mode in ("written_single", "written_mock") and exercises:
+            start_session_solutions_task(
+                sid=sid,
+                course_id=course_id,
+                model=model,
+                strategy_prefs=eff_strategy_prefs,
+            )
         return {"session": enrich_session_dict(sess), "messages": msgs, "usage": usage_data}
     except asyncio.CancelledError:
         logger.info("Generazione sessione esame %s (%s) annullata", sid, mode)
@@ -1271,8 +1629,266 @@ def start_session_generation_task(*, sid: str, **kwargs: Any) -> asyncio.Task:
     return task
 
 
+async def generate_session_solutions_bg(
+    sid: str,
+    *,
+    course_id: str,
+    model: str,
+    strategy_prefs: list[str] | None = None,
+    target_indices: list[int] | None = None,
+    priority: int = 2,
+) -> dict[str, Any]:
+    """Generate step-by-step solutions for pending written exercises without clobbering user drafts."""
+    is_targeted = target_indices is not None
+
+    def _prepare_targets() -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[int], str, str]:
+        with get_db() as conn:
+            srow = conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+            if not srow:
+                return None, [], [], "", ""
+            sess = _session_row_to_dict(srow)
+            if sess.get("status") in ("generating", "failed"):
+                return sess, [], [], "", ""
+            exs = list(sess.get("exercises") or [])
+            if target_indices is None:
+                indices = [
+                    i for i, ex in enumerate(exs)
+                    if isinstance(ex, dict) and not (ex.get("solution_md") or "").strip()
+                ]
+            else:
+                indices = [
+                    int(i) for i in target_indices
+                    if 0 <= int(i) < len(exs) and isinstance(exs[int(i)], dict)
+                ]
+            if not indices:
+                return sess, exs, [], "", ""
+
+            for idx in indices:
+                cur_ex = dict(exs[idx])
+                cur_ex["solution_status"] = "generating"
+                cur_ex["solution_error"] = ""
+                exs[idx] = cur_ex
+            conn.execute(
+                "UPDATE exam_sessions SET exercises_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(exs, ensure_ascii=False), now_iso(), sid),
+            )
+
+            crow = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
+            course = dict(crow) if crow else {"id": course_id, "name": "", "notation_md": ""}
+            all_lessons = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, course_id, position, number_prefix, title, status, content_md, created_at, updated_at "
+                    "FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
+                    (course_id,),
+                ).fetchall()
+            ]
+            scope_ids = set(sess.get("scope_lesson_ids") or [])
+            allowed = [l for l in all_lessons if not scope_ids or str(l["id"]) in scope_ids]
+            allowed_ids = {str(l["id"]) for l in allowed}
+            ref_lids: list[str] = []
+            for idx in indices:
+                for lid in exs[idx].get("lesson_ids") or []:
+                    sl = str(lid)
+                    if sl in allowed_ids and sl not in ref_lids:
+                        ref_lids.append(sl)
+            ctx = build_course_context_bundle(
+                conn,
+                course,
+                allowed,
+                priority_lesson_ids=ref_lids,
+                prioritize_weak=False,
+            )
+            return sess, exs, indices, ctx["allowed_context"], ctx["filtered_notation"], course.get("name") or ""
+
+    def _prepare_safe():
+        res = _prepare_targets()
+        if len(res) == 5:
+            return (*res, "")
+        return res
+
+    sess, exs, indices, allowed_ctx, filt_notation, course_name = await asyncio.to_thread(_prepare_safe)
+    if not sess or not indices:
+        return {"exercises": exs, "usage": {}, "updated_indices": []}
+
+    _SOLUTION_PROGRESS[sid] = {
+        "phase": "starting",
+        "elapsed_seconds": 0.0,
+        "thinking_tokens": 0,
+        "chars": 0,
+        "queue_position": 0,
+        "pending_count": len(indices),
+        "started_at": time.monotonic(),
+    }
+
+    def _on_sol_progress(ev: dict[str, Any]) -> None:
+        cur = _SOLUTION_PROGRESS.get(sid)
+        if cur is None:
+            return
+        if ev.get("phase"):
+            cur["phase"] = ev["phase"]
+        if "thinking_tokens" in ev:
+            cur["thinking_tokens"] = int(ev["thinking_tokens"] or 0)
+        if "chars" in ev:
+            cur["chars"] = int(ev["chars"] or 0)
+        if "elapsed_seconds" in ev:
+            cur["elapsed_seconds"] = float(ev["elapsed_seconds"] or 0.0)
+        if "queue_position" in ev:
+            cur["queue_position"] = int(ev["queue_position"] or 0)
+
+    try:
+        prompt = exam_prompts.build_written_solutions_prompt(
+            course_name=course_name,
+            exercises=exs,
+            target_indices=indices,
+            allowed_lessons_context=allowed_ctx,
+            course_notation=filt_notation,
+            strategy_prefs=strategy_prefs,
+        )
+        purpose = "esame_soluzione_singola" if is_targeted else "esame_scritto_soluzioni_bg"
+        data, usage_data = await call_structured_json(
+            prompt=prompt,
+            schema=exam_prompts.WRITTEN_SOLUTIONS_SCHEMA,
+            model=model,
+            purpose=purpose,
+            timeout=600.0,
+            stall_timeout=240.0,
+            on_progress=_on_sol_progress,
+            priority=priority,
+        )
+        raw_sols = data.get("solutions") if isinstance(data, dict) else None
+        if not isinstance(raw_sols, list) or not raw_sols:
+            raise ValueError("Il modello non ha generato soluzioni valide.")
+
+        sol_map: dict[int, str] = {}
+        allowed_idx_set = set(indices)
+        for item in raw_sols:
+            if not isinstance(item, dict):
+                continue
+            try:
+                eidx = int(item.get("exercise_index"))
+            except (TypeError, ValueError):
+                continue
+            if eidx not in allowed_idx_set:
+                continue
+            raw_md = str(item.get("solution_md") or "").strip()
+            if not raw_md:
+                continue
+            sol_md = await asyncio.to_thread(_materialize_session_svgs, raw_md, course_id, sid)
+            sol_map[eidx] = sol_md
+
+        if not sol_map:
+            raise ValueError("Nessuna soluzione valida restituita dal modello.")
+
+        def _merge_solutions() -> tuple[list[dict[str, Any]], list[int]]:
+            updated: list[int] = []
+            with get_db() as conn:
+                row = conn.execute("SELECT exercises_json FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    return [], []
+                latest_exs = json.loads(row["exercises_json"] or "[]")
+                for idx in indices:
+                    if idx < 0 or idx >= len(latest_exs) or not isinstance(latest_exs[idx], dict):
+                        continue
+                    cur_ex = dict(latest_exs[idx])
+                    if idx in sol_map:
+                        # In background mode, never overwrite a solution already generated on-demand
+                        if not is_targeted and (cur_ex.get("solution_md") or "").strip():
+                            continue
+                        cur_ex["solution_md"] = sol_map[idx]
+                        cur_ex["solution_status"] = "ready"
+                        cur_ex["solution_error"] = ""
+                        updated.append(idx)
+                    elif not (cur_ex.get("solution_md") or "").strip():
+                        cur_ex["solution_status"] = "pending"
+                    latest_exs[idx] = cur_ex
+                conn.execute(
+                    "UPDATE exam_sessions SET exercises_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(latest_exs, ensure_ascii=False), now_iso(), sid),
+                )
+                return latest_exs, updated
+
+        latest_exs, updated_indices = await asyncio.to_thread(_merge_solutions)
+        sync_client.schedule_push()
+        return {"exercises": latest_exs, "usage": usage_data, "updated_indices": updated_indices}
+    except asyncio.CancelledError:
+        logger.info("Generazione soluzioni Phase-2 %s annullata", sid)
+
+        def _reset_cancelled() -> None:
+            with get_db() as conn:
+                row = conn.execute("SELECT exercises_json FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    return
+                latest_exs = json.loads(row["exercises_json"] or "[]")
+                changed = False
+                for idx in indices:
+                    if 0 <= idx < len(latest_exs) and isinstance(latest_exs[idx], dict):
+                        if not (latest_exs[idx].get("solution_md") or "").strip() and latest_exs[idx].get("solution_status") == "generating":
+                            latest_exs[idx]["solution_status"] = "pending"
+                            changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE exam_sessions SET exercises_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(latest_exs, ensure_ascii=False), now_iso(), sid),
+                    )
+
+        await asyncio.to_thread(_reset_cancelled)
+        raise
+    except Exception as exc:
+        err_msg = (str(exc).strip() or type(exc).__name__)[:300]
+        logger.exception("Errore generazione soluzioni Phase-2 sessione %s", sid)
+
+        def _mark_sol_failed() -> list[dict[str, Any]]:
+            with get_db() as conn:
+                row = conn.execute("SELECT exercises_json FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    return []
+                latest_exs = json.loads(row["exercises_json"] or "[]")
+                for idx in indices:
+                    if 0 <= idx < len(latest_exs) and isinstance(latest_exs[idx], dict):
+                        if not (latest_exs[idx].get("solution_md") or "").strip():
+                            latest_exs[idx]["solution_status"] = "failed"
+                            latest_exs[idx]["solution_error"] = err_msg
+                conn.execute(
+                    "UPDATE exam_sessions SET exercises_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(latest_exs, ensure_ascii=False), now_iso(), sid),
+                )
+                return latest_exs
+
+        await asyncio.to_thread(_mark_sol_failed)
+        sync_client.schedule_push()
+        if is_targeted:
+            raise
+        return {"exercises": [], "usage": {}, "updated_indices": [], "error": err_msg}
+    finally:
+        _SOLUTION_PROGRESS.pop(sid, None)
+
+
+def start_session_solutions_task(*, sid: str, **kwargs: Any) -> asyncio.Task:
+    """Spawn background Phase-2 solutions task for a written exam session."""
+    prev = _ACTIVE_SOLUTION_TASKS.get(sid)
+    if prev and not prev.done():
+        return prev
+    task = asyncio.create_task(generate_session_solutions_bg(sid, **kwargs))
+    _ACTIVE_SOLUTION_TASKS[sid] = task
+    task.add_done_callback(lambda _t: _ACTIVE_SOLUTION_TASKS.pop(sid, None))
+    return task
+
+
+async def cancel_session_solutions_task(session_id: str) -> None:
+    """Cancel any in-flight Phase-2 solutions background task for a session."""
+    task = _ACTIVE_SOLUTION_TASKS.get(session_id)
+    if task and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def cancel_session_generation(session_id: str) -> dict[str, Any]:
     """Cancel an in-flight background exam session generation and remove the placeholder if unfinished."""
+    await cancel_session_solutions_task(session_id)
     task = _ACTIVE_GENERATION_TASKS.get(session_id)
     if task and not task.done():
         task.cancel()

@@ -1612,7 +1612,7 @@ class ExamAsyncGenerationAndTimeoutTests(unittest.TestCase):
             started_ev = asyncio.Event()
             release_ev = asyncio.Event()
 
-            async def _fake_stream_json(prompt, schema, model, cwd=None, purpose="", add_dirs=None, timeout=600.0, stall_timeout=240.0, on_progress=None):
+            async def _fake_stream_json(prompt, schema, model, cwd=None, purpose="", add_dirs=None, timeout=600.0, stall_timeout=240.0, on_progress=None, priority=None):
                 if on_progress:
                     on_progress({"phase": "thinking", "thinking_tokens": 1400, "chars": 55, "elapsed_seconds": 4.5})
                 started_ev.set()
@@ -1812,6 +1812,458 @@ class ExamAsyncGenerationAndTimeoutTests(unittest.TestCase):
                     self.assertEqual(get_ctx.exception.status_code, 404)
                 else:
                     self.assertNotEqual((cancel_res.get("session") or {}).get("status"), "generating")
+
+        asyncio.run(_run())
+
+    def test_high_density_lesson_excerpt_strips_frontmatter_and_keeps_formulas_and_checkpoint(self):
+        from app import prompts
+
+        short_md = "## Breve\nSolo due righe con $a = b$."
+        self.assertEqual(prompts.extract_high_density_lesson_excerpt(short_md, max_chars=2600), short_md)
+
+        filler = "Premessa discorsiva introduttiva senza equazioni rilevanti. " * 45
+        long_md = (
+            "---\ntitle: Teoria delle travi\ntags: [sdc]\n---\n\n"
+            "# Introduzione\n\n"
+            f"{filler}\n\n"
+            '<teo-file name="fig-1.svg"><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg></teo-file>\n\n'
+            "## Equazione della linea elastica\n\n"
+            f"{filler}\n\n"
+            "Teorema fondamentale: sotto ipotesi di piccoli spostamenti vale la formula seguente.\n\n"
+            "$$\nEI v''''(x) = q(x)\n$$\n\n"
+            "## Riepilogo e Checkpoint\n\n"
+            "Condizione al contorno finale: all'incastro si impone $v(0) = 0$ e $v'(0) = 0$.\n"
+        )
+        self.assertGreater(len(long_md), 4000)
+        excerpt = prompts.extract_high_density_lesson_excerpt(long_md, max_chars=1800)
+        self.assertLessEqual(len(excerpt), 1800)
+        self.assertNotIn("tags: [sdc]", excerpt)
+        self.assertNotIn("<svg", excerpt)
+        self.assertIn("EI v''''(x) = q(x)", excerpt)
+        self.assertIn("v'(0) = 0", excerpt)
+
+    def test_weak_signals_includes_past_exam_errors_and_focus_matching_prioritizes_instructions(self):
+        from app import db, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        course_id, _ = self._seed_course_and_lesson()
+        ts = "2026-12-24T00:00:00+00:00"
+        target_lid = "lesson-euler"
+        with db.get_db() as conn:
+            # Add 14 extra lessons so target_lid would NOT fit in the top-12 excerpts unless prioritized
+            for i in range(2, 16):
+                lid = target_lid if i == 3 else f"lesson-{i}"
+                title = "Instabilità Euleriana" if i == 3 else f"Argomento generico {i}"
+                body = (
+                    "## Carico critico\nFormula di Eulero: $$P_{cr} = \\frac{\\pi^2 EI}{L^2}$$."
+                    if i == 3
+                    else f"## Sezione {i}\nTesto di teoria generica numero {i} " * 40
+                )
+                conn.execute(
+                    """
+                    INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'completata', ?, ?, ?, ?)
+                    """,
+                    (lid, course_id, i, f"{i:03d}", title, f"{i:03d}.md", body, ts, ts),
+                )
+            # Past completed exam session containing a grading error and an oral gap
+            past_exs = [
+                {
+                    "title": "Verifica flessione",
+                    "lesson_ids": ["lesson-1"],
+                    "grading": {
+                        "verdict": "parziale",
+                        "errors": [
+                            {
+                                "topic": "Segno del momento flettente",
+                                "detail": "Convenzione oraria invertita al nodo B.",
+                                "lesson_id": "lesson-1",
+                            }
+                        ],
+                    },
+                    "self_rating": "rivedere",
+                }
+            ]
+            past_eval = {
+                "score_30": 24,
+                "gaps": [
+                    {
+                        "topic": "Snellezza critica",
+                        "detail": "Manca il legame tra lunghezza libera e vincoli.",
+                        "lesson_id": target_lid,
+                    }
+                ],
+            }
+            conn.execute(
+                """
+                INSERT INTO exam_sessions (id, course_id, mode, title, status, exercises_json, evaluation_json, created_at, updated_at)
+                VALUES ('past-sess-1', ?, 'written_single', 'Vecchia prova', 'completata', ?, ?, ?, ?)
+                """,
+                (course_id, json.dumps(past_exs, ensure_ascii=False), json.dumps(past_eval, ensure_ascii=False), ts, ts),
+            )
+            conn.commit()
+
+            all_lessons = exam_routes._load_course_lessons(conn, course_id)
+            lesson_map = {str(l["id"]): l for l in all_lessons}
+            weak_text, weak_summary = exam_service.collect_weak_signals(
+                conn, course_id, set(lesson_map.keys()), lesson_map
+            )
+            self.assertGreaterEqual(weak_summary["exam_errors"], 2)
+            self.assertIn("[Errore esame", weak_text)
+            self.assertIn("Segno del momento flettente", weak_text)
+            self.assertIn("[Lacuna orale", weak_text)
+
+            instr_lids, _ = exam_service.match_lessons_to_focus_text(
+                all_lessons,
+                instructions="Fammi un esercizio su instabilità euleriana",
+            )
+            self.assertTrue(instr_lids)
+            self.assertEqual(instr_lids[0], target_lid)
+
+        req = exam_routes.ExamSessionGenerateRequest(
+            mode="written_single",
+            scope_mode="completed",
+            instructions="Fammi un esercizio su instabilità euleriana",
+            prioritize_weak=False,
+        )
+        prep = exam_routes._prepare_session_generation_sync(course_id, req)
+        _, _, excerpt_part = prep["ctx_bundle"]["allowed_context"].partition("#### ESTRATTI DI TEORIA")
+        first_header = excerpt_part.splitlines()[1] if len(excerpt_part.splitlines()) > 1 else ""
+        self.assertIn("Instabilità Euleriana", first_header)
+
+    def test_prompt_prefix_cache_ordering_anti_repetition_and_oral_alignment(self):
+        from app import exam_prompts
+
+        written_prompt = exam_prompts.build_written_generate_prompt(
+            course_name="Scienza delle Costruzioni",
+            mode="written_mock",
+            num_exercises=3,
+            difficulty="esame",
+            allowed_lessons_context="[001] Flessione",
+            excluded_lessons=[],
+            course_notation="$M$ momento flettente",
+            weak_signals_text="Nessuno",
+            reference_items=[],
+            adapt_mixed=True,
+            target_duration_minutes=90,
+            exam_profile_text="Profilo appelli",
+            recent_sessions_text="- Simulazione 1: Trave incastrata (Flessione)",
+            include_solutions=False,
+        )
+        idx_perim = written_prompt.index("### PERIMETRO AUTORIZZATO")
+        idx_recent = written_prompt.index("### SESSIONI GIÀ GENERATE DI RECENTE")
+        idx_params = written_prompt.index("### PARAMETRI DI QUESTA PROVA")
+        idx_timing = written_prompt.index("### CALIBRAZIONE TEMPI")
+        self.assertLess(idx_perim, idx_recent)
+        self.assertLess(idx_recent, idx_params)
+        self.assertLess(idx_params, idx_timing)
+        self.assertIn("NON includerlo nel JSON", written_prompt)
+
+        oral_bank = [
+            {"id": "p1", "title": "Pronto", "readiness": "pronto", "prompt_md": "Domanda pronta", "solution_md": "SOL_PRONTA"},
+            {"id": "z1", "title": "Parz1", "readiness": "parziale", "prompt_md": "Domanda parz 1", "solution_md": "SOL_PARZ_OMESSA"},
+            {"id": "p2", "title": "Pronto2", "readiness": "pronto", "prompt_md": "Domanda pronta 2", "solution_md": "SOL_PRONTA_2"},
+            {"id": "p3", "title": "Pronto3", "readiness": "pronto", "prompt_md": "Domanda pronta 3", "solution_md": "SOL_PRONTA_3"},
+            {"id": "p4", "title": "Extra5", "readiness": "pronto", "prompt_md": "Domanda extra 5", "solution_md": "SOL_EXTRA_5"},
+        ]
+        oral_prompt = exam_prompts.build_oral_interview_turn_prompt(
+            course_name="Scienza delle Costruzioni",
+            difficulty="esame",
+            allowed_lessons_context="[001] Flessione",
+            excluded_lessons=[],
+            course_notation="",
+            weak_signals_text="Nessuno",
+            reference_items=oral_bank,
+            adapt_mixed=True,
+            history=[],
+            current_user_message="",
+            exam_profile_text="Profilo orale: domande su teoremi energetici.",
+            user_selected_items=False,
+            recent_sessions_text="- Colloquio 1: Cinematica",
+        )
+        self.assertLess(oral_prompt.index("### LEZIONI AUTORIZZATE"), oral_prompt.index("### REGOLE DEL COLLOQUIO"))
+        self.assertIn("SESSIONI GIÀ GENERATE DI RECENTE", oral_prompt)
+        self.assertIn("SOL_PRONTA", oral_prompt)
+        self.assertNotIn("SOL_PARZ_OMESSA", oral_prompt)
+        self.assertNotIn("Extra5", oral_prompt)
+
+    def test_agy_priority_limiter_queues_background_and_prioritizes_interactive_without_consuming_timeout(self):
+        from unittest.mock import patch
+        from app import agy_client, config
+
+        tmp_root, _ = self._setup_isolated_db()
+
+        async def _run():
+            order = []
+            first_started = asyncio.Event()
+            release_first = asyncio.Event()
+            queued_events = []
+            spawn_count = 0
+
+            async def _fake_exec(*cmd, **kwargs):
+                nonlocal spawn_count
+                spawn_count += 1
+                prompt_arg = cmd[cmd.index("-p") + 1]
+                order.append(prompt_arg)
+                if prompt_arg == "FIRST_BG":
+                    first_started.set()
+                    await release_first.wait()
+                lines = [
+                    (0, (json.dumps({"event": "init", "conversation_id": f"c-{prompt_arg}"}) + "\n").encode()),
+                    (
+                        0,
+                        (
+                            json.dumps(
+                                {
+                                    "event": "result",
+                                    "result": {"status": "SUCCESS", "response": prompt_arg, "usage": {}},
+                                }
+                            )
+                            + "\n"
+                        ).encode(),
+                    ),
+                ]
+                return self._make_fake_proc(lines)
+
+            async def _consume(prompt_txt, purpose, timeout=0.5, capture_queue=False):
+                out = ""
+                async for ev in agy_client.stream_prompt(
+                    prompt_txt,
+                    model="gemini-4-neon-medium",
+                    cwd=str(tmp_root),
+                    purpose=purpose,
+                    timeout=timeout,
+                    heartbeat_interval=0.05,
+                ):
+                    if capture_queue and ev.get("phase") == "queued":
+                        queued_events.append(ev)
+                    if ev.get("type") == "done":
+                        out = ev.get("response") or ""
+                return out
+
+            with patch.object(config, "MAX_CONCURRENT_AGY", 1), patch.object(
+                asyncio, "create_subprocess_exec", side_effect=_fake_exec
+            ):
+                t1 = asyncio.create_task(_consume("FIRST_BG", "teoria", timeout=5.0))
+                await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+                t_cancel = asyncio.create_task(_consume("CANCEL_ME", "teoria", timeout=5.0))
+                t2_bg = asyncio.create_task(_consume("SECOND_BG", "teoria", timeout=0.5, capture_queue=True))
+                t3_qa = asyncio.create_task(_consume("URGENT_QA", "esame_scritto_qa", timeout=0.5, capture_queue=True))
+                # Let tasks enqueue and emit queued events; hold slot longer than 0.12s
+                await asyncio.sleep(0.12)
+                self.assertTrue(queued_events)
+                self.assertTrue(any((ev.get("queue_position") or 0) >= 1 for ev in queued_events))
+
+                # Cancel one queued task before slot releases — must NOT spawn subprocess or leak slot
+                t_cancel.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t_cancel
+
+                release_first.set()
+                res1, res2, res3 = await asyncio.gather(t1, t2_bg, t3_qa)
+                self.assertEqual((res1, res2, res3), ("FIRST_BG", "SECOND_BG", "URGENT_QA"))
+                self.assertEqual(order, ["FIRST_BG", "URGENT_QA", "SECOND_BG"])
+                self.assertEqual(spawn_count, 3)
+                self.assertEqual(agy_client.get_agy_concurrency_stats()["active"], 0)
+
+        asyncio.run(_run())
+
+    def test_two_phase_written_mock_fast_statements_bg_solutions_and_ondemand_preserves_drafts(self):
+        from unittest.mock import patch
+        from app import agy_client, exam_prompts, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        self.addCleanup(exam_service._ACTIVE_SOLUTION_TASKS.clear)
+        self.addCleanup(exam_service._SOLUTION_PROGRESS.clear)
+        course_id, _ = self._seed_course_and_lesson()
+
+        async def _run():
+            sol_started = asyncio.Event()
+            sol_release = asyncio.Event()
+            seen_schemas = []
+
+            async def _fake_stream_json(prompt, schema, model, cwd=None, purpose="", add_dirs=None, timeout=600.0, stall_timeout=240.0, on_progress=None, priority=None):
+                seen_schemas.append((purpose, schema))
+                if purpose == "esame_scritto_tracce":
+                    return (
+                        {
+                            "title": "Simulazione Due Fasi",
+                            "exercises": [
+                                {
+                                    "title": "Trave 1",
+                                    "statement_md": "Calcolare $M(x)$.",
+                                    "points": "15/30",
+                                    "estimated_minutes": 30,
+                                    "difficulty": "esame",
+                                    "lesson_ids": ["lesson-1"],
+                                    "topics": ["Flessione"],
+                                    "hints": ["h1", "h2", "h3"],
+                                },
+                                {
+                                    "title": "Trave 2",
+                                    "statement_md": "Calcolare $T(x)$.",
+                                    "points": "15/30",
+                                    "estimated_minutes": 30,
+                                    "difficulty": "esame",
+                                    "lesson_ids": ["lesson-1"],
+                                    "topics": ["Taglio"],
+                                    "hints": ["h1", "h2", "h3"],
+                                },
+                            ],
+                        },
+                        {"total_tokens": 500},
+                    )
+                if purpose == "esame_scritto_soluzioni_bg":
+                    sol_started.set()
+                    await sol_release.wait()
+                    return (
+                        {
+                            "solutions": [
+                                {"exercise_index": 0, "solution_md": "Soluzione BG 0"},
+                                {"exercise_index": 1, "solution_md": "Soluzione BG 1"},
+                            ]
+                        },
+                        {"total_tokens": 700},
+                    )
+                if purpose == "esame_soluzione_singola":
+                    return (
+                        {"solutions": [{"exercise_index": 1, "solution_md": "Soluzione OnDemand 1"}]},
+                        {"total_tokens": 250},
+                    )
+                raise AssertionError(f"Unexpected purpose: {purpose}")
+
+            with patch.object(agy_client, "run_prompt_json_streaming", side_effect=_fake_stream_json):
+                payload = exam_routes.ExamSessionGenerateRequest(
+                    mode="written_mock",
+                    scope_mode="completed",
+                    num_items=2,
+                    timer_minutes=60,
+                    async_mode=True,
+                    fast_two_phase=True,
+                )
+                created = await exam_routes.api_generate_exam_session(course_id, payload)
+                sid = created["session"]["id"]
+                gen_task = exam_service._ACTIVE_GENERATION_TASKS[sid]
+                await asyncio.wait_for(gen_task, timeout=2.0)
+
+                # Phase-1 complete: session ready immediately while Phase-2 runs in background
+                await asyncio.wait_for(sol_started.wait(), timeout=2.0)
+                mid = exam_routes.api_get_exam_session(sid)["session"]
+                self.assertEqual(mid["status"], "in_corso")
+                self.assertEqual(mid["exercises"][0]["solution_md"], "")
+                self.assertIn(mid["exercises"][0]["solution_status"], ("pending", "generating"))
+                self.assertEqual(seen_schemas[0][1], exam_prompts.WRITTEN_STATEMENTS_SCHEMA)
+
+                # Student saves a draft while Phase-2 is still running
+                exam_routes.api_update_exam_exercise(
+                    sid, 0, exam_routes.ExamExerciseDraftUpdate(user_answer_md="Mio svolgimento prezioso")
+                )
+
+                sol_release.set()
+                sol_task = exam_service._ACTIVE_SOLUTION_TASKS.get(sid)
+                if sol_task is not None:
+                    await asyncio.wait_for(sol_task, timeout=2.0)
+
+                done_sess = exam_routes.api_get_exam_session(sid)["session"]
+                self.assertEqual(done_sess["exercises"][0]["solution_md"], "Soluzione BG 0")
+                self.assertEqual(done_sess["exercises"][0]["solution_status"], "ready")
+                self.assertEqual(done_sess["exercises"][0]["user_answer_md"], "Mio svolgimento prezioso")
+                self.assertEqual(done_sess["exercises"][1]["solution_md"], "Soluzione BG 1")
+
+                # On-demand single solution generation
+                od_res = await exam_routes.api_generate_exam_exercise_solution(sid, 1)
+                self.assertEqual(od_res["exercise"]["solution_md"], "Soluzione OnDemand 1")
+                self.assertEqual(od_res["exercise"]["solution_status"], "ready")
+
+        asyncio.run(_run())
+
+    def test_retry_failed_session_in_place_and_sync_generation_params_compat(self):
+        from unittest.mock import patch
+        from app import agy_client, db, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        self.addCleanup(exam_service._ACTIVE_SOLUTION_TASKS.clear)
+        self.addCleanup(exam_service._SOLUTION_PROGRESS.clear)
+        course_id, _ = self._seed_course_and_lesson()
+
+        async def _run():
+            async def _fail_once(*args, **kwargs):
+                raise asyncio.TimeoutError("Timeout simulato (240s)")
+
+            with patch.object(agy_client, "run_prompt_json_streaming", side_effect=_fail_once):
+                payload = exam_routes.ExamSessionGenerateRequest(
+                    mode="written_mock",
+                    scope_mode="completed",
+                    num_items=2,
+                    timer_minutes=90,
+                    instructions="Insisti su equilibrio globale",
+                    async_mode=True,
+                    fast_two_phase=True,
+                )
+                created = await exam_routes.api_generate_exam_session(course_id, payload)
+                sid = created["session"]["id"]
+                await asyncio.wait_for(exam_service._ACTIVE_GENERATION_TASKS[sid], timeout=2.0)
+
+            failed = exam_routes.api_get_exam_session(sid)["session"]
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["generation_params"]["instructions"], "Insisti su equilibrio globale")
+            self.assertEqual(failed["generation_params"]["num_items"], 2)
+            self.assertTrue(failed["generation_params"]["fast_two_phase"])
+
+            # Verify sync merge compatibility when peer omits generation_params_json
+            with db.get_db() as conn:
+                dump = db.get_sync_dump_payload(conn)
+            legacy_row = dict(dump["exam_sessions"][0])
+            legacy_row["id"] = "legacy-no-params"
+            legacy_row["status"] = "in_corso"
+            legacy_row.pop("generation_params_json", None)
+            with db.get_db() as conn:
+                db.merge_sync_payload(conn, {"exam_sessions": [legacy_row]})
+                merged = conn.execute(
+                    "SELECT generation_params_json FROM exam_sessions WHERE id = 'legacy-no-params'"
+                ).fetchone()
+            self.assertEqual(merged["generation_params_json"], "{}")
+
+            seen_prompts = []
+
+            async def _succeed_retry(prompt, schema, model, cwd=None, purpose="", add_dirs=None, timeout=600.0, stall_timeout=240.0, on_progress=None, priority=None):
+                seen_prompts.append((purpose, prompt))
+                if purpose == "esame_scritto_tracce":
+                    return (
+                        {
+                            "title": "Retry Riuscito",
+                            "exercises": [
+                                {
+                                    "title": "Equilibrio",
+                                    "statement_md": "Calcolare reazioni.",
+                                    "points": "15/30",
+                                    "estimated_minutes": 40,
+                                    "difficulty": "esame",
+                                    "lesson_ids": ["lesson-1"],
+                                    "topics": ["Equilibrio"],
+                                    "hints": ["a", "b", "c"],
+                                }
+                            ],
+                        },
+                        {"total_tokens": 300},
+                    )
+                return ({"solutions": [{"exercise_index": 0, "solution_md": "Soluzione retry"}]}, {"total_tokens": 200})
+
+            with patch.object(agy_client, "run_prompt_json_streaming", side_effect=_succeed_retry):
+                retried = await exam_routes.api_retry_exam_session(sid)
+                self.assertEqual(retried["session"]["id"], sid)
+                self.assertEqual(retried["session"]["status"], "generating")
+                await asyncio.wait_for(exam_service._ACTIVE_GENERATION_TASKS[sid], timeout=2.0)
+                sol_task = exam_service._ACTIVE_SOLUTION_TASKS.get(sid)
+                if sol_task is not None:
+                    await asyncio.wait_for(sol_task, timeout=2.0)
+
+            self.assertTrue(any("Insisti su equilibrio globale" in p for purp, p in seen_prompts if purp == "esame_scritto_tracce"))
+            final_sess = exam_routes.api_get_exam_session(sid)["session"]
+            self.assertEqual(final_sess["status"], "in_corso")
+            self.assertEqual(final_sess["title"], "Retry Riuscito")
+            self.assertEqual(final_sess["exercises"][0]["solution_md"], "Soluzione retry")
 
         asyncio.run(_run())
 
