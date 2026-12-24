@@ -24,6 +24,7 @@ _INTERACTIVE_AGY_PURPOSES = frozenset({
     "esame_orale_valutazione",
     "esame_strategia",
     "esame_soluzione_singola",
+    "planner_chat",
 })
 _NORMAL_AGY_PURPOSES = frozenset({
     "esame_scritto_genera",

@@ -42,11 +42,17 @@
         </button>
         <button id="btn-open-capture" class="btn btn-secondary btn-sm">Acquisisci &amp; Coda</button>
         <button id="btn-open-vault-tools" class="btn btn-secondary btn-sm">Strumenti Vault</button>
+        <button id="btn-open-planner" class="btn btn-secondary btn-sm sidebar-planner-btn">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span>Calendario &amp; Piano Studio</span>
+        </button>
         <button id="btn-open-quick-search" class="btn btn-ghost btn-sm sidebar-search-btn" title="Ricerca rapida corsi e lezioni (Ctrl+K)">
           <span>Cerca corso o lezione…</span>
           <kbd class="kbd-hint">Ctrl+K</kbd>
         </button>
       </div>
+
+      <div id="sidebar-exams-widget" class="sidebar-exams-widget hidden"></div>
 
       <div class="sidebar-section-label">I MIEI CORSI</div>
       <div id="courses-list" class="courses-list"></div>
@@ -380,48 +386,169 @@
 
         <!-- TAB 3: CHAT & DOUBTS -->
         <div id="tab-chat" class="tab-panel">
-          <div class="chat-layout">
-            <div class="chat-main card">
-              <div class="chat-header">
-                <div class="row-gap">
-                  <select id="chat-model-select" class="input input-sm"></select>
-                  <button id="btn-clear-chat" class="btn btn-ghost btn-sm">Pulisci chat</button>
+          <div id="chat-workspace" class="chat-workspace">
+            <div class="chat-stage">
+              <div class="chat-topbar">
+                <div class="chat-topbar-left">
+                  <span class="chat-topbar-badge">
+                    <span class="chat-live-dot" aria-hidden="true"></span>
+                    <span>Tutor AI</span>
+                  </span>
+                  <span class="chat-topbar-context">Isolamento attivo · questa lezione e 1…N-1</span>
                 </div>
-                <button id="btn-integrate-doubts" class="btn btn-primary btn-sm">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-                  <span>Integra dubbi nella nota (Obsidian)</span>
+
+                <div class="chat-topbar-actions">
+                  <div class="chat-questions-nav-wrap">
+                    <button
+                      id="btn-chat-questions"
+                      type="button"
+                      class="chat-pill-btn hidden"
+                      title="Salta rapidamente alle tue domande"
+                      aria-expanded="false"
+                    >
+                      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1.2" fill="currentColor"/><circle cx="4" cy="12" r="1.2" fill="currentColor"/><circle cx="4" cy="18" r="1.2" fill="currentColor"/></svg>
+                      <span>Domande</span>
+                      <span id="chat-questions-count" class="chat-pill-count">0</span>
+                    </button>
+                    <div
+                      id="chat-questions-popover"
+                      class="chat-questions-popover hidden"
+                      role="menu"
+                      aria-label="Indice delle domande della chat"
+                    >
+                      <div class="chat-questions-popover-head">
+                        <span>Domande evidenziate</span>
+                        <span id="chat-questions-popover-sub" class="muted small"></span>
+                      </div>
+                      <div id="chat-questions-list" class="chat-questions-list"></div>
+                    </div>
+                  </div>
+
+                  <button
+                    id="btn-toggle-doubts"
+                    type="button"
+                    class="chat-pill-btn"
+                    title="Mostra o nascondi il pannello Punti critici & Difficoltà"
+                    aria-expanded="false"
+                  >
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                    <span>Punti critici</span>
+                    <span id="chat-doubts-pill-count" class="chat-pill-count">0</span>
+                  </button>
+
+                  <button
+                    id="btn-integrate-doubts"
+                    type="button"
+                    class="btn btn-primary btn-sm chat-integrate-btn"
+                    title="Integra dubbi e chiarimenti nella nota Obsidian esistente"
+                  >
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                    <span>Integra nella nota</span>
+                  </button>
+
+                  <button
+                    id="btn-clear-chat"
+                    type="button"
+                    class="btn btn-ghost btn-sm chat-clear-btn"
+                    title="Pulisci cronologia chat"
+                  >
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                    <span class="chat-clear-label">Pulisci</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="chat-scroll-shell">
+                <div id="chat-messages" class="chat-messages"></div>
+                <nav
+                  id="chat-question-rail"
+                  class="chat-question-rail hidden"
+                  aria-label="Scaletta rapida delle domande"
+                >
+                  <div class="chat-rail-card" role="menu" aria-label="Elenco domande della chat">
+                    <div class="chat-rail-card-head">
+                      <span>Domande</span>
+                      <span id="chat-rail-card-count" class="muted small"></span>
+                    </div>
+                    <div id="chat-rail-items" class="chat-rail-items"></div>
+                  </div>
+                  <div id="chat-rail-ticks" class="chat-rail-ticks"></div>
+                </nav>
+                <button
+                  id="btn-chat-scroll-bottom"
+                  type="button"
+                  class="chat-scroll-bottom hidden"
+                  title="Vai all'ultimo messaggio"
+                  aria-label="Vai all'ultimo messaggio"
+                >
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
                 </button>
               </div>
 
-              <div id="chat-messages" class="chat-messages"></div>
-
-              <form id="chat-form" class="chat-input-row">
-                <textarea
-                  id="chat-input"
-                  class="input chat-textarea"
-                  rows="2"
-                  placeholder="Chiedi un chiarimento su un passaggio che non ti è chiaro... (Invio per inviare, Shift+Invio a capo)"
-                ></textarea>
-                <button id="btn-send-chat" type="submit" class="btn btn-primary">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-                  <span>Invia</span>
-                </button>
-              </form>
+              <div class="chat-composer-dock">
+                <form id="chat-form" class="chat-composer">
+                  <textarea
+                    id="chat-input"
+                    class="chat-composer-input"
+                    rows="1"
+                    placeholder="Chiedi un chiarimento a Teo sulla lezione..."
+                  ></textarea>
+                  <div class="chat-composer-bar">
+                    <div class="chat-composer-left">
+                      <label class="chat-model-pill" title="Modello AI per la chat">
+                        <svg class="icon chat-model-pill-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>
+                        <select id="chat-model-select" class="chat-model-select" aria-label="Modello AI per la chat"></select>
+                      </label>
+                      <span class="chat-composer-hint">Invio invia · Shift+Invio a capo</span>
+                    </div>
+                    <div class="chat-composer-right">
+                      <button
+                        id="btn-send-chat"
+                        type="submit"
+                        class="chat-send-btn"
+                        title="Invia messaggio (Invio)"
+                        aria-label="Invia messaggio"
+                      >
+                        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
             </div>
 
-            <aside class="doubts-panel card">
-              <h3>Punti critici &amp; Difficoltà</h3>
-              <p class="muted small">
-                Segna messaggi in chat o errori nei quiz, poi premi <strong>Integra dubbi nella nota</strong> per aggiungerli in modo chiaro alla nota Obsidian esistente.
+            <aside id="doubts-drawer" class="doubts-panel doubts-drawer" aria-label="Punti critici e difficoltà">
+              <div class="doubts-drawer-head">
+                <div class="doubts-drawer-title-group">
+                  <h3>Punti critici</h3>
+                  <span id="doubts-drawer-summary" class="badge badge-muted">0 da integrare</span>
+                </div>
+                <button
+                  id="btn-close-doubts"
+                  type="button"
+                  class="btn btn-ghost btn-xs doubts-close-btn"
+                  title="Chiudi pannello punti critici"
+                  aria-label="Chiudi pannello punti critici"
+                >✕</button>
+              </div>
+
+              <p class="doubts-drawer-desc">
+                Segna messaggi in chat o errori nei quiz, poi premi <strong>Integra nella nota</strong> per aggiungerli in modo chiaro su Obsidian.
               </p>
+
               <div id="doubts-list" class="doubts-list"></div>
 
-              <div class="subform">
-                <div class="subform-title">Aggiungi difficoltà manuale</div>
-                <input id="manual-doubt-topic" type="text" class="input input-full" placeholder="Argomento (es. Cambio di base)" />
-                <textarea id="manual-doubt-detail" class="input input-full" rows="2" placeholder="Cosa non è chiaro..."></textarea>
-                <button id="btn-add-manual-doubt" class="btn btn-secondary btn-sm">Aggiungi punto critico</button>
-              </div>
+              <details id="doubt-manual-details" class="doubt-manual-details">
+                <summary class="doubt-manual-summary">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  <span>Aggiungi punto critico manuale</span>
+                </summary>
+                <div class="doubt-manual-body">
+                  <input id="manual-doubt-topic" type="text" class="input input-full input-sm" placeholder="Argomento (es. Cambio di base)" />
+                  <textarea id="manual-doubt-detail" class="input input-full input-sm" rows="2" placeholder="Cosa non è chiaro..."></textarea>
+                  <button id="btn-add-manual-doubt" type="button" class="btn btn-secondary btn-sm btn-full">Salva punto critico</button>
+                </div>
+              </details>
             </aside>
           </div>
         </div>
@@ -571,6 +698,11 @@
           </div>
         </div>
       </section>
+
+      <!-- Calendar, Goals & Strategic Study Planner View -->
+      <section id="view-planner" class="view">
+        <div id="planner-workspace-root"></div>
+      </section>
     </main>
   </div>
 
@@ -600,5 +732,6 @@
 
   <script src="/static/app.js"></script>
   <script src="/static/exam.js"></script>
+  <script src="/static/planner.js"></script>
 </body>
 </html>

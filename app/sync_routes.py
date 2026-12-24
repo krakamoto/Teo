@@ -14,7 +14,7 @@ from .db import (
     now_iso,
 )
 
-SYNC_VERSION = "2.1.0"
+SYNC_VERSION = "2.2.0"
 
 
 def get_sync_token() -> str:

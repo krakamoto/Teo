@@ -26,6 +26,7 @@ from . import (
     notation,
     obsidian,
     pdf_utils,
+    planner_routes,
     prompts,
     quota,
     sync_client,
@@ -182,6 +183,7 @@ app.include_router(auth.router)
 app.include_router(sync_routes.router)
 app.include_router(capture_routes.router)
 app.include_router(exam_routes.router)
+app.include_router(planner_routes.router)
 app.include_router(vault_routes.router)
 app.include_router(webdav.router)
 app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -200,6 +202,7 @@ class SettingsUpdate(BaseModel):
     quiz_model: str | None = None
     quiz_ask_model: str | None = None
     exam_model: str | None = None
+    planner_model: str | None = None
     fast_model: str | None = None
     vision_model: str | None = None
     theory_expansion: str | None = None
@@ -724,6 +727,7 @@ def serve_index():
     html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={ver}"')
     html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={ver}"')
     html = html.replace('src="/static/exam.js"', f'src="/static/exam.js?v={ver}"')
+    html = html.replace('src="/static/planner.js"', f'src="/static/planner.js?v={ver}"')
     html = html.replace('href="/static/teo-icon.svg"', f'href="/static/teo-icon.svg?v={ver}"')
     html = html.replace('src="/static/teo-icon.svg"', f'src="/static/teo-icon.svg?v={ver}"')
     return HTMLResponse(content=html, headers=NO_CACHE_HEADERS)
@@ -809,6 +813,8 @@ async def api_update_settings(payload: SettingsUpdate):
             updates.append(("quiz_ask_model", payload.quiz_ask_model.strip()))
         if payload.exam_model is not None:
             updates.append(("exam_model", payload.exam_model.strip()))
+        if payload.planner_model is not None:
+            updates.append(("planner_model", payload.planner_model.strip()))
         if payload.fast_model is not None:
             updates.append(("fast_model", payload.fast_model.strip()))
         if payload.vision_model is not None:
@@ -887,6 +893,7 @@ def api_quota():
         quiz_model = get_setting(conn, "quiz_model") or get_setting(conn, "fast_model", DEFAULT_FAST_MODEL)
         quiz_ask_model = get_setting(conn, "quiz_ask_model") or chat_model
         exam_model = get_setting(conn, "exam_model") or theory_model
+        planner_model = get_setting(conn, "planner_model") or chat_model
         vision_model = get_setting(conn, "vision_model", DEFAULT_VISION_MODEL) or DEFAULT_VISION_MODEL
     report = quota.build_quota_report()
     report["teo_pools"] = {
@@ -895,6 +902,7 @@ def api_quota():
         "quiz": quota.model_pool(quiz_model),
         "quiz_ask": quota.model_pool(quiz_ask_model),
         "exam": quota.model_pool(exam_model),
+        "planner": quota.model_pool(planner_model),
         "vision": quota.model_pool(vision_model),
     }
     return report

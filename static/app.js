@@ -586,6 +586,12 @@ function parseUrlHash() {
   } catch {
     return null;
   }
+  if (parts[0] === "planner") {
+    const validSub = new Set(["calendar", "goals", "chat"]);
+    const subTab = validSub.has(parts[1]) ? parts[1] : "calendar";
+    const threadId = subTab === "chat" && parts[2] ? parts[2] : null;
+    return { planner: true, subTab, threadId };
+  }
   if (parts[0] === "course" && parts[1]) {
     if (parts[2] === "lesson" && parts[3]) {
       const validTabs = new Set(["theory", "sources", "chat", "quiz"]);
@@ -612,6 +618,19 @@ function showTab(tabName) {
   $(`tab-${nextTab}`)?.classList.add("active");
   if (state.currentLessonDetail?.lesson?.id && state.currentCourse?.id) {
     updateUrlHash(`course/${encodeURIComponent(state.currentCourse.id)}/lesson/${encodeURIComponent(state.currentLessonDetail.lesson.id)}/${nextTab}`);
+  }
+  if (nextTab === "chat") {
+    closeChatQuestionsPopover();
+    requestAnimationFrame(() => {
+      const wrap = $("chat-messages");
+      if (wrap && state.chatMessages.length > 0) {
+        wrap.scrollTop = wrap.scrollHeight;
+      }
+      updateChatScrollBottomBtn();
+      syncChatRailScrollMask();
+      updateActiveChatQuestion();
+      syncChatComposerState();
+    });
   }
 }
 
@@ -682,9 +701,22 @@ async function loadBootstrap(opts = {}) {
 
   populateModelSelects();
   renderCoursesSidebar();
+  if (window.TeoPlanner?.refreshSidebarWidget) {
+    window.TeoPlanner.refreshSidebarWidget();
+  }
+  if (window.TeoPlanner?.onCoursesChanged) {
+    window.TeoPlanner.onCoursesChanged();
+  }
 
   if (opts.followHash) {
     const route = parseUrlHash();
+    if (route?.planner && window.TeoPlanner?.open) {
+      await window.TeoPlanner.open(route.subTab || "calendar", {
+        threadId: route.threadId || null,
+        updateHash: false,
+      });
+      return;
+    }
     if (route && state.courses.some((c) => c.id === route.courseId)) {
       await selectCourse(route.courseId, {
         updateHash: !route.lessonId,
@@ -699,7 +731,8 @@ async function loadBootstrap(opts = {}) {
 
   const inCaptureView = $("view-capture")?.classList.contains("active");
   const inVaultToolsView = $("view-vault-tools")?.classList.contains("active");
-  if (inCaptureView || inVaultToolsView) {
+  const inPlannerView = $("view-planner")?.classList.contains("active");
+  if (inCaptureView || inVaultToolsView || inPlannerView) {
     return;
   }
 
@@ -734,6 +767,7 @@ function getSavedModel(key) {
   if (key === "quiz_model") return s.quiz_model || s.fast_model || "gemini-3.8-flash-medium";
   if (key === "quiz_ask_model") return s.quiz_ask_model || s.chat_model || s.theory_model || "gemini-4-neon-medium";
   if (key === "exam_model") return s.exam_model || s.theory_model || "gemini-4-neon-medium";
+  if (key === "planner_model") return s.planner_model || s.chat_model || s.theory_model || "gemini-4-neon-medium";
   if (key === "vision_model") return s.vision_model || "gemini-4-carbon-medium";
   return s[key] || "gemini-4-neon-medium";
 }
@@ -768,6 +802,7 @@ function populateModelSelects() {
     { el: $("chat-model-select"), key: "chat_model" },
     { el: $("quiz-model-select"), key: "quiz_model" },
     { el: $("exam-model-select"), key: "exam_model" },
+    { el: $("planner-model-select"), key: "planner_model" },
   ];
   for (const { el, key } of selects) {
     if (!el) continue;
@@ -1971,9 +2006,9 @@ function renderLessonWorkspace() {
 
   // Sync action button loading states with per-lesson active background jobs
   setButtonLoading($("btn-generate-theory"), state.activeJobs.has(`theory:${l.id}`), "Generazione...");
-  setButtonLoading($("btn-send-chat"), state.activeJobs.has(`chat:${l.id}`), "Invio...");
   setButtonLoading($("btn-integrate-doubts"), state.activeJobs.has(`doubts:${l.id}`), "Integrazione in corso...");
   setButtonLoading($("btn-generate-quiz"), state.activeJobs.has(`quiz:${l.id}`), "Generazione quiz...");
+  syncChatComposerState();
 
   // Theory render
   $("theory-render-wrap").innerHTML = renderMarkdownWithMath(l.content_md, c.obsidian_folder);
@@ -2048,6 +2083,7 @@ function renderLessonWorkspace() {
 
   renderChatMessages();
   renderDoubtsList();
+  syncDoubtsDrawerState();
   renderQuizzes();
 }
 
@@ -2346,78 +2382,695 @@ async function reloadFromObsidian() {
 }
 
 // ---------------------------------------------------------------------------
-// Chat & Doubts Integration
+// Chat & Doubts Integration (DeepSeek-inspired AI Chat + Doubts Drawer)
 // ---------------------------------------------------------------------------
 
-function renderChatMessages() {
+const CHAT_DOUBTS_PREF_KEY = "teo_chat_doubts_open";
+
+const CHAT_STARTER_PROMPTS = [
+  {
+    label: "Spiegami in modo intuitivo il concetto chiave di questa lezione",
+    icon: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+  },
+  {
+    label: "Quali sono le ipotesi critiche e i casi limite da ricordare?",
+    icon: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+  },
+  {
+    label: "Fammi un esempio applicativo o numerico svolto passo passo",
+    icon: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+  },
+  {
+    label: "Come si collega questa lezione ai concetti delle lezioni precedenti?",
+    icon: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+  },
+];
+
+const CHAT_ICON_SEND =
+  '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
+const CHAT_ICON_STOP =
+  '<svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>';
+const CHAT_ICON_COPY =
+  '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+const CHAT_ICON_CHECK =
+  '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+const CHAT_ICON_STAR =
+  '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+const CHAT_ICON_STAR_FILL =
+  '<svg class="icon" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+
+async function copyTextToClipboard(text) {
+  const value = String(text || "");
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fallback below for non-HTTPS origins (e.g. local IP / Tailscale)
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = value;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+function formatChatModelLabel(modelId) {
+  const id = String(modelId || "").trim();
+  if (!id) return "AI";
+  const found = (state.models || []).find((m) => m.id === id);
+  return found?.label || id;
+}
+
+function enhanceChatCodeBlocks(rootEl) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll("pre").forEach((pre) => {
+    if (pre.parentElement?.classList.contains("chat-code-block")) return;
+    const codeEl = pre.querySelector("code");
+    const langMatch = (codeEl?.className || "").match(/language-([a-z0-9_+-]+)/i);
+    const lang = langMatch ? langMatch[1] : "codice";
+    const wrapper = document.createElement("div");
+    wrapper.className = "chat-code-block";
+    const head = document.createElement("div");
+    head.className = "chat-code-head";
+    head.innerHTML = `
+      <span>${escapeHtml(lang)}</span>
+      <button type="button" class="chat-code-copy-btn">${CHAT_ICON_COPY}<span>Copia</span></button>
+    `;
+    const copyBtn = head.querySelector(".chat-code-copy-btn");
+    copyBtn.onclick = async () => {
+      const ok = await copyTextToClipboard(codeEl ? codeEl.textContent : pre.textContent);
+      if (!ok) return toast("Impossibile copiare negli appunti", "err");
+      copyBtn.innerHTML = `${CHAT_ICON_CHECK}<span>Copiato</span>`;
+      setTimeout(() => {
+        copyBtn.innerHTML = `${CHAT_ICON_COPY}<span>Copia</span>`;
+      }, 1800);
+    };
+    pre.parentNode.insertBefore(wrapper, pre);
+    wrapper.appendChild(head);
+    wrapper.appendChild(pre);
+  });
+}
+
+function autoResizeChatInput() {
+  const ta = $("chat-input");
+  if (!ta) return;
+  ta.style.height = "auto";
+  const next = Math.min(180, Math.max(46, ta.scrollHeight));
+  ta.style.height = `${next}px`;
+}
+
+function syncChatComposerState() {
+  const btn = $("btn-send-chat");
+  const ta = $("chat-input");
+  if (!btn) return;
+  const lid = state.currentLessonDetail?.lesson?.id;
+  const jobKey = lid ? `chat:${lid}` : null;
+  const isStreaming = Boolean(jobKey && state.activeJobs.has(jobKey));
+
+  if (isStreaming) {
+    btn.type = "button";
+    btn.disabled = false;
+    btn.classList.add("is-streaming");
+    btn.innerHTML = CHAT_ICON_STOP;
+    btn.title = "Interrompi risposta";
+    btn.setAttribute("aria-label", "Interrompi risposta");
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      cancelJob(jobKey);
+      toast("Risposta interrotta");
+      syncChatComposerState();
+    };
+  } else {
+    btn.type = "submit";
+    btn.classList.remove("is-streaming");
+    btn.innerHTML = CHAT_ICON_SEND;
+    btn.title = "Invia messaggio (Invio)";
+    btn.setAttribute("aria-label", "Invia messaggio");
+    btn.onclick = null;
+    btn.disabled = !ta || !ta.value.trim();
+  }
+}
+
+function updateChatScrollBottomBtn() {
   const wrap = $("chat-messages");
-  const c = state.currentLessonDetail?.course;
-  wrap.innerHTML = "";
-  if (state.chatMessages.length === 0) {
-    wrap.innerHTML =
-      '<div class="muted small">Fai una domanda su un concetto della lezione. Se emergono difficoltà, segnala il messaggio o clicca "Integra dubbi nella nota".</div>';
+  const btn = $("btn-chat-scroll-bottom");
+  if (!wrap || !btn) return;
+  const distFromBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight;
+  btn.classList.toggle("hidden", distFromBottom < 160 || state.chatMessages.length === 0);
+}
+
+function setDoubtsDrawerOpen(open, persist = false) {
+  const ws = $("chat-workspace");
+  const toggleBtn = $("btn-toggle-doubts");
+  if (!ws) return;
+  ws.classList.toggle("doubts-open", Boolean(open));
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("active", Boolean(open));
+    toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(CHAT_DOUBTS_PREF_KEY, open ? "1" : "0");
+    } catch {}
+  }
+}
+
+function syncDoubtsDrawerState() {
+  let saved = null;
+  try {
+    saved = localStorage.getItem(CHAT_DOUBTS_PREF_KEY);
+  } catch {}
+  if (saved === "1") {
+    setDoubtsDrawerOpen(true, false);
     return;
   }
-  for (const m of state.chatMessages) {
-    const div = document.createElement("div");
-    div.className = `chat-msg ${m.role}` + (m.is_doubt ? " flagged" : "");
-    if (m.tempId) div.dataset.tempId = m.tempId;
-    const roleLabel = m.role === "user" ? "Tu" : `Tutor (${m.model || "AI"})`;
-    const chatBodyHtml = m.pending
-      ? `<div class="quiz-pending"><span class="spinner"></span> Elaborazione risposta con ${escapeHtml(m.model || "AI")}...</div>`
-      : renderMarkdownWithMath(m.content, c?.obsidian_folder);
-    div.innerHTML = `
-      <div class="chat-msg-top">
-        <strong>${escapeHtml(roleLabel)}</strong>
-        <button class="btn btn-ghost btn-sm btn-flag-msg ${m.pending ? "hidden" : ""}">
-          ${m.is_doubt ? "★ Punto critico segnato" : "☆ Segna difficoltà"}
-        </button>
-      </div>
-      <div class="markdown-body">${chatBodyHtml}</div>
-    `;
-    div.querySelector(".btn-flag-msg").onclick = async () => {
-      const next = !m.is_doubt;
-      await api(`/api/chat/${m.id}/flag`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ is_doubt: next }),
-      });
-      await openLesson(state.currentLessonDetail.lesson.id, "chat");
-      toast(next ? "Aggiunto ai punti critici" : "Rimosso dai punti critici");
-    };
-    wrap.appendChild(div);
+  if (saved === "0") {
+    setDoubtsDrawerOpen(false, false);
+    return;
   }
-  wrap.scrollTop = wrap.scrollHeight;
+  const pendingCount = (state.doubts || []).filter((x) => !x.integrated).length;
+  const shouldAutoOpen = pendingCount > 0 && window.innerWidth > 1180;
+  setDoubtsDrawerOpen(shouldAutoOpen, false);
+}
+
+function closeChatQuestionsPopover() {
+  const pop = $("chat-questions-popover");
+  const btn = $("btn-chat-questions");
+  if (pop) pop.classList.add("hidden");
+  if (btn) {
+    btn.classList.remove("active");
+    btn.setAttribute("aria-expanded", "false");
+  }
+}
+
+function toggleChatQuestionsPopover(force) {
+  const pop = $("chat-questions-popover");
+  const btn = $("btn-chat-questions");
+  if (!pop || !btn) return;
+  const shouldOpen = force !== undefined ? Boolean(force) : pop.classList.contains("hidden");
+  pop.classList.toggle("hidden", !shouldOpen);
+  btn.classList.toggle("active", shouldOpen);
+  btn.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+}
+
+let chatRailLockUntil = 0;
+let chatActiveQNum = 0;
+let chatScrollRaf = null;
+
+function setActiveChatQuestion(qNum) {
+  const target = Number(qNum) || 0;
+  if (!target) return;
+  chatActiveQNum = target;
+  const rail = $("chat-question-rail");
+  if (!rail) return;
+  rail.querySelectorAll(".chat-rail-tick").forEach((el) => {
+    const active = Number(el.dataset.qNum) === target;
+    el.classList.toggle("is-active", active);
+    if (active) el.setAttribute("aria-current", "true");
+    else el.removeAttribute("aria-current");
+  });
+  rail.querySelectorAll(".chat-rail-item").forEach((el) => {
+    const active = Number(el.dataset.qNum) === target;
+    el.classList.toggle("is-active", active);
+  });
+  const activeTick = rail.querySelector(`.chat-rail-tick[data-q-num="${target}"]`);
+  const ticksWrap = $("chat-rail-ticks");
+  if (activeTick && ticksWrap && ticksWrap.scrollHeight > ticksWrap.clientHeight + 2) {
+    activeTick.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function syncChatRailScrollMask() {
+  const ticksWrap = $("chat-rail-ticks");
+  if (!ticksWrap) return;
+  ticksWrap.classList.toggle("is-scrollable", ticksWrap.scrollHeight > ticksWrap.clientHeight + 4);
+}
+
+function updateActiveChatQuestion() {
+  if (performance.now() < chatRailLockUntil) return;
+  const wrap = $("chat-messages");
+  if (!wrap) return;
+  const nodes = wrap.querySelectorAll(".chat-msg.user[data-q-num]");
+  if (nodes.length === 0) return;
+
+  const distFromBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight;
+  if (distFromBottom <= 24) {
+    setActiveChatQuestion(Number(nodes[nodes.length - 1].dataset.qNum));
+    return;
+  }
+
+  const wrapRect = wrap.getBoundingClientRect();
+  const threshold = wrapRect.top + Math.min(180, Math.max(72, wrapRect.height * 0.34));
+  let active = Number(nodes[0].dataset.qNum);
+  for (const el of nodes) {
+    const rect = el.getBoundingClientRect();
+    if (rect.top <= threshold) {
+      active = Number(el.dataset.qNum);
+    } else {
+      break;
+    }
+  }
+  setActiveChatQuestion(active);
+}
+
+function jumpToChatQuestion(qNum) {
+  closeChatQuestionsPopover();
+  if (document.activeElement?.closest?.("#chat-question-rail")) {
+    document.activeElement.blur();
+  }
+  const target = $("chat-messages")?.querySelector(`.chat-msg[data-q-num="${qNum}"]`);
+  if (!target) return;
+  chatRailLockUntil = performance.now() + 550;
+  setActiveChatQuestion(qNum);
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
+  target.classList.remove("chat-msg-pulse");
+  void target.offsetWidth;
+  target.classList.add("chat-msg-pulse");
+  setTimeout(() => target.classList.remove("chat-msg-pulse"), 1400);
+}
+
+function setRailHoverPair(qNum, hovered) {
+  const rail = $("chat-question-rail");
+  if (!rail) return;
+  const tick = rail.querySelector(`.chat-rail-tick[data-q-num="${qNum}"]`);
+  const item = rail.querySelector(`.chat-rail-item[data-q-num="${qNum}"]`);
+  if (tick) tick.classList.toggle("is-hovered", hovered);
+  if (item) item.classList.toggle("is-hovered", hovered);
+}
+
+function renderChatQuestionsIndex() {
+  const btn = $("btn-chat-questions");
+  const countEl = $("chat-questions-count");
+  const subEl = $("chat-questions-popover-sub");
+  const listEl = $("chat-questions-list");
+  const rail = $("chat-question-rail");
+  const ticksEl = $("chat-rail-ticks");
+  const railItemsEl = $("chat-rail-items");
+  const railCountEl = $("chat-rail-card-count");
+
+  const userQuestions = [];
+  state.chatMessages.forEach((m, idx) => {
+    if (m.role === "user") {
+      userQuestions.push({ msg: m, msgIdx: idx, qNum: userQuestions.length + 1 });
+    }
+  });
+
+  if (userQuestions.length === 0) {
+    if (btn) btn.classList.add("hidden");
+    if (rail) rail.classList.add("hidden");
+    closeChatQuestionsPopover();
+    if (listEl) listEl.innerHTML = "";
+    if (ticksEl) ticksEl.innerHTML = "";
+    if (railItemsEl) railItemsEl.innerHTML = "";
+    chatActiveQNum = 0;
+    return;
+  }
+
+  if (btn) btn.classList.remove("hidden");
+  if (rail) rail.classList.remove("hidden");
+  if (countEl) countEl.textContent = String(userQuestions.length);
+  const flaggedCount = userQuestions.filter((q) => q.msg.is_doubt).length;
+  const summaryLabel =
+    flaggedCount > 0
+      ? `${userQuestions.length} · ${flaggedCount} critic${flaggedCount === 1 ? "a" : "he"}`
+      : `${userQuestions.length} domand${userQuestions.length === 1 ? "a" : "e"}`;
+  if (subEl) subEl.textContent = summaryLabel;
+  if (railCountEl) railCountEl.textContent = summaryLabel;
+
+  if (listEl) listEl.innerHTML = "";
+  if (ticksEl) ticksEl.innerHTML = "";
+  if (railItemsEl) railItemsEl.innerHTML = "";
+
+  for (const item of userQuestions) {
+    const cleanText = String(item.msg.content || "").replace(/\s+/g, " ").trim();
+    const isFlagged = Boolean(item.msg.is_doubt);
+
+    // Topbar popover row
+    if (listEl) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "chat-question-nav-item" + (isFlagged ? " flagged" : "");
+      row.innerHTML = `
+        <span class="chat-question-nav-num">${isFlagged ? "★ " : ""}D${item.qNum}</span>
+        <span class="chat-question-nav-text">${escapeHtml(cleanText)}</span>
+      `;
+      row.onclick = () => jumpToChatQuestion(item.qNum);
+      listEl.appendChild(row);
+    }
+
+    // Side rail tick mark
+    if (ticksEl) {
+      const tick = document.createElement("button");
+      tick.type = "button";
+      tick.className = "chat-rail-tick" + (isFlagged ? " is-flagged" : "");
+      tick.dataset.qNum = String(item.qNum);
+      tick.title = `Domanda ${item.qNum}: ${cleanText.slice(0, 90)}`;
+      tick.setAttribute("aria-label", `Vai alla domanda ${item.qNum}`);
+      tick.innerHTML = '<span class="chat-rail-bar"></span>';
+      tick.onclick = () => jumpToChatQuestion(item.qNum);
+      tick.onmouseenter = () => setRailHoverPair(item.qNum, true);
+      tick.onmouseleave = () => setRailHoverPair(item.qNum, false);
+      ticksEl.appendChild(tick);
+    }
+
+    // Side rail hover-card outline item
+    if (railItemsEl) {
+      const railRow = document.createElement("button");
+      railRow.type = "button";
+      railRow.className = "chat-rail-item" + (isFlagged ? " is-flagged" : "");
+      railRow.dataset.qNum = String(item.qNum);
+      railRow.innerHTML = `
+        <span class="chat-rail-item-num">${isFlagged ? "★" : item.qNum}</span>
+        <span class="chat-rail-item-text">${escapeHtml(cleanText)}</span>
+      `;
+      railRow.onclick = () => jumpToChatQuestion(item.qNum);
+      railRow.onmouseenter = () => setRailHoverPair(item.qNum, true);
+      railRow.onmouseleave = () => setRailHoverPair(item.qNum, false);
+      railItemsEl.appendChild(railRow);
+    }
+  }
+
+  requestAnimationFrame(() => {
+    syncChatRailScrollMask();
+    updateActiveChatQuestion();
+  });
+}
+
+function renderChatEmptyState(wrap) {
+  const lessonTitle = state.currentLessonDetail?.lesson?.title || "questa lezione";
+  wrap.classList.add("is-empty");
+  const container = document.createElement("div");
+  container.className = "chat-empty-state";
+  container.innerHTML = `
+    <div class="chat-empty-logo">
+      <img src="/static/teo-icon.svg" alt="Teo" width="46" height="46" />
+    </div>
+    <h2>Come posso aiutarti su questa lezione?</h2>
+    <p class="chat-empty-sub">
+      Chiedi chiarimenti su <strong>${escapeHtml(lessonTitle)}</strong>. Ogni tua domanda rimane evidenziata nella conversazione e puoi segnare i passaggi critici da integrare su Obsidian.
+    </p>
+    <div class="chat-starter-grid"></div>
+  `;
+  const grid = container.querySelector(".chat-starter-grid");
+  for (const prompt of CHAT_STARTER_PROMPTS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chat-starter-chip";
+    chip.innerHTML = `${prompt.icon}<span>${escapeHtml(prompt.label)}</span>`;
+    chip.onclick = () => {
+      const ta = $("chat-input");
+      if (!ta) return;
+      ta.value = prompt.label;
+      autoResizeChatInput();
+      syncChatComposerState();
+      $("chat-form")?.requestSubmit();
+    };
+    grid.appendChild(chip);
+  }
+  wrap.appendChild(container);
+}
+
+async function toggleChatMessageFlag(m) {
+  if (!m?.id || !state.currentLessonDetail) return;
+  const lid = state.currentLessonDetail.lesson.id;
+  const next = !m.is_doubt;
+  try {
+    await api(`/api/chat/${m.id}/flag`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_doubt: next }),
+    });
+    m.is_doubt = next ? 1 : 0;
+    const doubtsRes = await api(`/api/lessons/${lid}/doubts`);
+    state.doubts = doubtsRes.doubts || [];
+    if (state.currentLessonDetail?.lesson?.id === lid) {
+      state.currentLessonDetail.doubts = state.doubts;
+    }
+    const wrap = $("chat-messages");
+    const prevScroll = wrap ? wrap.scrollTop : 0;
+    renderChatMessages({ scrollToBottom: false });
+    if (wrap) wrap.scrollTop = prevScroll;
+    renderDoubtsList();
+    if (next) {
+      const toggleBtn = $("btn-toggle-doubts");
+      if (toggleBtn) {
+        toggleBtn.classList.remove("badge-pop");
+        void toggleBtn.offsetWidth;
+        toggleBtn.classList.add("badge-pop");
+      }
+    }
+    toast(next ? "Aggiunto ai punti critici" : "Rimosso dai punti critici");
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+function buildCopyActionButton(rawText) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "chat-action-btn";
+  btn.innerHTML = `${CHAT_ICON_COPY}<span>Copia</span>`;
+  btn.onclick = async () => {
+    const ok = await copyTextToClipboard(rawText);
+    if (!ok) return toast("Impossibile copiare negli appunti", "err");
+    btn.classList.add("copied");
+    btn.innerHTML = `${CHAT_ICON_CHECK}<span>Copiato</span>`;
+    setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.innerHTML = `${CHAT_ICON_COPY}<span>Copia</span>`;
+    }, 1800);
+  };
+  return btn;
+}
+
+function buildFlagActionButton(m) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "chat-action-btn btn-flag-msg" + (m.is_doubt ? " is-flagged" : "") + (m.pending || !m.id ? " hidden" : "");
+  btn.innerHTML = m.is_doubt
+    ? `${CHAT_ICON_STAR_FILL}<span>Punto critico</span>`
+    : `${CHAT_ICON_STAR}<span>Segna difficoltà</span>`;
+  btn.onclick = () => toggleChatMessageFlag(m);
+  return btn;
+}
+
+function renderChatMessages(opts = { scrollToBottom: true }) {
+  const wrap = $("chat-messages");
+  if (!wrap) return;
+  const c = state.currentLessonDetail?.course;
+  wrap.innerHTML = "";
+  wrap.classList.remove("is-empty");
+
+  const clearBtn = $("btn-clear-chat");
+  if (clearBtn) clearBtn.disabled = state.chatMessages.length === 0;
+
+  if (state.chatMessages.length === 0) {
+    renderChatEmptyState(wrap);
+    renderChatQuestionsIndex();
+    updateChatScrollBottomBtn();
+    syncChatComposerState();
+    return;
+  }
+
+  let qNum = 0;
+  for (const m of state.chatMessages) {
+    const article = document.createElement("article");
+    const isStreaming = Boolean(m.pending || m.streaming);
+    article.className =
+      `chat-msg ${m.role}` + (m.is_doubt ? " flagged" : "") + (isStreaming ? " is-streaming" : "");
+    if (m.tempId) article.dataset.tempId = m.tempId;
+    if (m.id) article.dataset.msgId = m.id;
+
+    if (m.role === "user") {
+      qNum += 1;
+      article.dataset.qNum = String(qNum);
+      const flaggedChip = m.is_doubt ? '<span class="chat-flagged-chip">★ Punto critico</span>' : "";
+      article.innerHTML = `
+        <div class="chat-user-bubble">
+          <div class="chat-user-bubble-head">
+            <span class="chat-question-pill">Domanda ${qNum}</span>
+            ${flaggedChip}
+          </div>
+          <div class="markdown-body">${renderMarkdownWithMath(m.content, c?.obsidian_folder)}</div>
+        </div>
+        <div class="chat-user-actions"></div>
+      `;
+      const actions = article.querySelector(".chat-user-actions");
+      actions.appendChild(buildCopyActionButton(m.content));
+      actions.appendChild(buildFlagActionButton(m));
+      enhanceChatCodeBlocks(article);
+    } else {
+      const modelLabel = formatChatModelLabel(m.model);
+      const flaggedChip = m.is_doubt ? '<span class="chat-flagged-chip">★ Punto critico</span>' : "";
+      const thinkingHtml = m.pending
+        ? `<div class="chat-thinking-pill quiz-pending"><span class="spinner"></span><span>Elaborazione risposta...</span></div>`
+        : m.thinkingSummary
+        ? `<div class="chat-thinking-pill done-chip"><span>${escapeHtml(m.thinkingSummary)}</span></div>`
+        : "";
+      const bodyHtml = m.pending ? "" : renderMarkdownWithMath(m.content, c?.obsidian_folder);
+      article.innerHTML = `
+        <div class="chat-avatar" aria-hidden="true">
+          <img src="/static/teo-icon.svg" alt="" width="28" height="28" />
+        </div>
+        <div class="chat-assistant-col">
+          <div class="chat-assistant-meta">
+            <span class="chat-assistant-name">Teo</span>
+            <span class="chat-model-tag">${escapeHtml(modelLabel)}</span>
+            ${flaggedChip}
+          </div>
+          ${thinkingHtml}
+          <div class="chat-assistant-body markdown-body">${bodyHtml}</div>
+          <div class="chat-msg-actions ${isStreaming ? "hidden" : ""}"></div>
+        </div>
+      `;
+      const actions = article.querySelector(".chat-msg-actions");
+      actions.appendChild(buildCopyActionButton(m.content));
+      actions.appendChild(buildFlagActionButton(m));
+      if (Number(m.tokens) > 0) {
+        const tokSpan = document.createElement("span");
+        tokSpan.className = "chat-tokens-meta";
+        tokSpan.textContent = `${formatCompactCount(m.tokens)} token`;
+        actions.appendChild(tokSpan);
+      }
+      if (!m.pending) enhanceChatCodeBlocks(article);
+    }
+
+    wrap.appendChild(article);
+  }
+
+  renderChatQuestionsIndex();
+  if (opts.scrollToBottom !== false) {
+    wrap.scrollTop = wrap.scrollHeight;
+  }
+  updateChatScrollBottomBtn();
+  updateActiveChatQuestion();
+  syncChatComposerState();
 }
 
 function renderDoubtsList() {
   const wrap = $("doubts-list");
+  if (!wrap) return;
+  const pendingCount = (state.doubts || []).filter((x) => !x.integrated).length;
+  const totalCount = (state.doubts || []).length;
+
+  const tabCountEl = $("tab-doubts-count");
+  if (tabCountEl) tabCountEl.textContent = String(pendingCount);
+  const pillCountEl = $("chat-doubts-pill-count");
+  if (pillCountEl) pillCountEl.textContent = String(pendingCount);
+  const toggleBtn = $("btn-toggle-doubts");
+  if (toggleBtn) toggleBtn.classList.toggle("has-pending", pendingCount > 0);
+  const integrateBtn = $("btn-integrate-doubts");
+  if (integrateBtn) integrateBtn.classList.toggle("has-pending", pendingCount > 0);
+
+  const summaryEl = $("doubts-drawer-summary");
+  if (summaryEl) {
+    if (pendingCount > 0) {
+      summaryEl.textContent = `${pendingCount} da integrare`;
+      summaryEl.className = "badge badge-warning";
+    } else if (totalCount > 0) {
+      summaryEl.textContent = "Tutti integrati";
+      summaryEl.className = "badge badge-success";
+    } else {
+      summaryEl.textContent = "Nessuno";
+      summaryEl.className = "badge badge-muted";
+    }
+  }
+
+  const manualDetails = $("doubt-manual-details");
+  if (manualDetails && totalCount === 0) {
+    manualDetails.open = true;
+  }
+
   wrap.innerHTML = "";
-  if (state.doubts.length === 0) {
-    wrap.innerHTML = '<div class="muted small">Nessuna difficoltà registrata per questa lezione.</div>';
+  if (totalCount === 0) {
+    wrap.innerHTML =
+      '<div class="doubts-empty">Nessun punto critico salvato.<br/>Clicca <strong>☆ Segna difficoltà</strong> su un messaggio in chat oppure aggiungine uno manualmente qui sotto.</div>';
     return;
   }
+
+  const sourceLabels = { chat: "Chat", quiz: "Quiz", manual: "Manuale" };
+
   for (const d of state.doubts) {
     const el = document.createElement("div");
     el.className = "doubt-item" + (d.integrated ? " integrated" : "");
+    const srcLabel = sourceLabels[d.source] || d.source || "Nota";
     el.innerHTML = `
-      <div class="row-gap" style="justify-content:space-between; margin-bottom:4px;">
-        <strong>${escapeHtml(d.topic)}</strong>
+      <div class="doubt-item-head">
+        <span class="doubt-item-topic">${escapeHtml(d.topic)}</span>
         <span class="badge ${d.integrated ? "badge-success" : "badge-warning"}">
           ${d.integrated ? "Integrato" : "Da integrare"}
         </span>
       </div>
-      <div class="muted">${escapeHtml(d.detail.slice(0, 180))}${d.detail.length > 180 ? "..." : ""}</div>
-      <div style="margin-top:6px; text-align:right;">
-        <button class="btn btn-danger-ghost btn-sm">Elimina</button>
+      <div class="doubt-item-detail" title="Clicca per espandere o ridurre">${escapeHtml(d.detail)}</div>
+      <div class="doubt-item-foot">
+        <span class="doubt-source-pill">${escapeHtml(srcLabel)}</span>
+        <button type="button" class="btn btn-danger-ghost btn-xs">Elimina</button>
       </div>
     `;
+    const detailEl = el.querySelector(".doubt-item-detail");
+    detailEl.onclick = () => detailEl.classList.toggle("expanded");
     el.querySelector("button").onclick = async () => {
-      await api(`/api/doubts/${d.id}`, { method: "DELETE" });
-      await openLesson(state.currentLessonDetail.lesson.id, "chat");
+      try {
+        await api(`/api/doubts/${d.id}`, { method: "DELETE" });
+        state.doubts = state.doubts.filter((x) => x.id !== d.id);
+        if (state.currentLessonDetail) {
+          state.currentLessonDetail.doubts = state.doubts;
+        }
+        renderDoubtsList();
+        toast("Punto critico rimosso");
+      } catch (err) {
+        toast(err.message, "err");
+      }
     };
     wrap.appendChild(el);
   }
+}
+
+function openClearChatModal() {
+  if (!state.currentLessonDetail || state.chatMessages.length === 0) return;
+  const lid = state.currentLessonDetail.lesson.id;
+  const wrap = document.createElement("div");
+  wrap.innerHTML = `
+    <p style="margin:0;">
+      Vuoi eliminare la cronologia chat di questa lezione? I <strong>punti critici</strong> già salvati resteranno intatti.
+    </p>
+    <div class="row-gap" style="justify-content:flex-end; margin-top:14px;">
+      <button type="button" id="btn-cancel-clear-chat" class="btn btn-ghost btn-sm">Annulla</button>
+      <button type="button" id="btn-confirm-clear-chat" class="btn btn-danger btn-sm">Pulisci chat</button>
+    </div>
+  `;
+  openModal("Pulisci cronologia chat", wrap);
+  wrap.querySelector("#btn-cancel-clear-chat").onclick = closeModal;
+  wrap.querySelector("#btn-confirm-clear-chat").onclick = async () => {
+    const confirmBtn = wrap.querySelector("#btn-confirm-clear-chat");
+    setButtonLoading(confirmBtn, true, "Pulizia...");
+    try {
+      await api(`/api/lessons/${lid}/chat`, { method: "DELETE" });
+      state.chatMessages = [];
+      if (state.currentLessonDetail?.lesson?.id === lid) {
+        state.currentLessonDetail.chat_messages = [];
+      }
+      closeModal();
+      renderChatMessages();
+      toast("Chat pulita");
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      setButtonLoading(confirmBtn, false);
+    }
+  };
 }
 
 async function sendChatMessage(e) {
@@ -2426,33 +3079,52 @@ async function sendChatMessage(e) {
   const lid = state.currentLessonDetail.lesson.id;
   const jobKey = `chat:${lid}`;
   if (state.activeJobs.has(jobKey)) return;
-  const text = $("chat-input").value.trim();
+  const ta = $("chat-input");
+  const text = ta.value.trim();
   if (!text) return;
   const c = state.currentLessonDetail.course;
   const model = $("chat-model-select").value;
 
-  $("chat-input").value = "";
+  ta.value = "";
+  autoResizeChatInput();
   const chatStartedAt = Date.now();
   let chatPhase = "starting";
   let chatThinkingTokens = 0;
+  let thinkingElapsedOnFirstDelta = 0;
   let acc = "";
+
+  const tempId = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const tempUserId = `user_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const tempUser = { id: 0, tempId: tempUserId, role: "user", content: text, is_doubt: 0, model };
+  const tempAssistant = {
+    id: 0,
+    tempId,
+    role: "assistant",
+    content: "",
+    pending: true,
+    streaming: true,
+    is_doubt: 0,
+    model,
+    tokens: 0,
+    thinkingSummary: "",
+  };
 
   const updateChatProgress = () => {
     const elapsed = formatElapsedIt((Date.now() - chatStartedAt) / 1000);
     if (tempAssistant.pending) {
       const label =
         chatPhase === "thinking"
-          ? `Ragionamento in corso con ${model}...`
-          : `Elaborazione risposta con ${model}...`;
-      const parts = [label];
-      if (chatThinkingTokens > 0) parts.push(`${formatCompactCount(chatThinkingTokens)} token`);
-      parts.push(elapsed);
+          ? "Ragionamento in corso..."
+          : "Elaborazione risposta...";
+      const metaParts = [];
+      if (chatThinkingTokens > 0) metaParts.push(`${formatCompactCount(chatThinkingTokens)} token`);
+      metaParts.push(elapsed);
       setJobProgress(jobKey, { detail: chatPhase === "thinking" ? "Ragionamento" : "Attesa" });
       if (isCurrentLesson(lid)) {
-        const pendingEls = $("chat-messages")?.querySelectorAll(".quiz-pending");
-        const pendingEl = pendingEls?.[pendingEls.length - 1];
+        const msgEl = $("chat-messages")?.querySelector(`.chat-msg[data-temp-id="${tempId}"]`);
+        const pendingEl = msgEl?.querySelector(".chat-thinking-pill");
         if (pendingEl) {
-          pendingEl.innerHTML = `<span class="spinner"></span> <span>${escapeHtml(parts.join(" · "))}</span>`;
+          pendingEl.innerHTML = `<span class="spinner"></span><span>${escapeHtml(label)}</span><span class="chat-thinking-meta">${escapeHtml(metaParts.join(" · "))}</span>`;
         }
       }
     } else {
@@ -2461,25 +3133,31 @@ async function sendChatMessage(e) {
   };
 
   const controller = startJob(jobKey, "Risposta chat...", { onTick: updateChatProgress });
-  const sendBtn = $("btn-send-chat");
-  setButtonLoading(sendBtn, true, "Invio...");
-
-  const tempId = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const tempUser = { id: 0, role: "user", content: text, is_doubt: 0, model };
-  const tempAssistant = { id: 0, tempId, role: "assistant", content: "", pending: true, is_doubt: 0, model };
   state.chatMessages.push(tempUser, tempAssistant);
-  renderChatMessages();
+  renderChatMessages({ scrollToBottom: true });
   updateChatProgress();
+  syncChatComposerState();
 
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid)) return;
     const container = $("chat-messages");
-    const targetMsg = container?.querySelector(`.chat-msg[data-temp-id="${tempId}"] .markdown-body`);
-    if (targetMsg) {
-      targetMsg.innerHTML = renderMarkdownWithMath(acc, c.obsidian_folder);
+    const msgEl = container?.querySelector(`.chat-msg[data-temp-id="${tempId}"]`);
+    const targetBody = msgEl?.querySelector(".chat-assistant-body");
+    if (targetBody) {
+      const thinkingEl = msgEl.querySelector(".chat-thinking-pill");
+      if (thinkingEl && !thinkingEl.classList.contains("done-chip")) {
+        if (tempAssistant.thinkingSummary) {
+          thinkingEl.className = "chat-thinking-pill done-chip";
+          thinkingEl.innerHTML = `<span>${escapeHtml(tempAssistant.thinkingSummary)}</span>`;
+        } else {
+          thinkingEl.remove();
+        }
+      }
+      targetBody.innerHTML = renderMarkdownWithMath(acc, c.obsidian_folder);
       smartScrollToBottom(container);
+      updateChatScrollBottomBtn();
     }
-  }, 180);
+  }, 160);
 
   try {
     await streamSSE(
@@ -2490,6 +3168,12 @@ async function sendChatMessage(e) {
         onEvent(ev) {
           if (ev.type === "user_saved") {
             tempUser.id = ev.user_message_id;
+            const userEl = $("chat-messages")?.querySelector(`.chat-msg[data-temp-id="${tempUserId}"]`);
+            if (userEl) {
+              userEl.dataset.msgId = tempUser.id;
+              const flagBtn = userEl.querySelector(".btn-flag-msg");
+              if (flagBtn) flagBtn.classList.remove("hidden");
+            }
           } else if (ev.type === "progress") {
             if (Number(ev.thinking_tokens) > 0) chatThinkingTokens = Number(ev.thinking_tokens);
             if (tempAssistant.pending) {
@@ -2497,7 +3181,15 @@ async function sendChatMessage(e) {
               updateChatProgress();
             }
           } else if (ev.type === "delta") {
-            tempAssistant.pending = false;
+            if (tempAssistant.pending) {
+              tempAssistant.pending = false;
+              thinkingElapsedOnFirstDelta = Math.floor((Date.now() - chatStartedAt) / 1000);
+              if (chatPhase === "thinking" && (thinkingElapsedOnFirstDelta >= 1 || chatThinkingTokens > 0)) {
+                const parts = [`Ragionamento · ${formatElapsedIt(thinkingElapsedOnFirstDelta)}`];
+                if (chatThinkingTokens > 0) parts.push(`${formatCompactCount(chatThinkingTokens)} token`);
+                tempAssistant.thinkingSummary = parts.join(" · ");
+              }
+            }
             chatPhase = "writing";
             acc += ev.text;
             tempAssistant.content = acc;
@@ -2508,10 +3200,21 @@ async function sendChatMessage(e) {
           } else if (ev.type === "done") {
             renderer.cancel();
             tempAssistant.pending = false;
+            tempAssistant.streaming = false;
             tempAssistant.id = ev.assistant_message_id;
             tempAssistant.content = ev.content;
-            if (isCurrentLesson(lid)) renderChatMessages();
-            else toast("Risposta chat pronta!");
+            tempAssistant.tokens = Number(ev.usage?.total_tokens || 0);
+            if (isCurrentLesson(lid)) {
+              const container = $("chat-messages");
+              const nearBottom = container
+                ? container.scrollHeight - container.scrollTop - container.clientHeight < 180
+                : true;
+              const prevScroll = container ? container.scrollTop : 0;
+              renderChatMessages({ scrollToBottom: nearBottom });
+              if (!nearBottom && container) container.scrollTop = prevScroll;
+            } else {
+              toast("Risposta chat pronta!");
+            }
           }
         },
       }
@@ -2519,17 +3222,18 @@ async function sendChatMessage(e) {
   } catch (err) {
     renderer.cancel();
     tempAssistant.pending = false;
+    tempAssistant.streaming = false;
     if (err.name !== "AbortError") {
       tempAssistant.content = `Errore: ${err.message}`;
-      if (isCurrentLesson(lid)) renderChatMessages();
+      if (isCurrentLesson(lid)) renderChatMessages({ scrollToBottom: true });
       toast(err.message, "err");
     } else if (isCurrentLesson(lid)) {
       tempAssistant.content = acc || "*Risposta interrotta.*";
-      renderChatMessages();
+      renderChatMessages({ scrollToBottom: true });
     }
   } finally {
     endJob(jobKey);
-    if (isCurrentLesson(lid)) setButtonLoading(sendBtn, false);
+    if (isCurrentLesson(lid)) syncChatComposerState();
   }
 }
 
@@ -3869,6 +4573,8 @@ async function openSettingsModal(modalOpts = {}) {
     <select id="set-quiz-ask-model" class="input input-full">${opts(getSavedModel("quiz_ask_model"))}</select>
     <label class="small">Modello per Preparazione Esami (Scritto &amp; Orale)</label>
     <select id="set-exam-model" class="input input-full">${opts(getSavedModel("exam_model"))}</select>
+    <label class="small">Modello per Chat Strategica &amp; Piano Studio</label>
+    <select id="set-planner-model" class="input input-full">${opts(getSavedModel("planner_model"))}</select>
     <label class="small">Modello per Vision &amp; Acquisizione Foto/PDF</label>
     <select id="set-vision-model" class="input input-full">${opts(getSavedModel("vision_model"))}</select>
     <label class="small">Livello di espansione predefinito (Teoria)</label>
@@ -3981,6 +4687,7 @@ async function openSettingsModal(modalOpts = {}) {
       fast_model: quizModel,
       quiz_ask_model: $("set-quiz-ask-model").value,
       exam_model: $("set-exam-model").value,
+      planner_model: $("set-planner-model").value,
       vision_model: $("set-vision-model").value,
       theory_expansion: $("set-theory-expansion").value,
       auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
@@ -4565,23 +5272,56 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Chat & Doubts
   $("chat-form").onsubmit = sendChatMessage;
+  $("chat-input").addEventListener("input", () => {
+    autoResizeChatInput();
+    syncChatComposerState();
+  });
   $("chat-input").onkeydown = (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      $("chat-form").requestSubmit();
+      if ($("chat-input").value.trim()) {
+        $("chat-form").requestSubmit();
+      }
     }
   };
-  $("btn-clear-chat").onclick = async () => {
-    const lid = state.currentLessonDetail.lesson.id;
-    try {
-      await api(`/api/lessons/${lid}/chat`, { method: "DELETE" });
-      await openLesson(lid, "chat");
-      toast("Chat pulita");
-    } catch (err) {
-      toast(err.message, "err");
-    }
+  $("chat-messages").addEventListener(
+    "scroll",
+    () => {
+      if (chatScrollRaf !== null) return;
+      chatScrollRaf = requestAnimationFrame(() => {
+        chatScrollRaf = null;
+        updateChatScrollBottomBtn();
+        updateActiveChatQuestion();
+      });
+    },
+    { passive: true }
+  );
+  $("btn-chat-scroll-bottom").onclick = () => {
+    const wrap = $("chat-messages");
+    if (wrap) wrap.scrollTo({ top: wrap.scrollHeight, behavior: "smooth" });
   };
+  $("btn-toggle-doubts").onclick = () => {
+    const isOpen = $("chat-workspace")?.classList.contains("doubts-open");
+    setDoubtsDrawerOpen(!isOpen, true);
+  };
+  $("btn-close-doubts").onclick = () => setDoubtsDrawerOpen(false, true);
+  $("btn-chat-questions").onclick = (e) => {
+    e.stopPropagation();
+    toggleChatQuestionsPopover();
+  };
+  document.addEventListener("click", (e) => {
+    const pop = $("chat-questions-popover");
+    if (!pop || pop.classList.contains("hidden")) return;
+    if (!e.target.closest(".chat-questions-nav-wrap")) {
+      closeChatQuestionsPopover();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeChatQuestionsPopover();
+  });
+  $("btn-clear-chat").onclick = openClearChatModal;
   $("btn-add-manual-doubt").onclick = async () => {
+    if (!state.currentLessonDetail) return;
     const lid = state.currentLessonDetail.lesson.id;
     const topic = $("manual-doubt-topic").value.trim();
     const detail = $("manual-doubt-detail").value.trim();
@@ -4596,7 +5336,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
       $("manual-doubt-topic").value = "";
       $("manual-doubt-detail").value = "";
-      await openLesson(lid, "chat");
+      const doubtsRes = await api(`/api/lessons/${lid}/doubts`);
+      state.doubts = doubtsRes.doubts || [];
+      if (state.currentLessonDetail?.lesson?.id === lid) {
+        state.currentLessonDetail.doubts = state.doubts;
+      }
+      renderDoubtsList();
       toast("Punto critico aggiunto");
     } catch (err) {
       toast(err.message, "err");
@@ -4618,6 +5363,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   if ($("btn-capture-upload")) $("btn-capture-upload").onclick = submitCaptureUpload;
 
   if ($("btn-open-vault-tools")) $("btn-open-vault-tools").onclick = openVaultToolsView;
+  if ($("btn-open-planner")) {
+    $("btn-open-planner").onclick = () => {
+      if (window.TeoPlanner?.open) window.TeoPlanner.open();
+    };
+  }
+  if (window.TeoPlanner?.init) {
+    window.TeoPlanner.init();
+  }
   if ($("btn-refresh-vault-tools")) $("btn-refresh-vault-tools").onclick = loadVaultToolsData;
   if ($("btn-vt-rebuild")) {
     $("btn-vt-rebuild").onclick = () =>
@@ -4658,7 +5411,15 @@ document.addEventListener("DOMContentLoaded", async () => {
   initQuickSearchAndShortcuts();
   window.addEventListener("hashchange", async () => {
     const route = parseUrlHash();
-    if (!route || !state.courses.some((c) => c.id === route.courseId)) return;
+    if (!route) return;
+    if (route.planner && window.TeoPlanner?.open) {
+      await window.TeoPlanner.open(route.subTab || "calendar", {
+        threadId: route.threadId || null,
+        updateHash: false,
+      });
+      return;
+    }
+    if (!state.courses.some((c) => c.id === route.courseId)) return;
     if (state.currentCourse?.id !== route.courseId) {
       await selectCourse(route.courseId, {
         updateHash: false,

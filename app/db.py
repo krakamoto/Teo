@@ -280,6 +280,123 @@ CREATE TABLE IF NOT EXISTS capture_jobs (
 CREATE INDEX IF NOT EXISTS idx_capture_jobs_status ON capture_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_capture_jobs_course ON capture_jobs(course_id);
 CREATE INDEX IF NOT EXISTS idx_capture_jobs_created ON capture_jobs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS semesters (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    breaks_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedule_rules (
+    id TEXT PRIMARY KEY,
+    semester_id TEXT NOT NULL REFERENCES semesters(id) ON DELETE CASCADE,
+    course_id TEXT DEFAULT NULL REFERENCES courses(id) ON DELETE SET NULL,
+    course_label TEXT NOT NULL DEFAULT '',
+    weekday INTEGER NOT NULL,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    lesson_type TEXT NOT NULL DEFAULT 'lezione',
+    location TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_rules_sem ON schedule_rules(semester_id, weekday, start_time);
+
+CREATE TABLE IF NOT EXISTS schedule_exceptions (
+    id TEXT PRIMARY KEY,
+    semester_id TEXT NOT NULL REFERENCES semesters(id) ON DELETE CASCADE,
+    rule_id TEXT DEFAULT NULL REFERENCES schedule_rules(id) ON DELETE SET NULL,
+    course_id TEXT DEFAULT NULL REFERENCES courses(id) ON DELETE SET NULL,
+    course_label TEXT NOT NULL DEFAULT '',
+    exception_date TEXT NOT NULL,
+    action TEXT NOT NULL DEFAULT 'skip',
+    new_date TEXT NOT NULL DEFAULT '',
+    start_time TEXT NOT NULL DEFAULT '',
+    end_time TEXT NOT NULL DEFAULT '',
+    lesson_type TEXT NOT NULL DEFAULT 'lezione',
+    location TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_exc_sem_date ON schedule_exceptions(semester_id, exception_date);
+
+CREATE TABLE IF NOT EXISTS calendar_exams (
+    id TEXT PRIMARY KEY,
+    semester_id TEXT DEFAULT NULL REFERENCES semesters(id) ON DELETE SET NULL,
+    course_id TEXT DEFAULT NULL REFERENCES courses(id) ON DELETE SET NULL,
+    course_label TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    exam_type TEXT NOT NULL DEFAULT 'scritto',
+    exam_date TEXT NOT NULL,
+    start_time TEXT NOT NULL DEFAULT '',
+    end_time TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pianificato',
+    priority TEXT NOT NULL DEFAULT 'alta',
+    linked_exam_id TEXT DEFAULT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calendar_exams_date ON calendar_exams(exam_date, start_time);
+CREATE INDEX IF NOT EXISTS idx_calendar_exams_course ON calendar_exams(course_id, exam_date);
+
+CREATE TABLE IF NOT EXISTS study_goals (
+    id TEXT PRIMARY KEY,
+    granularity TEXT NOT NULL DEFAULT 'daily',
+    target_date TEXT NOT NULL DEFAULT '',
+    week_start TEXT NOT NULL DEFAULT '',
+    start_time TEXT NOT NULL DEFAULT '',
+    estimated_minutes INTEGER DEFAULT NULL,
+    course_id TEXT DEFAULT NULL REFERENCES courses(id) ON DELETE SET NULL,
+    exam_id TEXT DEFAULT NULL REFERENCES calendar_exams(id) ON DELETE SET NULL,
+    prep_focus TEXT NOT NULL DEFAULT 'generale',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'todo',
+    source TEXT NOT NULL DEFAULT 'manual',
+    plan_batch_id TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_study_goals_date ON study_goals(granularity, target_date, sort_order);
+CREATE INDEX IF NOT EXISTS idx_study_goals_week ON study_goals(week_start, sort_order);
+CREATE INDEX IF NOT EXISTS idx_study_goals_exam ON study_goals(exam_id, status);
+
+CREATE TABLE IF NOT EXISTS planner_threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    focus_course_ids_json TEXT NOT NULL DEFAULT '[]',
+    focus_exam_id TEXT DEFAULT NULL REFERENCES calendar_exams(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_planner_threads_updated ON planner_threads(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS planner_messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES planner_threads(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    proposed_plan_json TEXT DEFAULT NULL,
+    applied_at TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    tokens INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_planner_messages_thread ON planner_messages(thread_id, created_at ASC);
 """
 
 DELETABLE_TABLES = frozenset({
@@ -295,6 +412,13 @@ DELETABLE_TABLES = frozenset({
     "exam_sessions",
     "exam_session_messages",
     "course_exam_profiles",
+    "semesters",
+    "schedule_rules",
+    "schedule_exceptions",
+    "calendar_exams",
+    "study_goals",
+    "planner_threads",
+    "planner_messages",
 })
 
 
@@ -360,6 +484,16 @@ def record_deletion_cascade(
         for row in conn.execute("SELECT id FROM quiz_attempts WHERE quiz_id = ?", (rid,)).fetchall():
             record_deletion(conn, "quiz_attempts", row["id"], ts)
         record_deletion(conn, "quizzes", rid, ts)
+    elif table_name == "semesters":
+        for row in conn.execute("SELECT id FROM schedule_exceptions WHERE semester_id = ?", (rid,)).fetchall():
+            record_deletion(conn, "schedule_exceptions", row["id"], ts)
+        for row in conn.execute("SELECT id FROM schedule_rules WHERE semester_id = ?", (rid,)).fetchall():
+            record_deletion(conn, "schedule_rules", row["id"], ts)
+        record_deletion(conn, "semesters", rid, ts)
+    elif table_name == "planner_threads":
+        for row in conn.execute("SELECT id FROM planner_messages WHERE thread_id = ?", (rid,)).fetchall():
+            record_deletion(conn, "planner_messages", row["id"], ts)
+        record_deletion(conn, "planner_threads", rid, ts)
     else:
         record_deletion(conn, table_name, rid, ts)
 
@@ -757,6 +891,11 @@ def init_db() -> None:
             "quiz_model": current_fast,
             "quiz_ask_model": current_theory,
             "exam_model": current_theory,
+            "planner_model": current_theory,
+            "study_profile_json": (
+                '{"lecture_day_hours":2.5,"free_day_hours":6.0,'
+                '"rest_days":[6],"preferred_slot":"misto","notes":""}'
+            ),
         }
         for key, value in task_model_defaults.items():
             conn.execute(
@@ -863,6 +1002,48 @@ def get_sync_dump_payload(conn: sqlite3.Connection) -> dict[str, Any]:
             dict(r)
             for r in conn.execute(
                 "SELECT * FROM course_exam_profiles ORDER BY course_id ASC"
+            ).fetchall()
+        ],
+        "semesters": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM semesters ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "schedule_rules": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM schedule_rules ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "schedule_exceptions": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM schedule_exceptions ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "calendar_exams": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM calendar_exams ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "study_goals": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM study_goals ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "planner_threads": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM planner_threads ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "planner_messages": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM planner_messages ORDER BY created_at ASC, id ASC"
             ).fetchall()
         ],
         "deletions": [
@@ -1453,6 +1634,405 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                     row.get("obsidian_rel_path", ""),
                     remote_ts,
                     cid,
+                ),
+            )
+
+    # 8g. Semesters (LWW on updated_at)
+    for row in payload.get("semesters") or []:
+        rid = str(row["id"])
+        if ("semesters", rid) in deleted:
+            continue
+        existing = conn.execute("SELECT updated_at FROM semesters WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO semesters
+                   (id, name, start_date, end_date, breaks_json, notes, is_active, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    row["name"],
+                    row["start_date"],
+                    row["end_date"],
+                    row.get("breaks_json", "[]"),
+                    row.get("notes", ""),
+                    int(row.get("is_active", 1)),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE semesters SET
+                   name=?, start_date=?, end_date=?, breaks_json=?, notes=?, is_active=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row["name"],
+                    row["start_date"],
+                    row["end_date"],
+                    row.get("breaks_json", "[]"),
+                    row.get("notes", ""),
+                    int(row.get("is_active", 1)),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    existing_semesters = {r[0] for r in conn.execute("SELECT id FROM semesters").fetchall()}
+
+    # 8h. Schedule rules (LWW on updated_at)
+    for row in payload.get("schedule_rules") or []:
+        rid = str(row["id"])
+        sid = str(row["semester_id"])
+        if ("schedule_rules", rid) in deleted or ("semesters", sid) in deleted or sid not in existing_semesters:
+            continue
+        cid = row.get("course_id")
+        if cid is not None:
+            cid = str(cid)
+            if ("courses", cid) in deleted or cid not in existing_courses:
+                cid = None
+        existing = conn.execute("SELECT updated_at FROM schedule_rules WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO schedule_rules
+                   (id, semester_id, course_id, course_label, weekday, start_time, end_time,
+                    lesson_type, location, color, notes, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    sid,
+                    cid,
+                    row.get("course_label", ""),
+                    int(row["weekday"]),
+                    row["start_time"],
+                    row["end_time"],
+                    row.get("lesson_type", "lezione"),
+                    row.get("location", ""),
+                    row.get("color", ""),
+                    row.get("notes", ""),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE schedule_rules SET
+                   semester_id=?, course_id=?, course_label=?, weekday=?, start_time=?, end_time=?,
+                   lesson_type=?, location=?, color=?, notes=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    sid,
+                    cid,
+                    row.get("course_label", ""),
+                    int(row["weekday"]),
+                    row["start_time"],
+                    row["end_time"],
+                    row.get("lesson_type", "lezione"),
+                    row.get("location", ""),
+                    row.get("color", ""),
+                    row.get("notes", ""),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    existing_rules = {r[0] for r in conn.execute("SELECT id FROM schedule_rules").fetchall()}
+
+    # 8i. Schedule exceptions (LWW on updated_at)
+    for row in payload.get("schedule_exceptions") or []:
+        rid = str(row["id"])
+        sid = str(row["semester_id"])
+        if ("schedule_exceptions", rid) in deleted or ("semesters", sid) in deleted or sid not in existing_semesters:
+            continue
+        rule_id = row.get("rule_id")
+        if rule_id is not None:
+            rule_id = str(rule_id)
+            if ("schedule_rules", rule_id) in deleted or rule_id not in existing_rules:
+                rule_id = None
+        cid = row.get("course_id")
+        if cid is not None:
+            cid = str(cid)
+            if ("courses", cid) in deleted or cid not in existing_courses:
+                cid = None
+        existing = conn.execute("SELECT updated_at FROM schedule_exceptions WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO schedule_exceptions
+                   (id, semester_id, rule_id, course_id, course_label, exception_date, action,
+                    new_date, start_time, end_time, lesson_type, location, notes, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    sid,
+                    rule_id,
+                    cid,
+                    row.get("course_label", ""),
+                    row["exception_date"],
+                    row.get("action", "skip"),
+                    row.get("new_date", ""),
+                    row.get("start_time", ""),
+                    row.get("end_time", ""),
+                    row.get("lesson_type", "lezione"),
+                    row.get("location", ""),
+                    row.get("notes", ""),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE schedule_exceptions SET
+                   semester_id=?, rule_id=?, course_id=?, course_label=?, exception_date=?, action=?,
+                   new_date=?, start_time=?, end_time=?, lesson_type=?, location=?, notes=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    sid,
+                    rule_id,
+                    cid,
+                    row.get("course_label", ""),
+                    row["exception_date"],
+                    row.get("action", "skip"),
+                    row.get("new_date", ""),
+                    row.get("start_time", ""),
+                    row.get("end_time", ""),
+                    row.get("lesson_type", "lezione"),
+                    row.get("location", ""),
+                    row.get("notes", ""),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    # 8j. Calendar exams (LWW on updated_at)
+    for row in payload.get("calendar_exams") or []:
+        rid = str(row["id"])
+        if ("calendar_exams", rid) in deleted:
+            continue
+        sid = row.get("semester_id")
+        if sid is not None:
+            sid = str(sid)
+            if ("semesters", sid) in deleted or sid not in existing_semesters:
+                sid = None
+        cid = row.get("course_id")
+        if cid is not None:
+            cid = str(cid)
+            if ("courses", cid) in deleted or cid not in existing_courses:
+                cid = None
+        linked_id = row.get("linked_exam_id")
+        if linked_id is not None:
+            linked_id = str(linked_id)
+            if ("calendar_exams", linked_id) in deleted:
+                linked_id = None
+        existing = conn.execute("SELECT updated_at FROM calendar_exams WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO calendar_exams
+                   (id, semester_id, course_id, course_label, title, exam_type, exam_date,
+                    start_time, end_time, location, status, priority, linked_exam_id, notes, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    sid,
+                    cid,
+                    row.get("course_label", ""),
+                    row["title"],
+                    row.get("exam_type", "scritto"),
+                    row["exam_date"],
+                    row.get("start_time", ""),
+                    row.get("end_time", ""),
+                    row.get("location", ""),
+                    row.get("status", "pianificato"),
+                    row.get("priority", "alta"),
+                    linked_id,
+                    row.get("notes", ""),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE calendar_exams SET
+                   semester_id=?, course_id=?, course_label=?, title=?, exam_type=?, exam_date=?,
+                   start_time=?, end_time=?, location=?, status=?, priority=?, linked_exam_id=?, notes=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    sid,
+                    cid,
+                    row.get("course_label", ""),
+                    row["title"],
+                    row.get("exam_type", "scritto"),
+                    row["exam_date"],
+                    row.get("start_time", ""),
+                    row.get("end_time", ""),
+                    row.get("location", ""),
+                    row.get("status", "pianificato"),
+                    row.get("priority", "alta"),
+                    linked_id,
+                    row.get("notes", ""),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    existing_exams = {r[0] for r in conn.execute("SELECT id FROM calendar_exams").fetchall()}
+
+    # 8k. Study goals (LWW on updated_at)
+    for row in payload.get("study_goals") or []:
+        rid = str(row["id"])
+        if ("study_goals", rid) in deleted:
+            continue
+        cid = row.get("course_id")
+        if cid is not None:
+            cid = str(cid)
+            if ("courses", cid) in deleted or cid not in existing_courses:
+                cid = None
+        eid = row.get("exam_id")
+        if eid is not None:
+            eid = str(eid)
+            if ("calendar_exams", eid) in deleted or eid not in existing_exams:
+                eid = None
+        existing = conn.execute("SELECT updated_at FROM study_goals WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO study_goals
+                   (id, granularity, target_date, week_start, start_time, estimated_minutes,
+                    course_id, exam_id, prep_focus, title, description, lesson_ids_json,
+                    status, source, plan_batch_id, sort_order, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    row.get("granularity", "daily"),
+                    row.get("target_date", ""),
+                    row.get("week_start", ""),
+                    row.get("start_time", ""),
+                    row.get("estimated_minutes"),
+                    cid,
+                    eid,
+                    row.get("prep_focus", "generale"),
+                    row["title"],
+                    row.get("description", ""),
+                    row.get("lesson_ids_json", "[]"),
+                    row.get("status", "todo"),
+                    row.get("source", "manual"),
+                    row.get("plan_batch_id", ""),
+                    int(row.get("sort_order", 0)),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE study_goals SET
+                   granularity=?, target_date=?, week_start=?, start_time=?, estimated_minutes=?,
+                   course_id=?, exam_id=?, prep_focus=?, title=?, description=?, lesson_ids_json=?,
+                   status=?, source=?, plan_batch_id=?, sort_order=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row.get("granularity", "daily"),
+                    row.get("target_date", ""),
+                    row.get("week_start", ""),
+                    row.get("start_time", ""),
+                    row.get("estimated_minutes"),
+                    cid,
+                    eid,
+                    row.get("prep_focus", "generale"),
+                    row["title"],
+                    row.get("description", ""),
+                    row.get("lesson_ids_json", "[]"),
+                    row.get("status", "todo"),
+                    row.get("source", "manual"),
+                    row.get("plan_batch_id", ""),
+                    int(row.get("sort_order", 0)),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    # 8l. Planner threads (LWW on updated_at)
+    for row in payload.get("planner_threads") or []:
+        rid = str(row["id"])
+        if ("planner_threads", rid) in deleted:
+            continue
+        feid = row.get("focus_exam_id")
+        if feid is not None:
+            feid = str(feid)
+            if ("calendar_exams", feid) in deleted or feid not in existing_exams:
+                feid = None
+        existing = conn.execute("SELECT updated_at FROM planner_threads WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO planner_threads
+                   (id, title, focus_course_ids_json, focus_exam_id, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    rid,
+                    row["title"],
+                    row.get("focus_course_ids_json", "[]"),
+                    feid,
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE planner_threads SET
+                   title=?, focus_course_ids_json=?, focus_exam_id=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row["title"],
+                    row.get("focus_course_ids_json", "[]"),
+                    feid,
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    existing_planner_threads = {r[0] for r in conn.execute("SELECT id FROM planner_threads").fetchall()}
+
+    # 8m. Planner messages (LWW on updated_at)
+    for row in payload.get("planner_messages") or []:
+        rid = str(row["id"])
+        tid = str(row["thread_id"])
+        if ("planner_messages", rid) in deleted or ("planner_threads", tid) in deleted or tid not in existing_planner_threads:
+            continue
+        existing = conn.execute("SELECT updated_at FROM planner_messages WHERE id = ?", (rid,)).fetchone()
+        remote_ts = row.get("updated_at") or row.get("created_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO planner_messages
+                   (id, thread_id, role, content, proposed_plan_json, applied_at, model, tokens, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    tid,
+                    row["role"],
+                    row["content"],
+                    row.get("proposed_plan_json"),
+                    row.get("applied_at", ""),
+                    row.get("model", ""),
+                    int(row.get("tokens", 0)),
+                    row.get("created_at", now_iso()),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE planner_messages SET
+                   content=?, proposed_plan_json=?, applied_at=?, model=?, tokens=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row["content"],
+                    row.get("proposed_plan_json"),
+                    row.get("applied_at", ""),
+                    row.get("model", ""),
+                    int(row.get("tokens", 0)),
+                    remote_ts,
+                    rid,
                 ),
             )
 
