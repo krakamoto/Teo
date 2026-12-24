@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import mimetypes
 import re
 import shutil
@@ -35,6 +36,7 @@ from .db import (
 )
 
 router = APIRouter()
+logger = logging.getLogger("teo.exam")
 
 ALLOWED_EXAM_EXTENSIONS = vision_pipeline.IMAGE_EXTENSIONS | {".pdf"}
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -147,6 +149,7 @@ class ExamSessionGenerateRequest(BaseModel):
     strategy_prefs: list[str] = Field(default_factory=list)
     instructions: str = ""
     model: str = ""
+    async_mode: bool = False
 
 
 class ExamExerciseDraftUpdate(BaseModel):
@@ -247,7 +250,7 @@ def api_exam_overview(
         ).fetchall()
         sessions = []
         for s in sessions_raw:
-            sd = exam_service._session_row_to_dict(s)
+            sd = exam_service.enrich_session_dict(exam_service._session_row_to_dict(s))
             sd["exercise_count"] = len(sd.get("exercises") or [])
             sessions.append(sd)
 
@@ -917,15 +920,11 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                 exam_service._bank_item_row_to_dict(r, allowed_ids=allowed_ids, lesson_map=lesson_map)
                 for r in raw_items
             ]
-            # Prioritize items ready or partial (or adapt_mixed)
-            if src_ids:
-                ref_items = all_bank
-            elif payload.adapt_mixed:
-                ref_items = [it for it in all_bank if it.get("readiness") in ("pronto", "parziale", "da_mappare")]
-                if not ref_items:
-                    ref_items = all_bank[:6]
-            else:
-                ref_items = [it for it in all_bank if it.get("readiness") == "pronto"]
+            ref_items = exam_service.select_reference_items(
+                all_bank,
+                has_explicit_ids=bool(src_ids),
+                adapt_mixed=payload.adapt_mixed,
+            )
 
             priority_lids: list[str] = []
             for it in ref_items:
@@ -956,7 +955,7 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
     ts = now_iso()
     allowed_id_list = [str(l["id"]) for l in allowed]
     src_id_list = [it["id"] for it in ref_items]
-    usage_data: dict[str, Any] = {}
+    has_explicit_ids = bool(payload.source_item_ids)
 
     # Option 1: Verbatim mode (0 tokens) for written selected items
     if payload.use_verbatim and payload.source_item_ids and payload.mode in ("written_single", "written_mock"):
@@ -987,8 +986,8 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                     """INSERT INTO exam_sessions
                        (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
                         source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
-                        strategy_prefs_json, exercises_json, evaluation_json, model, obsidian_rel_path, created_at, updated_at)
-                       VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?, NULL, '', '', ?,?)""",
+                        strategy_prefs_json, exercises_json, evaluation_json, generation_error, model, obsidian_rel_path, created_at, updated_at)
+                       VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?, NULL, '', '', '', ?,?)""",
                     (
                         sid,
                         course_id,
@@ -1007,246 +1006,102 @@ async def api_generate_exam_session(course_id: str, payload: ExamSessionGenerate
                         ts,
                     ),
                 )
-                return exam_service._session_row_to_dict(
-                    conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+                return exam_service.enrich_session_dict(
+                    exam_service._session_row_to_dict(
+                        conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+                    )
                 )
 
         sess = await asyncio.to_thread(_save_verbatim)
         sync_client.schedule_push()
         return {"session": sess, "messages": [], "usage": {}}
 
-    # Option 2: Written generation
-    if payload.mode in ("written_single", "written_mock"):
-        prompt = exam_prompts.build_written_generate_prompt(
-            course_name=course["name"],
-            mode=payload.mode,
-            num_exercises=payload.num_items,
-            difficulty=difficulty,
-            allowed_lessons_context=ctx_bundle["allowed_context"],
-            excluded_lessons=excluded,
-            course_notation=ctx_bundle["filtered_notation"],
-            weak_signals_text=ctx_bundle["weak_text"],
-            reference_items=ref_items,
-            adapt_mixed=payload.adapt_mixed,
-            user_instructions=payload.instructions,
-            target_duration_minutes=eff_duration,
-            auto_num_exercises=(payload.auto_num_items and payload.mode == "written_mock"),
-            exam_profile_text=profile_digest,
-            strategy_prefs=eff_strategy_prefs,
-        )
-        try:
-            data, usage_data = await agy_client.run_prompt_json(
-                prompt=prompt,
-                schema=exam_prompts.WRITTEN_SESSION_SCHEMA,
-                model=model,
-                purpose="esame_scritto_genera",
-                timeout=300.0,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Errore generazione prova scritta: {exc or type(exc).__name__}")
+    gen_kwargs: dict[str, Any] = {
+        "sid": sid,
+        "ts": ts,
+        "course": course,
+        "mode": payload.mode,
+        "requested_title": payload.title,
+        "scope_mode": payload.scope_mode,
+        "allowed_id_list": allowed_id_list,
+        "allowed_ids": allowed_ids,
+        "excluded": excluded,
+        "src_id_list": src_id_list,
+        "has_explicit_ids": has_explicit_ids,
+        "ref_items": ref_items,
+        "ctx_bundle": ctx_bundle,
+        "profile_digest": profile_digest,
+        "model": model,
+        "difficulty": difficulty,
+        "adapt_mixed": payload.adapt_mixed,
+        "prioritize_weak": payload.prioritize_weak,
+        "eff_duration": eff_duration,
+        "eff_strategy_prefs": eff_strategy_prefs,
+        "num_items": payload.num_items,
+        "auto_num_items": payload.auto_num_items,
+        "instructions": payload.instructions,
+    }
 
-        raw_exs = data.get("exercises") if isinstance(data, dict) else None
-        if not isinstance(raw_exs, list) or not raw_exs:
-            raise HTTPException(status_code=500, detail="Il modello non ha generato esercizi validi.")
+    if payload.async_mode:
+        pending_title = payload.title.strip() or exam_service.default_session_title(payload.mode, difficulty)
 
-        exercises = []
-        for idx, ex in enumerate(raw_exs, start=1):
-            if not isinstance(ex, dict):
-                continue
-            stmt = exam_service._materialize_session_svgs(str(ex.get("statement_md") or "").strip(), course_id, sid)
-            sol = exam_service._materialize_session_svgs(str(ex.get("solution_md") or "").strip(), course_id, sid)
-            valid_lids = [str(x) for x in (ex.get("lesson_ids") or []) if str(x) in allowed_ids]
-            try:
-                est_min = int(ex.get("estimated_minutes") or 0)
-            except (TypeError, ValueError):
-                est_min = 0
-            exercises.append(
-                {
-                    "title": str(ex.get("title") or f"Esercizio {idx}").strip(),
-                    "statement_md": stmt,
-                    "points": str(ex.get("points") or "").strip(),
-                    "estimated_minutes": est_min if est_min > 0 else None,
-                    "difficulty": ex.get("difficulty") if ex.get("difficulty") in exam_service.VALID_DIFFICULTIES else difficulty,
-                    "lesson_ids": valid_lids,
-                    "topics": [str(t).strip() for t in (ex.get("topics") or []) if str(t).strip()],
-                    "hints": [str(h).strip() for h in (ex.get("hints") or []) if str(h).strip()][:3],
-                    "solution_md": sol,
-                    "strategy": None,
-                    "user_answer_md": "",
-                    "answer_attachments": [],
-                    "grading": None,
-                    "self_rating": "",
-                }
-            )
-        sess_title = payload.title.strip() or str(data.get("title") or "Esercitazione Scritta").strip()
-
-    # Option 3: Oral cards
-    elif payload.mode == "oral_cards":
-        prompt = exam_prompts.build_oral_cards_prompt(
-            course_name=course["name"],
-            num_cards=payload.num_items,
-            difficulty=difficulty,
-            allowed_lessons_context=ctx_bundle["allowed_context"],
-            excluded_lessons=excluded,
-            course_notation=ctx_bundle["filtered_notation"],
-            weak_signals_text=ctx_bundle["weak_text"],
-            reference_items=ref_items,
-            adapt_mixed=payload.adapt_mixed,
-            user_instructions=payload.instructions,
-            exam_profile_text=profile_digest,
-        )
-        try:
-            data, usage_data = await agy_client.run_prompt_json(
-                prompt=prompt,
-                schema=exam_prompts.ORAL_CARDS_SCHEMA,
-                model=model,
-                purpose="esame_orale_schede",
-                timeout=300.0,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Errore generazione schede orali: {exc or type(exc).__name__}")
-
-        raw_cards = data.get("cards") if isinstance(data, dict) else None
-        if not isinstance(raw_cards, list) or not raw_cards:
-            raise HTTPException(status_code=500, detail="Il modello non ha generato schede orali valide.")
-
-        exercises = []
-        for idx, c in enumerate(raw_cards, start=1):
-            if not isinstance(c, dict):
-                continue
-            valid_lids = [str(x) for x in (c.get("lesson_ids") or []) if str(x) in allowed_ids]
-            exercises.append(
-                {
-                    "title": str(c.get("title") or f"Domanda {idx}").strip(),
-                    "question_md": str(c.get("question_md") or "").strip(),
-                    "key_points": [str(k).strip() for k in (c.get("key_points") or []) if str(k).strip()],
-                    "common_traps": [str(t).strip() for t in (c.get("common_traps") or []) if str(t).strip()],
-                    "model_answer_md": str(c.get("model_answer_md") or "").strip(),
-                    "lesson_ids": valid_lids,
-                    "topics": [str(t).strip() for t in (c.get("topics") or []) if str(t).strip()],
-                    "self_rating": "",
-                }
-            )
-        sess_title = payload.title.strip() or str(data.get("title") or "Allenamento Orale").strip()
-
-    # Option 4: Oral interactive interview (creates session + opening question)
-    else:
-        prompt = exam_prompts.build_oral_interview_turn_prompt(
-            course_name=course["name"],
-            difficulty=difficulty,
-            allowed_lessons_context=ctx_bundle["allowed_context"],
-            excluded_lessons=excluded,
-            course_notation=ctx_bundle["filtered_notation"],
-            weak_signals_text=ctx_bundle["weak_text"],
-            reference_items=ref_items,
-            adapt_mixed=payload.adapt_mixed,
-            history=[],
-            current_user_message="",
-            user_instructions=payload.instructions,
-            exam_profile_text=profile_digest,
-        )
-        opening_text = ""
-        try:
-            async for ev in agy_client.stream_prompt(prompt, model=model, purpose="esame_orale_colloquio"):
-                if ev["type"] == "error":
-                    raise RuntimeError(ev["message"])
-                elif ev["type"] == "done":
-                    opening_text = (ev.get("response") or "").strip()
-                    usage_data = ev.get("usage") or {}
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Errore avvio colloquio orale: {exc or type(exc).__name__}")
-
-        if not opening_text:
-            raise HTTPException(status_code=500, detail="Il docente AI non ha formulato la domanda iniziale.")
-
-        exercises = []
-        sess_title = payload.title.strip() or f"Colloquio Orale ({difficulty})"
-
-        def _save_oral():
+        def _insert_placeholder() -> dict[str, Any]:
             with get_db() as conn:
                 conn.execute(
                     """INSERT INTO exam_sessions
                        (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
                         source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
-                        strategy_prefs_json, exercises_json, evaluation_json, model, obsidian_rel_path, created_at, updated_at)
-                       VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?, NULL, ?, '[]', NULL, ?, '', ?,?)""",
+                        strategy_prefs_json, exercises_json, evaluation_json, generation_error, model, obsidian_rel_path, created_at, updated_at)
+                       VALUES (?,?,?,?, 'generating', ?,?,?,?,?,?,?,?,?, NULL, '', ?, '', ?,?)""",
                     (
                         sid,
                         course_id,
-                        "oral_interview",
-                        sess_title,
+                        payload.mode,
+                        pending_title,
                         payload.scope_mode,
                         json.dumps(allowed_id_list),
                         json.dumps(src_id_list),
                         difficulty,
                         1 if payload.adapt_mixed else 0,
                         1 if payload.prioritize_weak else 0,
+                        eff_duration if payload.mode != "oral_interview" else None,
                         json.dumps(eff_strategy_prefs),
+                        "[]",
                         model,
                         ts,
                         ts,
                     ),
                 )
-                mid_msg = new_id()
-                tot_tok = int(usage_data.get("total_tokens") or 0)
-                conn.execute(
-                    """INSERT INTO exam_session_messages
-                       (id, session_id, exercise_index, role, content, attachments_json, model, tokens, created_at)
-                       VALUES (?, ?, NULL, 'assistant', ?, '[]', ?, ?, ?)""",
-                    (mid_msg, sid, opening_text, model, tot_tok, ts),
-                )
-                s_row = exam_service._session_row_to_dict(
+                return exam_service._session_row_to_dict(
                     conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
                 )
-                msgs = []
-                for r in conn.execute(
-                    "SELECT * FROM exam_session_messages WHERE session_id = ? ORDER BY created_at ASC, id ASC",
-                    (sid,),
-                ).fetchall():
-                    mdict = dict(r)
-                    mdict["attachments"] = json.loads(mdict.pop("attachments_json", "[]") or "[]")
-                    msgs.append(mdict)
-                return s_row, msgs
 
-        sess, msgs = await asyncio.to_thread(_save_oral)
-        sync_client.schedule_push()
-        return {"session": sess, "messages": msgs, "usage": usage_data}
+        placeholder = await asyncio.to_thread(_insert_placeholder)
+        exam_service.start_session_generation_task(**gen_kwargs)
+        return {
+            "session": exam_service.enrich_session_dict(placeholder),
+            "messages": [],
+            "usage": {},
+            "async": True,
+        }
 
-    def _save_written_or_cards():
-        with get_db() as conn:
-            conn.execute(
-                """INSERT INTO exam_sessions
-                   (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
-                    source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
-                    strategy_prefs_json, exercises_json, evaluation_json, model, obsidian_rel_path, created_at, updated_at)
-                   VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?,?,?, '', ?,?)""",
-                (
-                    sid,
-                    course_id,
-                    payload.mode,
-                    sess_title,
-                    payload.scope_mode,
-                    json.dumps(allowed_id_list),
-                    json.dumps(src_id_list),
-                    difficulty,
-                    1 if payload.adapt_mixed else 0,
-                    1 if payload.prioritize_weak else 0,
-                    eff_duration,
-                    json.dumps(eff_strategy_prefs),
-                    json.dumps(exercises, ensure_ascii=False),
-                    None,
-                    model,
-                    ts,
-                    ts,
-                ),
-            )
-            return exam_service._session_row_to_dict(
-                conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
-            )
+    err_prefixes = {
+        "written_single": "Errore generazione prova scritta",
+        "written_mock": "Errore generazione prova scritta",
+        "oral_cards": "Errore generazione schede orali",
+        "oral_interview": "Errore avvio colloquio orale",
+    }
+    try:
+        return await exam_service.execute_session_generation(persist_placeholder=False, **gen_kwargs)
+    except Exception as exc:
+        logger.exception("Errore generazione sessione esame (sync) %s", payload.mode)
+        prefix = err_prefixes.get(payload.mode, "Errore generazione sessione")
+        raise HTTPException(status_code=500, detail=f"{prefix}: {exc or type(exc).__name__}")
 
-    sess = await asyncio.to_thread(_save_written_or_cards)
-    sync_client.schedule_push()
-    return {"session": sess, "messages": [], "usage": usage_data}
+
+@router.post("/api/exam/sessions/{session_id}/cancel")
+async def api_cancel_exam_session(session_id: str):
+    return await exam_service.cancel_session_generation(session_id)
 
 
 @router.get("/api/courses/{course_id}/exam/sessions")
@@ -1259,7 +1114,7 @@ def api_list_exam_sessions(course_id: str):
         ).fetchall()
         sessions = []
         for r in rows:
-            sd = exam_service._session_row_to_dict(r)
+            sd = exam_service.enrich_session_dict(exam_service._session_row_to_dict(r))
             sd["exercise_count"] = len(sd.get("exercises") or [])
             sessions.append(sd)
     return {"sessions": sessions}
@@ -1271,7 +1126,7 @@ def api_get_exam_session(session_id: str):
         row = conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Sessione d'esame non trovata")
-        sess = exam_service._session_row_to_dict(row)
+        sess = exam_service.enrich_session_dict(exam_service._session_row_to_dict(row))
         msgs = [
             dict(r)
             for r in conn.execute(
@@ -1285,18 +1140,29 @@ def api_get_exam_session(session_id: str):
 
 
 @router.delete("/api/exam/sessions/{session_id}")
-def api_delete_exam_session(session_id: str):
-    with get_db() as conn:
-        row = conn.execute("SELECT id, course_id FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Sessione non trovata")
-        course_id = row["course_id"]
-        record_deletion_cascade(conn, "exam_sessions", session_id)
-        conn.execute("DELETE FROM exam_sessions WHERE id = ?", (session_id,))
-    s_dir = exam_service.exam_session_uploads_dir(course_id, session_id).resolve()
-    u_root = config.UPLOADS_DIR.resolve()
-    if s_dir.is_relative_to(u_root) and s_dir.is_dir():
-        shutil.rmtree(s_dir, ignore_errors=True)
+async def api_delete_exam_session(session_id: str):
+    task = exam_service._ACTIVE_GENERATION_TASKS.get(session_id)
+    if task and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+
+    def _delete():
+        with get_db() as conn:
+            row = conn.execute("SELECT id, course_id FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Sessione non trovata")
+            course_id = row["course_id"]
+            record_deletion_cascade(conn, "exam_sessions", session_id)
+            conn.execute("DELETE FROM exam_sessions WHERE id = ?", (session_id,))
+        s_dir = exam_service.exam_session_uploads_dir(course_id, session_id).resolve()
+        u_root = config.UPLOADS_DIR.resolve()
+        if s_dir.is_relative_to(u_root) and s_dir.is_dir():
+            shutil.rmtree(s_dir, ignore_errors=True)
+
+    await asyncio.to_thread(_delete)
     sync_client.schedule_push()
     return {"deleted": True}
 
@@ -1308,6 +1174,8 @@ def api_update_exam_exercise(session_id: str, ex_idx: int, payload: ExamExercise
         if not row:
             raise HTTPException(status_code=404, detail="Sessione non trovata")
         sess = exam_service._session_row_to_dict(row)
+        if sess.get("status") in ("generating", "failed"):
+            raise HTTPException(status_code=400, detail="Sessione non ancora pronta o fallita.")
         exercises = list(sess.get("exercises") or [])
         if ex_idx < 0 or ex_idx >= len(exercises):
             raise HTTPException(status_code=404, detail="Esercizio non trovato nella sessione")
@@ -1345,6 +1213,8 @@ async def api_grade_exam_exercise(
             if not row:
                 raise HTTPException(status_code=404, detail="Sessione non trovata")
             sess = exam_service._session_row_to_dict(row)
+            if sess.get("status") in ("generating", "failed"):
+                raise HTTPException(status_code=400, detail="Sessione non ancora pronta o fallita.")
             exercises = list(sess.get("exercises") or [])
             if ex_idx < 0 or ex_idx >= len(exercises):
                 raise HTTPException(status_code=404, detail="Esercizio non trovato")
@@ -1411,16 +1281,18 @@ async def api_grade_exam_exercise(
             course_notation=ctx["filtered_notation"],
         )
         try:
-            grading, usage = await agy_client.run_prompt_json(
+            grading, usage = await exam_service.call_structured_json(
                 prompt=prompt,
                 schema=exam_prompts.WRITTEN_GRADING_SCHEMA,
                 model=eff_model,
                 cwd=str(prep_dir) if prep_paths else None,
                 add_dirs=[prep_dir] if prep_paths else None,
                 purpose="esame_correzione",
-                timeout=260.0,
+                timeout=360.0,
+                stall_timeout=180.0,
             )
         except Exception as exc:
+            logger.exception("Errore correzione AI sessione %s ex %s", session_id, ex_idx)
             raise HTTPException(status_code=500, detail=f"Errore correzione AI: {exc or type(exc).__name__}")
 
     def _save_grading():
@@ -1456,6 +1328,8 @@ async def api_ask_exam_exercise(session_id: str, ex_idx: int, payload: ExamAskRe
             if not row:
                 raise HTTPException(status_code=404, detail="Sessione non trovata")
             sess = exam_service._session_row_to_dict(row)
+            if sess.get("status") in ("generating", "failed"):
+                raise HTTPException(status_code=400, detail="Sessione non ancora pronta o fallita.")
             exercises = sess.get("exercises") or []
             if ex_idx < 0 or ex_idx >= len(exercises):
                 raise HTTPException(status_code=404, detail="Esercizio non trovato")
@@ -1541,6 +1415,8 @@ async def api_oral_interview_turn(
             if not row:
                 raise HTTPException(status_code=404, detail="Sessione non trovata")
             sess = exam_service._session_row_to_dict(row)
+            if sess.get("status") in ("generating", "failed"):
+                raise HTTPException(status_code=400, detail="Sessione non ancora pronta o fallita.")
             course = _get_course_or_404(conn, sess["course_id"])
             all_lessons = _load_course_lessons(conn, course["id"])
             scope_ids = set(sess.get("scope_lesson_ids") or [])
@@ -1702,6 +1578,8 @@ async def api_evaluate_oral_interview(session_id: str, payload: ExamOralEvaluate
             if not row:
                 raise HTTPException(status_code=404, detail="Sessione non trovata")
             sess = exam_service._session_row_to_dict(row)
+            if sess.get("status") in ("generating", "failed"):
+                raise HTTPException(status_code=400, detail="Sessione non ancora pronta o fallita.")
             course = _get_course_or_404(conn, sess["course_id"])
             all_lessons = _load_course_lessons(conn, course["id"])
             scope_ids = set(sess.get("scope_lesson_ids") or [])
@@ -1727,14 +1605,16 @@ async def api_evaluate_oral_interview(session_id: str, payload: ExamOralEvaluate
         course_notation=ctx["filtered_notation"],
     )
     try:
-        evaluation, usage = await agy_client.run_prompt_json(
+        evaluation, usage = await exam_service.call_structured_json(
             prompt=prompt,
             schema=exam_prompts.ORAL_EVALUATION_SCHEMA,
             model=model,
             purpose="esame_orale_valuta",
-            timeout=240.0,
+            timeout=360.0,
+            stall_timeout=180.0,
         )
     except Exception as exc:
+        logger.exception("Errore valutazione orale sessione %s", session_id)
         raise HTTPException(status_code=500, detail=f"Errore valutazione orale: {exc or type(exc).__name__}")
 
     def _save():
@@ -1873,14 +1753,16 @@ async def api_analyze_exam_profile(course_id: str, payload: ExamProfileAnalyzeRe
         known_durations=known_durs,
     )
     try:
-        profile_obj, usage = await agy_client.run_prompt_json(
+        profile_obj, usage = await exam_service.call_structured_json(
             prompt=prompt,
             schema=exam_prompts.EXAM_PROFILE_SCHEMA,
             model=model,
             purpose="esame_profilo",
-            timeout=300.0,
+            timeout=480.0,
+            stall_timeout=240.0,
         )
     except Exception as exc:
+        logger.exception("Errore analisi profilo esame corso %s", course_id)
         raise HTTPException(status_code=500, detail=f"Errore analisi profilo esame: {exc or type(exc).__name__}")
 
     if not isinstance(profile_obj, dict):
@@ -1986,14 +1868,16 @@ async def api_generate_exam_playbook(course_id: str, payload: ExamPlaybookGenera
         custom_notes=eff_notes,
     )
     try:
-        playbook, usage = await agy_client.run_prompt_json(
+        playbook, usage = await exam_service.call_structured_json(
             prompt=prompt,
             schema=exam_prompts.EXAM_PLAYBOOK_SCHEMA,
             model=model,
             purpose="esame_strategia_corso",
-            timeout=300.0,
+            timeout=480.0,
+            stall_timeout=240.0,
         )
     except Exception as exc:
+        logger.exception("Errore generazione Playbook corso %s", course_id)
         raise HTTPException(status_code=500, detail=f"Errore generazione Playbook: {exc or type(exc).__name__}")
 
     if not isinstance(playbook, dict):
@@ -2085,14 +1969,16 @@ async def api_generate_bank_item_strategy(item_id: str, payload: ExamItemStrateg
         custom_notes=eff_notes,
     )
     try:
-        strategy, usage = await agy_client.run_prompt_json(
+        strategy, usage = await exam_service.call_structured_json(
             prompt=prompt,
             schema=exam_prompts.EXERCISE_STRATEGY_SCHEMA,
             model=model,
             purpose="esame_strategia_esercizio",
-            timeout=260.0,
+            timeout=360.0,
+            stall_timeout=180.0,
         )
     except Exception as exc:
+        logger.exception("Errore strategia esercizio banca %s", item_id)
         raise HTTPException(status_code=500, detail=f"Errore strategia esercizio: {exc or type(exc).__name__}")
 
     if not isinstance(strategy, dict):
@@ -2135,6 +2021,8 @@ async def api_generate_session_exercise_strategy(
             if not row:
                 raise HTTPException(status_code=404, detail="Sessione non trovata")
             sess = exam_service._session_row_to_dict(row)
+            if sess.get("status") in ("generating", "failed"):
+                raise HTTPException(status_code=400, detail="Sessione non ancora pronta o fallita.")
             exercises = sess.get("exercises") or []
             if ex_idx < 0 or ex_idx >= len(exercises):
                 raise HTTPException(status_code=404, detail="Esercizio non trovato")
@@ -2180,14 +2068,16 @@ async def api_generate_session_exercise_strategy(
         custom_notes=eff_notes,
     )
     try:
-        strategy, usage = await agy_client.run_prompt_json(
+        strategy, usage = await exam_service.call_structured_json(
             prompt=prompt,
             schema=exam_prompts.EXERCISE_STRATEGY_SCHEMA,
             model=model,
             purpose="esame_strategia_esercizio",
-            timeout=260.0,
+            timeout=360.0,
+            stall_timeout=180.0,
         )
     except Exception as exc:
+        logger.exception("Errore strategia esercizio sessione %s ex %s", session_id, ex_idx)
         raise HTTPException(status_code=500, detail=f"Errore strategia esercizio: {exc or type(exc).__name__}")
 
     if not isinstance(strategy, dict):

@@ -141,6 +141,7 @@ function startJob(key, label, options = {}) {
     detail: "",
     statusHtml: "",
     onTick: typeof options.onTick === "function" ? options.onTick : null,
+    onCancel: typeof options.onCancel === "function" ? options.onCancel : null,
   });
   renderActiveJobsPill();
   ensureActiveJobsTicker();
@@ -156,6 +157,11 @@ function endJob(key) {
 function cancelJob(key) {
   const job = state.activeJobs.get(key);
   if (job) {
+    if (typeof job.onCancel === "function") {
+      try {
+        job.onCancel();
+      } catch {}
+    }
     job.controller.abort();
     state.activeJobs.delete(key);
     renderActiveJobsPill();

@@ -184,6 +184,7 @@ CREATE TABLE IF NOT EXISTS exam_sessions (
     strategy_prefs_json TEXT NOT NULL DEFAULT '[]',
     exercises_json TEXT NOT NULL DEFAULT '[]',
     evaluation_json TEXT DEFAULT NULL,
+    generation_error TEXT NOT NULL DEFAULT '',
     model TEXT DEFAULT '',
     obsidian_rel_path TEXT DEFAULT '',
     created_at TEXT NOT NULL,
@@ -660,6 +661,8 @@ def _ensure_exam_v2_columns(conn: sqlite3.Connection) -> None:
     sess_cols = {row["name"] for row in conn.execute("PRAGMA table_info(exam_sessions)").fetchall()}
     if sess_cols and "strategy_prefs_json" not in sess_cols:
         conn.execute("ALTER TABLE exam_sessions ADD COLUMN strategy_prefs_json TEXT NOT NULL DEFAULT '[]'")
+    if sess_cols and "generation_error" not in sess_cols:
+        conn.execute("ALTER TABLE exam_sessions ADD COLUMN generation_error TEXT NOT NULL DEFAULT ''")
 
     conn.execute(
         """
@@ -1325,8 +1328,8 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                 """INSERT OR IGNORE INTO exam_sessions
                    (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
                     source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
-                    strategy_prefs_json, exercises_json, evaluation_json, model, obsidian_rel_path, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    strategy_prefs_json, exercises_json, evaluation_json, generation_error, model, obsidian_rel_path, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rid,
                     cid,
@@ -1343,6 +1346,7 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                     row.get("strategy_prefs_json", "[]"),
                     row.get("exercises_json", "[]"),
                     row.get("evaluation_json"),
+                    row.get("generation_error", ""),
                     row.get("model", ""),
                     row.get("obsidian_rel_path", ""),
                     row.get("created_at", now_iso()),
@@ -1352,7 +1356,7 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
         elif remote_ts > (existing["updated_at"] or ""):
             conn.execute(
                 """UPDATE exam_sessions SET
-                   title=?, status=?, strategy_prefs_json=?, exercises_json=?, evaluation_json=?, obsidian_rel_path=?, updated_at=?
+                   title=?, status=?, strategy_prefs_json=?, exercises_json=?, evaluation_json=?, generation_error=?, obsidian_rel_path=?, updated_at=?
                    WHERE id=?""",
                 (
                     row["title"],
@@ -1360,6 +1364,7 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                     row.get("strategy_prefs_json", "[]"),
                     row.get("exercises_json", "[]"),
                     row.get("evaluation_json"),
+                    row.get("generation_error", ""),
                     row.get("obsidian_rel_path", ""),
                     remote_ts,
                     rid,

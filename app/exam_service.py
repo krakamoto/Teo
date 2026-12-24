@@ -8,9 +8,10 @@ import re
 import shutil
 import statistics
 import tempfile
+import time
 import weakref
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from . import (
     agy_client,
@@ -29,6 +30,8 @@ from .db import get_db, get_setting, new_id, now_iso, record_deletion, record_de
 logger = logging.getLogger("teo.exam")
 
 _ACTIVE_EXTRACTION_TASKS: dict[str, asyncio.Task] = {}
+_ACTIVE_GENERATION_TASKS: dict[str, asyncio.Task] = {}
+_GENERATION_PROGRESS: dict[str, dict[str, Any]] = {}
 _EXTRACTION_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     weakref.WeakKeyDictionary()
 )
@@ -417,6 +420,7 @@ def _session_row_to_dict(row: Any) -> dict[str, Any]:
     d = dict(row)
     d["adapt_mixed"] = bool(d.get("adapt_mixed", 1))
     d["prioritize_weak"] = bool(d.get("prioritize_weak", 1))
+    d["generation_error"] = d.get("generation_error") or ""
     d["scope_lesson_ids"] = json.loads(d.pop("scope_lesson_ids_json", "[]") or "[]")
     d["source_item_ids"] = json.loads(d.pop("source_item_ids_json", "[]") or "[]")
     d["strategy_prefs"] = json.loads(d.pop("strategy_prefs_json", "[]") or "[]")
@@ -424,6 +428,138 @@ def _session_row_to_dict(row: Any) -> dict[str, Any]:
     eval_raw = d.pop("evaluation_json", None)
     d["evaluation"] = json.loads(eval_raw) if eval_raw else None
     return d
+
+
+def get_generation_progress(session_id: str) -> dict[str, Any] | None:
+    """Return live generation progress metadata for an active session, if running."""
+    cur = _GENERATION_PROGRESS.get(str(session_id))
+    if not cur:
+        return None
+    started_at = cur.get("started_at")
+    elapsed = (
+        round(max(0.0, time.monotonic() - float(started_at)), 1)
+        if started_at is not None
+        else float(cur.get("elapsed_seconds") or 0.0)
+    )
+    return {
+        "phase": cur.get("phase") or "starting",
+        "elapsed_seconds": elapsed,
+        "thinking_tokens": int(cur.get("thinking_tokens") or 0),
+        "chars": int(cur.get("chars") or 0),
+    }
+
+
+def enrich_session_dict(sess: dict[str, Any]) -> dict[str, Any]:
+    """Attach live in-memory generation progress to a serialized exam session when generating."""
+    if sess.get("status") == "generating":
+        sess["generation_progress"] = get_generation_progress(str(sess["id"]))
+    else:
+        sess["generation_progress"] = None
+    return sess
+
+
+def default_session_title(mode: str, difficulty: str = "esame") -> str:
+    if mode == "written_mock":
+        return "Simulazione Prova Scritta"
+    if mode == "written_single":
+        return "Esercitazione Scritta"
+    if mode == "oral_cards":
+        return "Allenamento Orale"
+    if mode == "oral_interview":
+        return f"Colloquio Orale ({difficulty})"
+    return "Sessione d'Esame"
+
+
+def select_reference_items(
+    all_bank: list[dict[str, Any]],
+    *,
+    has_explicit_ids: bool,
+    adapt_mixed: bool,
+) -> list[dict[str, Any]]:
+    """Filter and rank archive items so fully covered / high-coverage items come first."""
+    if has_explicit_ids:
+        return all_bank
+    if adapt_mixed:
+        candidates = [
+            it
+            for it in all_bank
+            if it.get("readiness") in ("pronto", "parziale", "da_mappare")
+        ]
+        if not candidates:
+            candidates = all_bank[:6]
+    else:
+        candidates = [it for it in all_bank if it.get("readiness") == "pronto"]
+
+    rank_map = {"pronto": 0, "da_mappare": 1, "parziale": 2, "futuro": 3}
+
+    def _sort_key(it: dict[str, Any]) -> tuple[int, float, int]:
+        readiness = str(it.get("readiness") or "da_mappare")
+        total = int(it.get("total_mapped") or 0)
+        covered = int(it.get("covered_count") or 0)
+        ratio = (covered / total) if total > 0 else 0.0
+        return (rank_map.get(readiness, 4), -ratio, -covered)
+
+    return sorted(candidates, key=_sort_key)
+
+
+async def call_structured_json(
+    prompt: str,
+    schema: dict[str, Any],
+    model: str,
+    *,
+    cwd: str | None = None,
+    purpose: str = "",
+    add_dirs: Sequence[Path | str] | None = None,
+    timeout: float = 600.0,
+    stall_timeout: float = 240.0,
+    on_progress: Callable[[dict[str, Any]], Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Execute structured JSON prompt via stream-json (honoring patched run_prompt_json in tests)."""
+    if agy_client.run_prompt_json is not agy_client._DEFAULT_RUN_PROMPT_JSON:
+        return await agy_client.run_prompt_json(
+            prompt=prompt,
+            schema=schema,
+            model=model,
+            cwd=cwd,
+            purpose=purpose,
+            add_dirs=add_dirs,
+            timeout=timeout,
+        )
+    return await agy_client.run_prompt_json_streaming(
+        prompt=prompt,
+        schema=schema,
+        model=model,
+        cwd=cwd,
+        purpose=purpose,
+        add_dirs=add_dirs,
+        timeout=timeout,
+        stall_timeout=stall_timeout,
+        on_progress=on_progress,
+    )
+
+
+def recover_interrupted_sessions() -> int:
+    """Mark any local 'generating' sessions orphaned by a server restart as failed."""
+    ts = now_iso()
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id FROM exam_sessions WHERE status = 'generating'"
+        ).fetchall()
+        if not rows:
+            return 0
+        active_ids = {sid for sid, t in _ACTIVE_GENERATION_TASKS.items() if not t.done()}
+        recovered = 0
+        for r in rows:
+            sid = str(r["id"])
+            if sid in active_ids:
+                continue
+            conn.execute(
+                "UPDATE exam_sessions SET status = 'failed', generation_error = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'generating'",
+                ("Generazione interrotta dal riavvio del server. Puoi riprovare.", ts, sid),
+            )
+            recovered += 1
+        return recovered
 
 
 def _materialize_session_svgs(
@@ -812,6 +948,365 @@ def start_material_extraction(material_id: str) -> None:
     task.add_done_callback(lambda _t: _ACTIVE_EXTRACTION_TASKS.pop(material_id, None))
 
 
+async def execute_session_generation(
+    *,
+    sid: str,
+    ts: str,
+    course: dict[str, Any],
+    mode: str,
+    requested_title: str,
+    scope_mode: str,
+    allowed_id_list: list[str],
+    allowed_ids: set[str],
+    excluded: list[dict[str, Any]],
+    src_id_list: list[str],
+    has_explicit_ids: bool,
+    ref_items: list[dict[str, Any]],
+    ctx_bundle: dict[str, Any],
+    profile_digest: str,
+    model: str,
+    difficulty: str,
+    adapt_mixed: bool,
+    prioritize_weak: bool,
+    eff_duration: int | None,
+    eff_strategy_prefs: list[str],
+    num_items: int,
+    auto_num_items: bool,
+    instructions: str,
+    persist_placeholder: bool = False,
+) -> dict[str, Any]:
+    """Generate exercises/cards/opening turn for an exam session (sync or background)."""
+    course_id = str(course["id"])
+    _GENERATION_PROGRESS[sid] = {
+        "phase": "starting",
+        "elapsed_seconds": 0.0,
+        "thinking_tokens": 0,
+        "chars": 0,
+        "started_at": time.monotonic(),
+    }
+
+    def _on_progress(ev: dict[str, Any]) -> None:
+        cur = _GENERATION_PROGRESS.get(sid)
+        if cur is None:
+            return
+        if ev.get("phase"):
+            cur["phase"] = ev["phase"]
+        if "thinking_tokens" in ev:
+            cur["thinking_tokens"] = int(ev["thinking_tokens"] or 0)
+        if "chars" in ev:
+            cur["chars"] = int(ev["chars"] or 0)
+        if "elapsed_seconds" in ev:
+            cur["elapsed_seconds"] = float(ev["elapsed_seconds"] or 0.0)
+
+    usage_data: dict[str, Any] = {}
+    exercises: list[dict[str, Any]] = []
+    opening_text = ""
+
+    try:
+        if mode in ("written_single", "written_mock"):
+            prompt = exam_prompts.build_written_generate_prompt(
+                course_name=course["name"],
+                mode=mode,
+                num_exercises=num_items,
+                difficulty=difficulty,
+                allowed_lessons_context=ctx_bundle["allowed_context"],
+                excluded_lessons=excluded,
+                course_notation=ctx_bundle["filtered_notation"],
+                weak_signals_text=ctx_bundle["weak_text"],
+                reference_items=ref_items,
+                adapt_mixed=adapt_mixed,
+                user_instructions=instructions,
+                target_duration_minutes=eff_duration,
+                auto_num_exercises=(auto_num_items and mode == "written_mock"),
+                exam_profile_text=profile_digest,
+                strategy_prefs=eff_strategy_prefs,
+                user_selected_items=has_explicit_ids,
+            )
+            data, usage_data = await call_structured_json(
+                prompt=prompt,
+                schema=exam_prompts.WRITTEN_SESSION_SCHEMA,
+                model=model,
+                purpose="esame_scritto_genera",
+                timeout=600.0,
+                stall_timeout=240.0,
+                on_progress=_on_progress,
+            )
+            raw_exs = data.get("exercises") if isinstance(data, dict) else None
+            if not isinstance(raw_exs, list) or not raw_exs:
+                raise ValueError("Il modello non ha generato esercizi validi.")
+
+            if sid in _GENERATION_PROGRESS:
+                _GENERATION_PROGRESS[sid]["phase"] = "saving"
+
+            for idx, ex in enumerate(raw_exs, start=1):
+                if not isinstance(ex, dict):
+                    continue
+                stmt = await asyncio.to_thread(
+                    _materialize_session_svgs,
+                    str(ex.get("statement_md") or "").strip(),
+                    course_id,
+                    sid,
+                )
+                sol = await asyncio.to_thread(
+                    _materialize_session_svgs,
+                    str(ex.get("solution_md") or "").strip(),
+                    course_id,
+                    sid,
+                )
+                valid_lids = [str(x) for x in (ex.get("lesson_ids") or []) if str(x) in allowed_ids]
+                try:
+                    est_min = int(ex.get("estimated_minutes") or 0)
+                except (TypeError, ValueError):
+                    est_min = 0
+                exercises.append(
+                    {
+                        "title": str(ex.get("title") or f"Esercizio {idx}").strip(),
+                        "statement_md": stmt,
+                        "points": str(ex.get("points") or "").strip(),
+                        "estimated_minutes": est_min if est_min > 0 else None,
+                        "difficulty": ex.get("difficulty") if ex.get("difficulty") in VALID_DIFFICULTIES else difficulty,
+                        "lesson_ids": valid_lids,
+                        "topics": [str(t).strip() for t in (ex.get("topics") or []) if str(t).strip()],
+                        "hints": [str(h).strip() for h in (ex.get("hints") or []) if str(h).strip()][:3],
+                        "solution_md": sol,
+                        "strategy": None,
+                        "user_answer_md": "",
+                        "answer_attachments": [],
+                        "grading": None,
+                        "self_rating": "",
+                    }
+                )
+            sess_title = requested_title.strip() or str(data.get("title") or "Esercitazione Scritta").strip()
+
+        elif mode == "oral_cards":
+            prompt = exam_prompts.build_oral_cards_prompt(
+                course_name=course["name"],
+                num_cards=num_items,
+                difficulty=difficulty,
+                allowed_lessons_context=ctx_bundle["allowed_context"],
+                excluded_lessons=excluded,
+                course_notation=ctx_bundle["filtered_notation"],
+                weak_signals_text=ctx_bundle["weak_text"],
+                reference_items=ref_items,
+                adapt_mixed=adapt_mixed,
+                user_instructions=instructions,
+                exam_profile_text=profile_digest,
+                user_selected_items=has_explicit_ids,
+            )
+            data, usage_data = await call_structured_json(
+                prompt=prompt,
+                schema=exam_prompts.ORAL_CARDS_SCHEMA,
+                model=model,
+                purpose="esame_orale_schede",
+                timeout=600.0,
+                stall_timeout=240.0,
+                on_progress=_on_progress,
+            )
+            raw_cards = data.get("cards") if isinstance(data, dict) else None
+            if not isinstance(raw_cards, list) or not raw_cards:
+                raise ValueError("Il modello non ha generato schede orali valide.")
+
+            if sid in _GENERATION_PROGRESS:
+                _GENERATION_PROGRESS[sid]["phase"] = "saving"
+
+            for idx, c in enumerate(raw_cards, start=1):
+                if not isinstance(c, dict):
+                    continue
+                valid_lids = [str(x) for x in (c.get("lesson_ids") or []) if str(x) in allowed_ids]
+                exercises.append(
+                    {
+                        "title": str(c.get("title") or f"Domanda {idx}").strip(),
+                        "question_md": str(c.get("question_md") or "").strip(),
+                        "key_points": [str(k).strip() for k in (c.get("key_points") or []) if str(k).strip()],
+                        "common_traps": [str(t).strip() for t in (c.get("common_traps") or []) if str(t).strip()],
+                        "model_answer_md": str(c.get("model_answer_md") or "").strip(),
+                        "lesson_ids": valid_lids,
+                        "topics": [str(t).strip() for t in (c.get("topics") or []) if str(t).strip()],
+                        "self_rating": "",
+                    }
+                )
+            sess_title = requested_title.strip() or str(data.get("title") or "Allenamento Orale").strip()
+
+        else:
+            prompt = exam_prompts.build_oral_interview_turn_prompt(
+                course_name=course["name"],
+                difficulty=difficulty,
+                allowed_lessons_context=ctx_bundle["allowed_context"],
+                excluded_lessons=excluded,
+                course_notation=ctx_bundle["filtered_notation"],
+                weak_signals_text=ctx_bundle["weak_text"],
+                reference_items=ref_items,
+                adapt_mixed=adapt_mixed,
+                history=[],
+                current_user_message="",
+                user_instructions=instructions,
+                exam_profile_text=profile_digest,
+            )
+            async for ev in agy_client.stream_prompt(
+                prompt,
+                model=model,
+                purpose="esame_orale_colloquio",
+                timeout=600.0,
+                stall_timeout=240.0,
+            ):
+                if ev["type"] in ("progress", "heartbeat"):
+                    _on_progress(ev)
+                elif ev["type"] == "delta":
+                    cur = _GENERATION_PROGRESS.get(sid)
+                    if cur is not None:
+                        cur["phase"] = "writing"
+                        cur["chars"] = int(cur.get("chars") or 0) + len(ev.get("text") or "")
+                elif ev["type"] == "error":
+                    msg = ev.get("message") or "Errore avvio colloquio orale."
+                    if ev.get("error_kind") in ("timeout", "stall_timeout"):
+                        raise asyncio.TimeoutError(msg)
+                    raise RuntimeError(msg)
+                elif ev["type"] == "done":
+                    opening_text = (ev.get("response") or "").strip()
+                    usage_data = ev.get("usage") or {}
+
+            if not opening_text:
+                raise ValueError("Il docente AI non ha formulato la domanda iniziale.")
+            sess_title = requested_title.strip() or f"Colloquio Orale ({difficulty})"
+
+        def _persist_ready() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            done_ts = now_iso()
+            with get_db() as conn:
+                if persist_placeholder:
+                    cur_row = conn.execute("SELECT id FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+                    if not cur_row:
+                        raise LookupError("Sessione rimossa prima del salvataggio.")
+                    conn.execute(
+                        """UPDATE exam_sessions
+                           SET title = ?, status = 'in_corso', exercises_json = ?, generation_error = '', updated_at = ?
+                           WHERE id = ?""",
+                        (sess_title, json.dumps(exercises, ensure_ascii=False), done_ts, sid),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO exam_sessions
+                           (id, course_id, mode, title, status, scope_mode, scope_lesson_ids_json,
+                            source_item_ids_json, difficulty, adapt_mixed, prioritize_weak, timer_minutes,
+                            strategy_prefs_json, exercises_json, evaluation_json, generation_error, model, obsidian_rel_path, created_at, updated_at)
+                           VALUES (?,?,?,?, 'in_corso', ?,?,?,?,?,?,?,?,?,?, '', ?, '', ?,?)""",
+                        (
+                            sid,
+                            course_id,
+                            mode,
+                            sess_title,
+                            scope_mode,
+                            json.dumps(allowed_id_list),
+                            json.dumps(src_id_list),
+                            difficulty,
+                            1 if adapt_mixed else 0,
+                            1 if prioritize_weak else 0,
+                            eff_duration if mode != "oral_interview" else None,
+                            json.dumps(eff_strategy_prefs),
+                            json.dumps(exercises, ensure_ascii=False),
+                            None,
+                            model,
+                            ts,
+                            ts,
+                        ),
+                    )
+
+                msgs: list[dict[str, Any]] = []
+                if mode == "oral_interview":
+                    mid_msg = new_id()
+                    tot_tok = int(usage_data.get("total_tokens") or 0)
+                    conn.execute(
+                        """INSERT INTO exam_session_messages
+                           (id, session_id, exercise_index, role, content, attachments_json, model, tokens, created_at)
+                           VALUES (?, ?, NULL, 'assistant', ?, '[]', ?, ?, ?)""",
+                        (mid_msg, sid, opening_text, model, tot_tok, done_ts),
+                    )
+                    for r in conn.execute(
+                        "SELECT * FROM exam_session_messages WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+                        (sid,),
+                    ).fetchall():
+                        mdict = dict(r)
+                        mdict["attachments"] = json.loads(mdict.pop("attachments_json", "[]") or "[]")
+                        msgs.append(mdict)
+
+                s_row = _session_row_to_dict(
+                    conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (sid,)).fetchone()
+                )
+                return s_row, msgs
+
+        sess, msgs = await asyncio.to_thread(_persist_ready)
+        sync_client.schedule_push()
+        return {"session": enrich_session_dict(sess), "messages": msgs, "usage": usage_data}
+    except asyncio.CancelledError:
+        logger.info("Generazione sessione esame %s (%s) annullata", sid, mode)
+        raise
+    except Exception as exc:
+        logger.exception("Errore generazione sessione esame %s (%s)", sid, mode)
+        if persist_placeholder:
+            err_msg = (str(exc).strip() or type(exc).__name__)[:600]
+
+            def _mark_failed() -> None:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE exam_sessions SET status = 'failed', generation_error = ?, updated_at = ? "
+                        "WHERE id = ? AND status = 'generating'",
+                        (err_msg, now_iso(), sid),
+                    )
+
+            await asyncio.to_thread(_mark_failed)
+            sync_client.schedule_push()
+            return {"session": None, "messages": [], "usage": {}, "error": err_msg}
+        raise
+    finally:
+        _GENERATION_PROGRESS.pop(sid, None)
+
+
+def start_session_generation_task(*, sid: str, **kwargs: Any) -> asyncio.Task:
+    """Spawn background generation task for an already-persisted 'generating' session."""
+    prev = _ACTIVE_GENERATION_TASKS.get(sid)
+    if prev and not prev.done():
+        return prev
+    task = asyncio.create_task(execute_session_generation(sid=sid, persist_placeholder=True, **kwargs))
+    _ACTIVE_GENERATION_TASKS[sid] = task
+    task.add_done_callback(lambda _t: _ACTIVE_GENERATION_TASKS.pop(sid, None))
+    return task
+
+
+async def cancel_session_generation(session_id: str) -> dict[str, Any]:
+    """Cancel an in-flight background exam session generation and remove the placeholder if unfinished."""
+    task = _ACTIVE_GENERATION_TASKS.get(session_id)
+    if task and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+
+    def _cleanup_db() -> dict[str, Any]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
+            if not row:
+                return {"cancelled": True, "deleted": True, "session": None}
+            if row["status"] != "generating":
+                return {
+                    "cancelled": False,
+                    "deleted": False,
+                    "session": enrich_session_dict(_session_row_to_dict(row)),
+                }
+            course_id = row["course_id"]
+            record_deletion_cascade(conn, "exam_sessions", session_id)
+            conn.execute("DELETE FROM exam_sessions WHERE id = ?", (session_id,))
+        s_dir = exam_session_uploads_dir(course_id, session_id).resolve()
+        u_root = config.UPLOADS_DIR.resolve()
+        if s_dir.is_relative_to(u_root) and s_dir.is_dir():
+            shutil.rmtree(s_dir, ignore_errors=True)
+        return {"cancelled": True, "deleted": True, "session": None}
+
+    res = await asyncio.to_thread(_cleanup_db)
+    if res["deleted"]:
+        sync_client.schedule_push()
+    return res
+
+
 def _format_session_markdown_for_obsidian(
     course: dict[str, Any],
     session: dict[str, Any],
@@ -889,6 +1384,10 @@ def export_session_to_obsidian(conn, session_id: str) -> dict[str, Any]:
     if not srow:
         raise LookupError("Sessione d'esame non trovata.")
     session = _session_row_to_dict(srow)
+    if session.get("status") == "generating":
+        raise ValueError("Attendi il completamento della generazione prima di esportare.")
+    if session.get("status") == "failed":
+        raise ValueError("Impossibile esportare una sessione fallita.")
     crow = conn.execute("SELECT * FROM courses WHERE id = ?", (session["course_id"],)).fetchone()
     if not crow:
         raise LookupError("Corso non trovato.")

@@ -46,6 +46,8 @@
     oralPendingAttachments: [],
     oralStreamingText: "",
     oralStreamingActive: false,
+    lastGenerationError: null,
+    sessionWatchers: new Map(), // sessionId -> { timerId, courseId, inFlight, cancelling }
   };
 
   function _root() {
@@ -82,6 +84,200 @@
     if (mode === "oral_interview") return "Colloquio Orale";
     if (mode === "oral_cards") return "Schede Orale";
     return mode || "Esame";
+  }
+
+  function _formatPhaseLabel(phase) {
+    if (phase === "starting") return "Avvio generazione...";
+    if (phase === "thinking") return "Ragionamento AI in corso";
+    if (phase === "working") return "Elaborazione";
+    if (phase === "writing") return "Scrittura esercizi";
+    if (phase === "saving") return "Salvataggio sessione";
+    return "Generazione in corso";
+  }
+
+  function _fmtCount(n) {
+    if (typeof formatCompactCount === "function") return formatCompactCount(n);
+    const v = Math.max(0, Number(n) || 0);
+    return v < 1000 ? String(Math.round(v)) : `${(v / 1000).toFixed(1)}k`;
+  }
+
+  function _fmtElapsed(sec) {
+    if (typeof formatElapsedIt === "function") return formatElapsedIt(sec);
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+  }
+
+  function _formatProgressSummary(sess) {
+    const p = sess?.generation_progress;
+    if (!p) return "Elaborazione in background...";
+    const parts = [_formatPhaseLabel(p.phase)];
+    if (p.thinking_tokens > 0) parts.push(`${_fmtCount(p.thinking_tokens)} token pensiero`);
+    if (p.chars > 0) parts.push(`${_fmtCount(p.chars)} car.`);
+    return parts.join(" · ");
+  }
+
+  function _formatProgressMetrics(sess) {
+    const p = sess?.generation_progress;
+    if (!p) return "In attesa di aggiornamenti dallo stream AI...";
+    const bits = [];
+    if (p.elapsed_seconds > 0) bits.push(`Tempo trascorso: ${_fmtElapsed(p.elapsed_seconds)}`);
+    if (p.thinking_tokens > 0) bits.push(`Pensiero: ${_fmtCount(p.thinking_tokens)} token`);
+    if (p.chars > 0) bits.push(`Testo: ${_fmtCount(p.chars)} car.`);
+    return bits.length > 0 ? bits.join(" · ") : "Inizializzazione modello...";
+  }
+
+  function _stopSessionWatcher(sessionId) {
+    const w = examState.sessionWatchers.get(sessionId);
+    if (!w) return;
+    if (w.timerId !== null) clearTimeout(w.timerId);
+    examState.sessionWatchers.delete(sessionId);
+  }
+
+  function _updateLiveProgressDom(sess) {
+    const phaseEl = document.getElementById("exam-gen-live-phase");
+    const metricsEl = document.getElementById("exam-gen-live-metrics");
+    if (!phaseEl && !metricsEl) return false;
+    const p = sess?.generation_progress;
+    if (phaseEl) phaseEl.textContent = p ? _formatPhaseLabel(p.phase) : "Generazione in background...";
+    if (metricsEl) metricsEl.textContent = _formatProgressMetrics(sess);
+    return true;
+  }
+
+  async function _cancelGeneratingSession(sessionId, { showToast = true } = {}) {
+    const w = examState.sessionWatchers.get(sessionId);
+    if (w) w.cancelling = true;
+    _stopSessionWatcher(sessionId);
+    endJob(`exam-gen:${sessionId}`);
+    try {
+      const res = await api(`/api/exam/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+        method: "POST",
+      });
+      if (res.deleted) {
+        if (examState.activeSession?.id === sessionId) {
+          examState.activeSession = null;
+          examState.activeMessages = [];
+          examState.subview = "generator";
+        }
+        if (showToast) toast("Generazione annullata.");
+      } else if (res.session) {
+        if (examState.activeSession?.id === sessionId) {
+          examState.activeSession = res.session;
+        }
+        if (showToast) toast("La sessione era già stata completata.");
+      }
+      await refreshOverview({ silent: true });
+      renderWorkspace();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  function _ensureSessionWatcher(sess) {
+    if (!sess || sess.status !== "generating") return;
+    const sid = sess.id;
+    const jobKey = `exam-gen:${sid}`;
+    if (!state.activeJobs.has(jobKey)) {
+      startJob(jobKey, `Esame: ${_modeLabel(sess.mode)}`, {
+        onCancel: () => {
+          _cancelGeneratingSession(sid, { showToast: false });
+        },
+      });
+    }
+    setJobProgress(jobKey, { detail: _formatProgressSummary(sess) });
+
+    if (examState.sessionWatchers.has(sid)) return;
+    const watcher = { timerId: null, courseId: sess.course_id, inFlight: false, cancelling: false };
+    examState.sessionWatchers.set(sid, watcher);
+
+    const pollOnce = async () => {
+      const curWatcher = examState.sessionWatchers.get(sid);
+      if (!curWatcher || curWatcher.cancelling) return;
+      if (curWatcher.inFlight) {
+        curWatcher.timerId = setTimeout(pollOnce, 1800);
+        return;
+      }
+      curWatcher.inFlight = true;
+      try {
+        const res = await fetch(`/api/exam/sessions/${encodeURIComponent(sid)}`, { cache: "no-store" });
+        if (!examState.sessionWatchers.has(sid) || curWatcher.cancelling) return;
+        if (res.status === 404) {
+          _stopSessionWatcher(sid);
+          endJob(jobKey);
+          return;
+        }
+        if (!res.ok) {
+          curWatcher.timerId = setTimeout(pollOnce, 2500);
+          return;
+        }
+        const data = await res.json();
+        const latest = data.session;
+        if (!latest || curWatcher.cancelling || !examState.sessionWatchers.has(sid)) return;
+
+        if (latest.status === "generating") {
+          setJobProgress(jobKey, { detail: _formatProgressSummary(latest) });
+          if (examState.courseId === latest.course_id && examState.overview?.sessions) {
+            const idx = examState.overview.sessions.findIndex((x) => x.id === sid);
+            if (idx !== -1) examState.overview.sessions[idx] = { ...examState.overview.sessions[idx], ...latest };
+          }
+          if (examState.activeSession?.id === sid) {
+            examState.activeSession = latest;
+            if (!_updateLiveProgressDom(latest)) {
+              renderWorkspace();
+            }
+          }
+          curWatcher.timerId = setTimeout(pollOnce, 1800);
+          return;
+        }
+
+        _stopSessionWatcher(sid);
+        endJob(jobKey);
+        if (typeof scheduleUsageRefresh === "function") scheduleUsageRefresh();
+        if (typeof scheduleSyncStatusRefresh === "function") scheduleSyncStatusRefresh();
+
+        if (examState.activeSession?.id === sid) {
+          examState.activeSession = latest;
+          examState.activeMessages = data.messages || [];
+          examState.revealedHints = new Map();
+          if (latest.status === "in_corso" && latest.timer_minutes) {
+            _initTimerForSession(latest);
+          }
+        }
+
+        if (latest.status === "in_corso") {
+          examState.lastGenerationError = null;
+          toast("Sessione d'esame pronta!");
+        } else if (latest.status === "failed") {
+          const errMsg = latest.generation_error || "Errore durante la generazione della sessione.";
+          examState.lastGenerationError = {
+            message: errMsg,
+            mode: latest.mode,
+            model: latest.model || "",
+          };
+          toast(errMsg, "err");
+        }
+
+        if (examState.courseId === latest.course_id) {
+          await refreshOverview({ silent: true });
+          renderWorkspace();
+        }
+      } catch {
+        if (examState.sessionWatchers.has(sid) && !curWatcher.cancelling) {
+          curWatcher.timerId = setTimeout(pollOnce, 2500);
+        }
+      } finally {
+        curWatcher.inFlight = false;
+      }
+    };
+
+    watcher.timerId = setTimeout(pollOnce, 1400);
+  }
+
+  function _syncWatchersFromSessions(sessions) {
+    for (const s of sessions || []) {
+      if (s && s.status === "generating") {
+        _ensureSessionWatcher(s);
+      }
+    }
   }
 
   function _formatFreqLabel(raw) {
@@ -201,6 +397,18 @@
       const cntBadge = document.getElementById("course-tab-exam-count");
       if (cntBadge) {
         cntBadge.textContent = String((data.items || []).length);
+      }
+
+      _syncWatchersFromSessions(data.sessions || []);
+      if (examState.activeSession) {
+        const refreshedActive = (data.sessions || []).find((s) => s.id === examState.activeSession.id);
+        if (refreshedActive && examState.activeSession.status === "generating" && refreshedActive.status !== "generating") {
+          try {
+            const fullRes = await api(`/api/exam/sessions/${encodeURIComponent(refreshedActive.id)}`);
+            examState.activeSession = fullRes.session;
+            examState.activeMessages = fullRes.messages || [];
+          } catch {}
+        }
       }
 
       const stillExtracting = (data.materials || []).some(
@@ -613,6 +821,19 @@
           <input id="exam-gen-instructions" type="text" class="input input-full" value="${escapeHtml(examState.genInstructions)}" placeholder="Es. Insisti su metodo degli spostamenti / pochi conti frazionari / domande su ipotesi di Kirchhoff" />
         </div>
 
+        ${
+          examState.lastGenerationError
+            ? `<div class="exam-error-banner" style="margin-top:12px;">
+                 <div class="row-between wrap">
+                   <strong>Errore nell'ultima generazione (${escapeHtml(_modeLabel(examState.lastGenerationError.mode))}${examState.lastGenerationError.model ? ` · ${escapeHtml(examState.lastGenerationError.model)}` : ""})</strong>
+                   <button type="button" id="btn-exam-gen-err-close" class="btn btn-ghost btn-xs" title="Chiudi avviso">✕</button>
+                 </div>
+                 <div class="small">${escapeHtml(examState.lastGenerationError.message)}</div>
+                 <div class="muted small">Suggerimento: se hai riscontrato un timeout, prova a ridurre il numero di esercizi, chiudere eventuali generazioni parallele oppure selezionare un modello più rapido in alto a destra.</div>
+               </div>`
+            : ""
+        }
+
         <div class="row-gap" style="margin-top:14px;justify-content:flex-end;">
           <button type="button" id="btn-exam-generate" class="btn btn-primary" ${(ov.scope_stats?.allowed_count || 0) === 0 ? "disabled" : ""}>
             Avvia ${escapeHtml(_modeLabel(examState.genMode))}
@@ -689,6 +910,14 @@
     const instIn = document.getElementById("exam-gen-instructions");
     if (instIn) instIn.oninput = () => (examState.genInstructions = instIn.value);
 
+    const errCloseBtn = document.getElementById("btn-exam-gen-err-close");
+    if (errCloseBtn) {
+      errCloseBtn.onclick = () => {
+        examState.lastGenerationError = null;
+        renderWorkspace();
+      };
+    }
+
     const genBtn = document.getElementById("btn-exam-generate");
     if (genBtn) {
       genBtn.onclick = _generateSession;
@@ -698,21 +927,24 @@
   async function _generateSession() {
     const cid = examState.courseId;
     if (!cid) return;
-    const jobKey = `exam-gen:${cid}`;
-    if (state.activeJobs.has(jobKey)) {
+    const hasRunningForCourse =
+      Array.from(examState.sessionWatchers.values()).some((w) => w.courseId === cid) ||
+      (examState.overview?.sessions || []).some((s) => s.status === "generating");
+    if (hasRunningForCourse) {
       toast("Generazione esame già in corso per questo corso.", "err");
       return;
     }
     const btn = document.getElementById("btn-exam-generate");
     const model = document.getElementById("exam-model-select")?.value || getSavedModel("exam_model");
     const timerVal = Number(examState.genTimerMin);
+    const useVerbatim = examState.genSourceMode === "selected" && examState.genUseVerbatim;
     const body = {
       mode: examState.genMode,
       scope_mode: examState.scopeMode,
       range_end_position: examState.scopeMode === "range" ? examState.rangeEndPos : null,
       manual_lesson_ids: examState.scopeMode === "manual" ? Array.from(examState.manualLessonIds) : [],
       source_item_ids: examState.genSourceMode === "selected" ? Array.from(examState.selectedItemIds) : [],
-      use_verbatim: examState.genSourceMode === "selected" && examState.genUseVerbatim,
+      use_verbatim: useVerbatim,
       adapt_mixed: examState.genAdaptMixed,
       prioritize_weak: examState.genPrioritizeWeak,
       num_items: examState.genNumItems,
@@ -722,35 +954,46 @@
       strategy_prefs: Array.from(examState.genStrategyPrefs),
       instructions: examState.genInstructions,
       model,
+      async_mode: !useVerbatim,
     };
 
-    const controller = startJob(jobKey, `Esame: ${_modeLabel(examState.genMode)}`);
-    setButtonLoading(btn, true, "Generazione in corso...");
+    examState.lastGenerationError = null;
+    setButtonLoading(btn, true, "Avvio...");
     try {
       const res = await api(`/api/courses/${encodeURIComponent(cid)}/exam/sessions/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-        signal: controller.signal,
       });
       if (examState.courseId === cid) {
         examState.activeSession = res.session;
         examState.activeMessages = res.messages || [];
         examState.revealedHints = new Map();
         examState.subview = "sessions";
-        if (res.session?.timer_minutes) {
+        if (res.session?.status === "generating") {
+          _ensureSessionWatcher(res.session);
+        } else if (res.session?.timer_minutes) {
           _initTimerForSession(res.session);
         }
         await refreshOverview({ silent: true });
         renderWorkspace();
+      } else if (res.session?.status === "generating") {
+        _ensureSessionWatcher(res.session);
       }
-      toast("Sessione d'esame pronta!");
+      if (!res.async) {
+        toast("Sessione d'esame pronta!");
+      }
     } catch (err) {
       if (err.name !== "AbortError") {
+        examState.lastGenerationError = {
+          message: err.message,
+          mode: examState.genMode,
+          model,
+        };
         toast(err.message, "err");
+        if (examState.courseId === cid) renderWorkspace();
       }
     } finally {
-      endJob(jobKey);
       if (btn) setButtonLoading(btn, false);
     }
   }
@@ -1837,6 +2080,9 @@
       if (res.session?.timer_minutes && examState.timer.sessionId !== res.session.id) {
         _initTimerForSession(res.session);
       }
+      if (res.session?.status === "generating") {
+        _ensureSessionWatcher(res.session);
+      }
       renderWorkspace();
     } catch (err) {
       toast(err.message, "err");
@@ -1882,6 +2128,18 @@
               const active = sess && sess.id === s.id;
               const scoreLbl =
                 s.evaluation?.score_30 !== undefined ? ` · ${s.evaluation.score_30}/30` : "";
+              const stCls =
+                s.status === "completata"
+                  ? "badge-success"
+                  : s.status === "failed"
+                  ? "badge-danger"
+                  : "badge-warning";
+              const stTxt =
+                s.status === "generating"
+                  ? "In generazione..."
+                  : s.status === "failed"
+                  ? "Errore"
+                  : s.status;
               return `
                 <div class="vault-list-item ${active ? "selected" : ""}" style="cursor:pointer;">
                   <div class="exam-sess-open" data-id="${escapeHtml(s.id)}" style="flex:1;">
@@ -1889,7 +2147,7 @@
                     <div class="row-gap wrap" style="margin-top:3px;">
                       <span class="badge badge-accent">${escapeHtml(_modeLabel(s.mode))}</span>
                       <span class="badge badge-muted">${escapeHtml(s.difficulty || "esame")}${escapeHtml(scoreLbl)}</span>
-                      <span class="badge ${s.status === "completata" ? "badge-success" : "badge-warning"}">${escapeHtml(s.status)}</span>
+                      <span class="badge ${stCls}">${escapeHtml(stTxt)}</span>
                     </div>
                   </div>
                   <button type="button" class="btn btn-danger-ghost btn-xs btn-sess-del" data-id="${escapeHtml(s.id)}">✕</button>
@@ -1899,7 +2157,8 @@
 
     let runnerHtml = '<div class="card muted">Seleziona una sessione dallo storico o generane una nuova.</div>';
     if (sess) {
-      const showTimer = (sess.mode === "written_single" || sess.mode === "written_mock") && sess.timer_minutes;
+      const isReady = sess.status !== "generating" && sess.status !== "failed";
+      const showTimer = isReady && (sess.mode === "written_single" || sess.mode === "written_mock") && sess.timer_minutes;
       const timerWidget = showTimer
         ? `<div class="exam-timer-pill">
              <span>⏱ <span id="exam-timer-display">${_formatTimer(examState.timer.sessionId === sess.id ? examState.timer.remainingSec : sess.timer_minutes * 60)}</span></span>
@@ -1909,7 +2168,7 @@
         : "";
 
       const totalEstMin =
-        sess.mode === "written_single" || sess.mode === "written_mock"
+        isReady && (sess.mode === "written_single" || sess.mode === "written_mock")
           ? (sess.exercises || []).reduce((acc, e) => acc + (Number(e.estimated_minutes) || 0), 0)
           : 0;
       const headerHtml = `
@@ -1918,6 +2177,7 @@
             <div class="row-gap wrap" style="margin-bottom:4px;">
               <span class="badge badge-accent">${escapeHtml(_modeLabel(sess.mode))}</span>
               <span class="badge badge-muted">${escapeHtml(sess.difficulty || "esame")}</span>
+              ${sess.model ? `<span class="badge badge-muted">${escapeHtml(sess.model)}</span>` : ""}
               ${totalEstMin > 0 ? `<span class="badge badge-muted">⏱ ~${escapeHtml(String(totalEstMin))} min stimati</span>` : ""}
               ${sess.obsidian_rel_path ? `<span class="badge badge-success" title="${escapeHtml(sess.obsidian_rel_path)}">Obsidian salvato</span>` : ""}
             </div>
@@ -1925,12 +2185,41 @@
           </div>
           <div class="row-gap wrap">
             ${timerWidget}
-            <button type="button" id="btn-exam-export-obs" class="btn btn-secondary btn-sm">Esporta su Obsidian (Esami/)</button>
+            ${isReady ? '<button type="button" id="btn-exam-export-obs" class="btn btn-secondary btn-sm">Esporta su Obsidian (Esami/)</button>' : ""}
           </div>
         </div>
       `;
 
-      if (sess.mode === "written_single" || sess.mode === "written_mock") {
+      if (sess.status === "generating") {
+        const p = sess.generation_progress;
+        runnerHtml = `
+          ${headerHtml}
+          <div class="card exam-gen-progress-card">
+            <div class="row-between wrap">
+              <div class="row-gap">
+                <span class="spinner"></span>
+                <strong id="exam-gen-live-phase">${escapeHtml(p ? _formatPhaseLabel(p.phase) : "Generazione in corso in background...")}</strong>
+              </div>
+              <button type="button" id="btn-exam-gen-cancel" class="btn btn-danger-ghost btn-sm">Annulla generazione</button>
+            </div>
+            <div id="exam-gen-live-metrics" class="small muted">${escapeHtml(_formatProgressMetrics(sess))}</div>
+            <div class="muted small">Puoi cambiare scheda o ricaricare la pagina: la generazione prosegue sul server e verrà salvata nello storico.</div>
+          </div>
+        `;
+      } else if (sess.status === "failed") {
+        runnerHtml = `
+          ${headerHtml}
+          <div class="card exam-error-banner">
+            <strong>Generazione non riuscita</strong>
+            <div class="small">${escapeHtml(sess.generation_error || "Errore sconosciuto durante la generazione.")}</div>
+            <div class="muted small">Puoi tornare al Generatore per modificare i parametri o scegliere un modello più rapido (es. Gemini Neon Medium o Gemini Helium), oppure rimuovere questo tentativo fallito.</div>
+            <div class="row-gap wrap" style="margin-top:6px;">
+              <button type="button" id="btn-exam-failed-back" class="btn btn-primary btn-sm">Torna al Generatore</button>
+              <button type="button" id="btn-exam-failed-delete" class="btn btn-danger-ghost btn-sm">Elimina tentativo</button>
+            </div>
+          </div>
+        `;
+      } else if (sess.mode === "written_single" || sess.mode === "written_mock") {
         const exCards = (sess.exercises || [])
           .map((ex, idx) => {
             const revealed = examState.revealedHints.get(idx) || 0;
@@ -2197,9 +2486,12 @@
     container.querySelectorAll(".btn-sess-del").forEach((b) => {
       b.onclick = async (e) => {
         e.stopPropagation();
+        const delId = b.dataset.id;
         try {
-          await api(`/api/exam/sessions/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-          if (examState.activeSession?.id === b.dataset.id) {
+          _stopSessionWatcher(delId);
+          endJob(`exam-gen:${delId}`);
+          await api(`/api/exam/sessions/${encodeURIComponent(delId)}`, { method: "DELETE" });
+          if (examState.activeSession?.id === delId) {
             examState.activeSession = null;
             examState.activeMessages = [];
             _stopTimer();
@@ -2214,6 +2506,52 @@
 
     const sess = examState.activeSession;
     if (!sess) return;
+
+    const cancelGenBtn = document.getElementById("btn-exam-gen-cancel");
+    if (cancelGenBtn) {
+      cancelGenBtn.onclick = () => {
+        cancelGenBtn.disabled = true;
+        _cancelGeneratingSession(sess.id);
+      };
+    }
+
+    const failedBackBtn = document.getElementById("btn-exam-failed-back");
+    if (failedBackBtn) {
+      failedBackBtn.onclick = () => {
+        if (sess.mode) examState.genMode = sess.mode;
+        if (sess.difficulty) examState.genDifficulty = sess.difficulty;
+        if (sess.timer_minutes) examState.genTimerMin = String(sess.timer_minutes);
+        examState.genPrioritizeWeak = sess.prioritize_weak !== false;
+        examState.genAdaptMixed = sess.adapt_mixed !== false;
+        if (Array.isArray(sess.strategy_prefs) && sess.strategy_prefs.length > 0) {
+          examState.genStrategyPrefs = new Set(sess.strategy_prefs);
+        }
+        examState.lastGenerationError = {
+          message: sess.generation_error || "Errore durante la generazione.",
+          mode: sess.mode,
+          model: sess.model || "",
+        };
+        examState.subview = "generator";
+        renderWorkspace();
+      };
+    }
+
+    const failedDelBtn = document.getElementById("btn-exam-failed-delete");
+    if (failedDelBtn) {
+      failedDelBtn.onclick = async () => {
+        try {
+          await api(`/api/exam/sessions/${encodeURIComponent(sess.id)}`, { method: "DELETE" });
+          examState.activeSession = null;
+          examState.activeMessages = [];
+          await refreshOverview();
+          toast("Tentativo rimosso");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    }
+
+    if (sess.status === "generating" || sess.status === "failed") return;
     const folder = examState.course?.obsidian_folder || "";
 
     const toggleTimerBtn = document.getElementById("btn-exam-timer-toggle");
@@ -2654,6 +2992,7 @@
         examState.playbookNotes = "";
         examState.genTimerMin = "";
         examState.genAutoNumItems = false;
+        examState.lastGenerationError = null;
         const hasCompleted = (lessons || []).some((l) => l.status === "completata");
         examState.scopeMode = hasCompleted ? "completed" : "completed_and_in_progress";
         examState.rangeEndPos = null;

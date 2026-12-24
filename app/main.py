@@ -22,6 +22,7 @@ from . import (
     auth,
     capture_routes,
     exam_routes,
+    exam_service,
     notation,
     obsidian,
     pdf_utils,
@@ -65,6 +66,7 @@ from .db import (
 async def lifespan(_: FastAPI):
     ensure_dirs()
     init_db()
+    exam_service.recover_interrupted_sessions()
     _init_sync_settings()
     sync_client.set_event_loop(asyncio.get_running_loop())
     quota_task = asyncio.create_task(quota.background_loop())
@@ -75,6 +77,8 @@ async def lifespan(_: FastAPI):
     await vision_pipeline.capture_worker.stop()
     sync_client.set_event_loop(None)
     tasks = [quota_task, sync_task, sync_loop_task]
+    tasks.extend(t for t in exam_service._ACTIVE_GENERATION_TASKS.values() if not t.done())
+    tasks.extend(t for t in exam_service._ACTIVE_EXTRACTION_TASKS.values() if not t.done())
     if quota._pending_task and not quota._pending_task.done():
         tasks.append(quota._pending_task)
     for t in tasks:

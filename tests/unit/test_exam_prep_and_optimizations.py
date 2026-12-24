@@ -1153,5 +1153,668 @@ class ExamPrepAndOptimizationTests(unittest.TestCase):
             self.assertIn(f"#### [{num}]", excerpt_part, f"Expected [{num}] in theory excerpts")
 
 
+class ExamAsyncGenerationAndTimeoutTests(unittest.TestCase):
+    def _setup_isolated_db(self):
+        from contextlib import ExitStack
+        from pathlib import Path
+        from unittest.mock import patch
+        from app import config, db, exam_service, sync_client
+
+        stack = ExitStack()
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        tmp_root = Path(tmp)
+        db_path = tmp_root / "study.db"
+        stack.enter_context(patch.object(config, "DB_PATH", db_path))
+        stack.enter_context(patch.object(db, "DB_PATH", db_path))
+        stack.enter_context(patch.object(sync_client, "schedule_push", lambda *a, **k: None))
+        db.init_db()
+        exam_service._ACTIVE_GENERATION_TASKS.clear()
+        exam_service._GENERATION_PROGRESS.clear()
+        self.addCleanup(stack.close)
+        self.addCleanup(exam_service._ACTIVE_GENERATION_TASKS.clear)
+        self.addCleanup(exam_service._GENERATION_PROGRESS.clear)
+        return tmp_root, db_path
+
+    def _seed_course_and_lesson(self, course_id="course-async-1", lesson_id="lesson-1"):
+        from app import db
+
+        ts = "2026-12-24T00:00:00+00:00"
+        with db.get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO courses (id, name, obsidian_folder, description, notation_md, notation_updated_at, created_at)
+                VALUES (?, ?, ?, '', '', '', ?)
+                """,
+                (course_id, "Scienza delle Costruzioni", "Scienza", ts),
+            )
+            conn.execute(
+                """
+                INSERT INTO lessons (id, course_id, position, number_prefix, title, status, obsidian_rel_path, content_md, created_at, updated_at)
+                VALUES (?, ?, 1, '001', 'Flessione retta', 'completata', '001.md', ?, ?, ?)
+                """,
+                (
+                    lesson_id,
+                    course_id,
+                    "## Flessione\nEquazione della linea elastica $EI v''(x) = -M(x)$.",
+                    ts,
+                    ts,
+                ),
+            )
+            conn.commit()
+        return course_id, lesson_id
+
+    @staticmethod
+    def _make_fake_proc(steps, stderr_bytes=b""):
+        class _FakeStdout:
+            def __init__(self, script):
+                self._script = list(script)
+                self._idx = 0
+                self.closed = False
+
+            async def readline(self):
+                if self.closed or self._idx >= len(self._script):
+                    return b""
+                delay, payload = self._script[self._idx]
+                self._idx += 1
+                if delay:
+                    await asyncio.sleep(delay)
+                if self.closed:
+                    return b""
+                return payload
+
+        class _FakeStderr:
+            def __init__(self, data):
+                self._data = data
+
+            async def read(self):
+                return self._data
+
+        class _FakeProc:
+            def __init__(self, script, err):
+                self.stdout = _FakeStdout(script)
+                self.stderr = _FakeStderr(err)
+                self.returncode = None
+                self.terminated = False
+                self.killed = False
+
+            def terminate(self):
+                self.terminated = True
+                self.stdout.closed = True
+                if self.returncode is None:
+                    self.returncode = -15
+
+            def kill(self):
+                self.killed = True
+                self.stdout.closed = True
+                if self.returncode is None:
+                    self.returncode = -9
+
+            async def wait(self):
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+
+            async def communicate(self):
+                lines = []
+                while True:
+                    line = await self.stdout.readline()
+                    if not line:
+                        break
+                    lines.append(line)
+                err = await self.stderr.read()
+                if self.returncode is None:
+                    self.returncode = 0
+                return b"".join(lines), err
+
+        return _FakeProc(steps, stderr_bytes)
+
+    def test_run_prompt_json_streaming_flags_progress_stall_and_total_timeout(self):
+        from unittest.mock import patch
+        from app import agy_client, db
+
+        tmp_root, _ = self._setup_isolated_db()
+        schema = {
+            "type": "object",
+            "properties": {"title": {"type": "string"}, "exercises": {"type": "array"}},
+            "required": ["title", "exercises"],
+        }
+
+        async def _run():
+            # 1. Success path with structured_output and progress callbacks
+            seen_cmds = []
+            progress_events = []
+            ok_lines = [
+                (0, (json.dumps({"event": "init", "conversation_id": "s1"}) + "\n").encode()),
+                (
+                    0,
+                    (
+                        json.dumps(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "text_delta": '{"title": "Sim"}',
+                                    "usage": {"thinking_tokens": 300},
+                                },
+                            }
+                        )
+                        + "\n"
+                    ).encode(),
+                ),
+                (
+                    0,
+                    (
+                        json.dumps(
+                            {
+                                "event": "result",
+                                "result": {
+                                    "status": "SUCCESS",
+                                    "structured_output": {"title": "Sim", "exercises": []},
+                                    "usage": {
+                                        "input_tokens": 120,
+                                        "output_tokens": 45,
+                                        "thinking_tokens": 300,
+                                        "total_tokens": 465,
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                    ).encode(),
+                ),
+            ]
+
+            async def _fake_exec(*cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                return self._make_fake_proc(ok_lines)
+
+            with patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec):
+                parsed, usage = await agy_client.run_prompt_json_streaming(
+                    "Genera esercizio",
+                    schema,
+                    "gemini-4-neon-high",
+                    cwd=str(tmp_root),
+                    purpose="exam_gen_stream",
+                    timeout=10.0,
+                    stall_timeout=5.0,
+                    on_progress=lambda ev: progress_events.append(dict(ev)),
+                )
+
+            self.assertEqual(parsed, {"title": "Sim", "exercises": []})
+            self.assertEqual(usage["input_tokens"], 120)
+            self.assertTrue(progress_events)
+            self.assertIn("phase", progress_events[-1])
+            cmd = seen_cmds[0]
+            self.assertIn("--output-format", cmd)
+            self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json")
+            self.assertIn("--json-schema", cmd)
+            self.assertEqual(cmd[cmd.index("--json-schema") + 1], json.dumps(schema))
+
+            with db.get_db() as conn:
+                rows = conn.execute("SELECT purpose, total_tokens FROM token_usage").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["purpose"], "exam_gen_stream")
+            self.assertEqual(rows[0]["total_tokens"], 465)
+
+            # 2. Fallback parsing from `response` field when structured_output is absent
+            fallback_lines = [
+                (0, (json.dumps({"event": "init", "conversation_id": "s2"}) + "\n").encode()),
+                (
+                    0,
+                    (
+                        json.dumps(
+                            {
+                                "event": "result",
+                                "result": {
+                                    "status": "SUCCESS",
+                                    "response": json.dumps({"title": "Fallback", "exercises": []}),
+                                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                                },
+                            }
+                        )
+                        + "\n"
+                    ).encode(),
+                ),
+            ]
+            with patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                side_effect=lambda *cmd, **kw: self._make_fake_proc(fallback_lines),
+            ):
+                parsed_fb, _ = await agy_client.run_prompt_json_streaming(
+                    "Genera fallback",
+                    schema,
+                    "gemini-4-neon-high",
+                    cwd=str(tmp_root),
+                    purpose="exam_gen_fb",
+                    timeout=10.0,
+                    stall_timeout=5.0,
+                )
+            self.assertEqual(parsed_fb, {"title": "Fallback", "exercises": []})
+
+            # 3. Stall timeout when stdout hangs after initial event
+            stall_proc = self._make_fake_proc(
+                [
+                    (0, (json.dumps({"event": "init", "conversation_id": "s3"}) + "\n").encode()),
+                    (1.0, b'{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"late"}}\n'),
+                ]
+            )
+            with patch.object(asyncio, "create_subprocess_exec", return_value=stall_proc):
+                with self.assertRaises(asyncio.TimeoutError) as stall_ctx:
+                    await agy_client.run_prompt_json_streaming(
+                        "Stall test",
+                        schema,
+                        "gemini-4-neon-high",
+                        cwd=str(tmp_root),
+                        timeout=5.0,
+                        stall_timeout=0.05,
+                    )
+            self.assertTrue(str(stall_ctx.exception).strip())
+            self.assertTrue(stall_proc.terminated or stall_proc.killed)
+
+            # 4. Total timeout ceiling even while deltas keep trickling
+            trickle_steps = [
+                (
+                    0.025,
+                    (
+                        json.dumps(
+                            {
+                                "event": "step_update",
+                                "step_update": {"step_type": "agent_response", "text_delta": f"c{i}"},
+                            }
+                        )
+                        + "\n"
+                    ).encode(),
+                )
+                for i in range(12)
+            ]
+            total_proc = self._make_fake_proc(trickle_steps)
+            with patch.object(asyncio, "create_subprocess_exec", return_value=total_proc):
+                with self.assertRaises(asyncio.TimeoutError) as total_ctx:
+                    await agy_client.run_prompt_json_streaming(
+                        "Total timeout test",
+                        schema,
+                        "gemini-4-neon-high",
+                        cwd=str(tmp_root),
+                        timeout=0.07,
+                        stall_timeout=5.0,
+                    )
+            self.assertTrue(str(total_ctx.exception).strip())
+            self.assertTrue(total_proc.terminated or total_proc.killed)
+
+        asyncio.run(_run())
+
+    def test_run_prompt_json_descriptive_timeout_and_nonzero_usage_recording(self):
+        from unittest.mock import patch
+        from app import agy_client, db
+
+        tmp_root, _ = self._setup_isolated_db()
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+
+        async def _run():
+            # 1. Timeout raises asyncio.TimeoutError with non-empty message
+            hang_proc = self._make_fake_proc([(1.0, b'{"status":"SUCCESS"}\n')])
+            with patch.object(asyncio, "create_subprocess_exec", return_value=hang_proc):
+                with self.assertRaises(asyncio.TimeoutError) as ctx:
+                    await agy_client.run_prompt_json(
+                        "Test timeout",
+                        schema,
+                        "gemini-4-neon-high",
+                        cwd=str(tmp_root),
+                        purpose="test_timeout",
+                        timeout=0.04,
+                    )
+            self.assertTrue(str(ctx.exception).strip())
+            self.assertTrue(hang_proc.terminated or hang_proc.killed)
+
+            # 2. returncode != 0 still records usage stats before raising RuntimeError
+            err_payload = {
+                "status": "ERROR",
+                "error": "Errore simulato",
+                "usage": {"input_tokens": 400, "output_tokens": 20, "thought_tokens": 90, "total_tokens": 510},
+            }
+            err_proc = self._make_fake_proc([(0, json.dumps(err_payload).encode())])
+
+            async def _communicate_err():
+                return json.dumps(err_payload).encode(), b"stderr fail"
+
+            err_proc.returncode = 1
+            err_proc.communicate = _communicate_err
+            with patch.object(asyncio, "create_subprocess_exec", return_value=err_proc):
+                with self.assertRaises(RuntimeError):
+                    await agy_client.run_prompt_json(
+                        "Test rc nonzero",
+                        schema,
+                        "gemini-4-neon-high",
+                        cwd=str(tmp_root),
+                        purpose="test_nonzero",
+                        timeout=5.0,
+                    )
+
+            with db.get_db() as conn:
+                row = conn.execute(
+                    "SELECT purpose, total_tokens FROM token_usage WHERE purpose = 'test_nonzero'"
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["total_tokens"], 510)
+
+        asyncio.run(_run())
+
+    def test_select_reference_items_ranking_and_compact_partial_solutions(self):
+        from app import exam_prompts, exam_service
+
+        bank = [
+            {
+                "id": "parz-low",
+                "title": "Parziale Media Copertura",
+                "readiness": "parziale",
+                "covered_count": 2,
+                "total_mapped": 5,
+                "solution_md": "SOLUZIONE_PARZIALE_LUNGA_DA_OMETTERE",
+            },
+            {
+                "id": "parz-high",
+                "title": "Parziale Alta Copertura",
+                "readiness": "parziale",
+                "covered_count": 4,
+                "total_mapped": 5,
+                "solution_md": "SOLUZIONE_PARZIALE_ALTA_DA_OMETTERE",
+            },
+            {
+                "id": "da-map",
+                "title": "Da Mappare",
+                "readiness": "da_mappare",
+                "covered_count": 0,
+                "total_mapped": 0,
+                "solution_md": "SOLUZIONE_DAMAPPARE",
+            },
+            {
+                "id": "pronto-1",
+                "title": "Pronto Uno",
+                "readiness": "pronto",
+                "covered_count": 3,
+                "total_mapped": 3,
+                "solution_md": "SOLUZIONE_PRONTO_UNO",
+            },
+            {
+                "id": "parz-extra-1",
+                "title": "Extra Uno",
+                "readiness": "parziale",
+                "covered_count": 1,
+                "total_mapped": 8,
+                "solution_md": "SOLUZIONE_EXTRA",
+            },
+            {
+                "id": "parz-extra-2",
+                "title": "Extra Due",
+                "readiness": "parziale",
+                "covered_count": 1,
+                "total_mapped": 9,
+                "solution_md": "SOLUZIONE_EXTRA_DUE",
+            },
+        ]
+
+        ranked = exam_service.select_reference_items(bank, has_explicit_ids=False, adapt_mixed=True)
+        self.assertEqual(
+            [item["id"] for item in ranked],
+            ["pronto-1", "da-map", "parz-high", "parz-low", "parz-extra-1", "parz-extra-2"],
+        )
+
+        # With exam_profile_text and user_selected_items=False: cap to 4 items and drop partial solutions
+        compact_prompt = exam_prompts.build_written_generate_prompt(
+            course_name="Scienza delle Costruzioni",
+            mode="written_single",
+            num_exercises=2,
+            difficulty="esame",
+            allowed_lessons_context="[001] Flessione",
+            excluded_lessons=[],
+            course_notation="",
+            weak_signals_text="",
+            reference_items=ranked,
+            adapt_mixed=True,
+            exam_profile_text="Struttura esame: due esercizi di telai e travi.",
+            user_selected_items=False,
+        )
+        self.assertIn("SOLUZIONE_PRONTO_UNO", compact_prompt)
+        self.assertIn("SOLUZIONE_DAMAPPARE", compact_prompt)
+        self.assertNotIn("SOLUZIONE_PARZIALE_LUNGA_DA_OMETTERE", compact_prompt)
+        self.assertNotIn("SOLUZIONE_PARZIALE_ALTA_DA_OMETTERE", compact_prompt)
+        self.assertNotIn("Extra Uno", compact_prompt)
+        self.assertNotIn("Extra Due", compact_prompt)
+
+        # When user explicitly selected items, full solutions stay even with profile present
+        explicit_prompt = exam_prompts.build_written_generate_prompt(
+            course_name="Scienza delle Costruzioni",
+            mode="written_single",
+            num_exercises=2,
+            difficulty="esame",
+            allowed_lessons_context="[001] Flessione",
+            excluded_lessons=[],
+            course_notation="",
+            weak_signals_text="",
+            reference_items=ranked[:4],
+            adapt_mixed=True,
+            exam_profile_text="Struttura esame: due esercizi.",
+            user_selected_items=True,
+        )
+        self.assertIn("SOLUZIONE_PARZIALE_ALTA_DA_OMETTERE", explicit_prompt)
+        self.assertIn("SOLUZIONE_PARZIALE_LUNGA_DA_OMETTERE", explicit_prompt)
+
+    def test_async_session_generation_lifecycle_progress_completion_and_guards(self):
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from app import agy_client, db, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        course_id, _ = self._seed_course_and_lesson()
+
+        async def _run():
+            started_ev = asyncio.Event()
+            release_ev = asyncio.Event()
+
+            async def _fake_stream_json(prompt, schema, model, cwd=None, purpose="", add_dirs=None, timeout=600.0, stall_timeout=240.0, on_progress=None):
+                if on_progress:
+                    on_progress({"phase": "thinking", "thinking_tokens": 1400, "chars": 55, "elapsed_seconds": 4.5})
+                started_ev.set()
+                await release_ev.wait()
+                return (
+                    {
+                        "title": "Scritto Async Generato",
+                        "exercises": [
+                            {
+                                "title": "Trave appoggiata",
+                                "statement_md": "Calcolare $M_{max}$.",
+                                "points": 15,
+                                "estimated_minutes": 20,
+                                "difficulty": "esame",
+                                "lesson_ids": ["lesson-1"],
+                                "topics": ["Flessione"],
+                                "hints": ["Reazioni simmetriche"],
+                                "solution_md": "$M_{max} = qL^2/8$.",
+                            }
+                        ],
+                    },
+                    {"input_tokens": 800, "output_tokens": 300, "total_tokens": 1100},
+                )
+
+            with patch.object(agy_client, "run_prompt_json_streaming", side_effect=_fake_stream_json):
+                payload = exam_routes.ExamSessionGenerateRequest(
+                    mode="written_single",
+                    scope_mode="completed",
+                    num_items=1,
+                    timer_minutes=30,
+                    async_mode=True,
+                )
+                created = await exam_routes.api_generate_exam_session(course_id, payload)
+                self.assertTrue(created.get("async"))
+                session = created["session"]
+                sid = session["id"]
+                self.assertEqual(session["status"], "generating")
+                self.assertTrue(session["title"])
+
+                await asyncio.wait_for(started_ev.wait(), timeout=2.0)
+
+                # While generating: progress exposed and mutations/export blocked
+                live = exam_routes.api_get_exam_session(sid)
+                self.assertEqual(live["session"]["status"], "generating")
+                self.assertIsNotNone(live["session"]["generation_progress"])
+                self.assertEqual(live["session"]["generation_progress"]["phase"], "thinking")
+                self.assertEqual(live["session"]["generation_progress"]["thinking_tokens"], 1400)
+
+                with self.assertRaises(HTTPException) as upd_ctx:
+                    exam_routes.api_update_exam_exercise(
+                        sid, 0, exam_routes.ExamExerciseDraftUpdate(user_answer_md="bozza")
+                    )
+                self.assertEqual(upd_ctx.exception.status_code, 400)
+                self.assertIn("non ancora pronta", upd_ctx.exception.detail)
+
+                with db.get_db() as conn:
+                    with self.assertRaises((ValueError, HTTPException)):
+                        exam_service.export_session_to_obsidian(conn, sid)
+
+                task = exam_service._ACTIVE_GENERATION_TASKS.get(sid)
+                self.assertIsNotNone(task)
+                release_ev.set()
+                await asyncio.wait_for(task, timeout=2.0)
+
+            finished = exam_routes.api_get_exam_session(sid)
+            self.assertEqual(finished["session"]["status"], "in_corso")
+            self.assertEqual(finished["session"]["title"], "Scritto Async Generato")
+            self.assertEqual(finished["session"]["generation_error"], "")
+            self.assertIsNone(finished["session"]["generation_progress"])
+            self.assertEqual(len(finished["session"]["exercises"]), 1)
+
+        asyncio.run(_run())
+
+    def test_async_session_generation_failure_persistence_recovery_and_sync_compat(self):
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from app import agy_client, db, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        course_id, _ = self._seed_course_and_lesson()
+
+        async def _run():
+            async def _failing_stream(*args, **kwargs):
+                raise asyncio.TimeoutError("Inattivita stream agy (240s)")
+
+            with patch.object(agy_client, "run_prompt_json_streaming", side_effect=_failing_stream):
+                payload = exam_routes.ExamSessionGenerateRequest(
+                    mode="written_single",
+                    scope_mode="completed",
+                    num_items=1,
+                    async_mode=True,
+                )
+                created = await exam_routes.api_generate_exam_session(course_id, payload)
+                sid = created["session"]["id"]
+                task = exam_service._ACTIVE_GENERATION_TASKS.get(sid)
+                if task is not None:
+                    await asyncio.wait_for(task, timeout=2.0)
+
+            failed = exam_routes.api_get_exam_session(sid)
+            self.assertEqual(failed["session"]["status"], "failed")
+            self.assertIn("240s", failed["session"]["generation_error"])
+            self.assertIsNone(failed["session"]["generation_progress"])
+
+            with self.assertRaises(HTTPException) as upd_ctx:
+                exam_routes.api_update_exam_exercise(
+                    sid, 0, exam_routes.ExamExerciseDraftUpdate(user_answer_md="bozza")
+                )
+            self.assertEqual(upd_ctx.exception.status_code, 400)
+            self.assertIn("non ancora pronta", upd_ctx.exception.detail)
+
+            with db.get_db() as conn:
+                with self.assertRaises((ValueError, HTTPException)):
+                    exam_service.export_session_to_obsidian(conn, sid)
+
+            # Sync dump/merge backward compatibility (older peer missing `generation_error`)
+            with db.get_db() as conn:
+                dump = db.get_sync_dump_payload(conn)
+            self.assertTrue(any(s["id"] == sid and "240s" in s.get("generation_error", "") for s in dump["exam_sessions"]))
+
+            legacy_session_row = dict(dump["exam_sessions"][0])
+            legacy_session_row["id"] = "legacy-peer-session"
+            legacy_session_row["status"] = "in_corso"
+            legacy_session_row.pop("generation_error", None)
+            with db.get_db() as conn:
+                db.merge_sync_payload(conn, {"exam_sessions": [legacy_session_row]})
+                conn.commit()
+                merged = conn.execute(
+                    "SELECT status, generation_error FROM exam_sessions WHERE id = 'legacy-peer-session'"
+                ).fetchone()
+            self.assertEqual(merged["status"], "in_corso")
+            self.assertEqual(merged["generation_error"], "")
+
+            # Startup recovery marks orphaned 'generating' sessions as 'failed'
+            with db.get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO exam_sessions (id, course_id, mode, title, status, created_at, updated_at)
+                    VALUES ('orphan-gen-1', ?, 'written_single', 'Orfana', 'generating', '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')
+                    """,
+                    (course_id,),
+                )
+                conn.commit()
+            recovered = exam_service.recover_interrupted_sessions()
+            self.assertGreaterEqual(recovered, 1)
+            with db.get_db() as conn:
+                orphan = conn.execute(
+                    "SELECT status, generation_error FROM exam_sessions WHERE id = 'orphan-gen-1'"
+                ).fetchone()
+            self.assertEqual(orphan["status"], "failed")
+            self.assertTrue(orphan["generation_error"].strip())
+
+        asyncio.run(_run())
+
+    def test_cancel_async_session_generation_terminates_task_and_cleans_up(self):
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from app import agy_client, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        course_id, _ = self._seed_course_and_lesson()
+
+        async def _run():
+            started_ev = asyncio.Event()
+            cancelled_flag = False
+
+            async def _slow_stream(*args, **kwargs):
+                nonlocal cancelled_flag
+                started_ev.set()
+                try:
+                    await asyncio.sleep(60.0)
+                except asyncio.CancelledError:
+                    cancelled_flag = True
+                    raise
+
+            with patch.object(agy_client, "run_prompt_json_streaming", side_effect=_slow_stream):
+                payload = exam_routes.ExamSessionGenerateRequest(
+                    mode="written_single",
+                    scope_mode="completed",
+                    num_items=1,
+                    async_mode=True,
+                )
+                created = await exam_routes.api_generate_exam_session(course_id, payload)
+                sid = created["session"]["id"]
+                await asyncio.wait_for(started_ev.wait(), timeout=2.0)
+
+                cancel_res = await exam_routes.api_cancel_exam_session(sid)
+                self.assertTrue(cancel_res["cancelled"])
+                self.assertNotIn(sid, exam_service._ACTIVE_GENERATION_TASKS)
+                self.assertNotIn(sid, exam_service._GENERATION_PROGRESS)
+                # Let event loop finish handling cancellation
+                await asyncio.sleep(0)
+                self.assertTrue(cancelled_flag)
+
+                if cancel_res.get("deleted"):
+                    with self.assertRaises(HTTPException) as get_ctx:
+                        exam_routes.api_get_exam_session(sid)
+                    self.assertEqual(get_ctx.exception.status_code, 404)
+                else:
+                    self.assertNotEqual((cancel_res.get("session") or {}).get("status"), "generating")
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

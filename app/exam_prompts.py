@@ -417,18 +417,34 @@ def _format_excluded_lessons(excluded_lessons: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _format_reference_items(reference_items: list[dict[str, Any]], max_chars: int = 24000) -> str:
+def _format_reference_items(
+    reference_items: list[dict[str, Any]],
+    max_chars: int = 24000,
+    *,
+    max_items: int | None = None,
+    compact_partial_solutions: bool = False,
+) -> str:
     if not reference_items:
         return "(Nessun vecchio esercizio/domanda d'esame fornito: genera tracce realistiche d'esame universitario basate esclusivamente sulle lezioni autorizzate.)"
     blocks: list[str] = []
     used = 0
-    for idx, it in enumerate(reference_items, start=1):
+    items_iter = reference_items[:max_items] if max_items and max_items > 0 else reference_items
+    prompt_cap = 2200 if compact_partial_solutions else 4000
+    for idx, it in enumerate(items_iter, start=1):
+        readiness = str(it.get("readiness") or "").strip().lower()
         sol = (it.get("solution_md") or "").strip()
-        sol_part = f"\nSoluzione disponibile:\n{sol[:2500]}" if sol else ""
+        if compact_partial_solutions and readiness == "parziale":
+            sol_part = ""
+        elif compact_partial_solutions and sol:
+            sol_part = f"\nSoluzione disponibile:\n{sol[:900]}"
+        elif sol:
+            sol_part = f"\nSoluzione disponibile:\n{sol[:2500]}"
+        else:
+            sol_part = ""
         block = (
             f"#### Esempio {idx} [{it.get('item_type', 'scritto')}] — {it.get('title', '')} "
             f"(difficoltà: {it.get('difficulty', 'esame')}, punti: {it.get('points') or '-'})\n"
-            f"{(it.get('prompt_md') or '').strip()[:4000]}{sol_part}"
+            f"{(it.get('prompt_md') or '').strip()[:prompt_cap]}{sol_part}"
         )
         if used + len(block) > max_chars and blocks:
             break
@@ -523,6 +539,7 @@ def build_written_generate_prompt(
     auto_num_exercises: bool = False,
     exam_profile_text: str = "",
     strategy_prefs: list[str] | None = None,
+    user_selected_items: bool = False,
 ) -> str:
     mode_desc = (
         "Simulazione completa di prova scritta d'esame (tracce articolate con più punti a, b, c e punteggi)"
@@ -569,6 +586,14 @@ def build_written_generate_prompt(
     extra = f"\n### VINCOLI E SPECIFICHE OPERATIVE DELLO STUDENTE\n{constraints_text}\n" if constraints_text else ""
     notation_block = f"\n### NOTAZIONE UFFICIALE DEL CORSO (OBBLIGATORIA)\n{course_notation.strip()}\n" if course_notation.strip() else ""
 
+    use_compact_refs = (not user_selected_items) and bool(exam_profile_text.strip())
+    ref_block = _format_reference_items(
+        reference_items,
+        max_chars=9000 if use_compact_refs else 24000,
+        max_items=4 if use_compact_refs else None,
+        compact_partial_solutions=use_compact_refs or (not user_selected_items),
+    )
+
     return f"""Sei un docente universitario di Ingegneria Spaziale che prepara una prova scritta personalizzata per il corso "{course_name}".
 Modalità: {mode_desc}
 {count_line}
@@ -589,7 +614,7 @@ Lo studente ha preparato finora SOLO le lezioni nel PERIMETRO AUTORIZZATO qui so
 {weak_signals_text}
 
 ### VECCHI ESERCIZI D'ESAME DI RIFERIMENTO (STILE E TIPOLOGIA DEL CORSO)
-{_format_reference_items(reference_items)}
+{ref_block}
 {extra}
 ### FORMATO DI OUTPUT E QUALITÀ DIDATTICA
 - {json_count_rule}
@@ -717,6 +742,7 @@ def build_oral_cards_prompt(
     adapt_mixed: bool,
     user_instructions: str = "",
     exam_profile_text: str = "",
+    user_selected_items: bool = False,
 ) -> str:
     adapt_rule = (
         "Se una domanda d'esempio tocca argomenti esclusi, riformulala mantenendo il taglio da esame orale del corso ma restando al 100% dentro le lezioni autorizzate."
@@ -744,7 +770,7 @@ VIETATO inserire domande o dimostrazioni che richiedano le LEZIONI ESCLUSE.
 {weak_signals_text}
 
 ### ESEMPI DI DOMANDE D'ORALE DEL CORSO
-{_format_reference_items(reference_items)}
+{_format_reference_items(reference_items, max_chars=9000 if (not user_selected_items and exam_profile_text.strip()) else 20000, max_items=4 if not user_selected_items else None, compact_partial_solutions=not user_selected_items)}
 {extra}
 ### FORMATO OUTPUT (JSON)
 Genera esattamente {num_cards} schede in `cards`. Ciascuna deve contenere:
@@ -772,6 +798,7 @@ def build_oral_interview_turn_prompt(
     image_entries: list[dict[str, Any]] | None = None,
     user_instructions: str = "",
     exam_profile_text: str = "",
+    user_selected_items: bool = False,
 ) -> str:
     is_opening = len(history) == 0 and not current_user_message.strip()
     notation_block = f"\n### NOTAZIONE UFFICIALE DEL CORSO\n{course_notation.strip()}\n" if course_notation.strip() else ""

@@ -2884,3 +2884,24 @@ h1, h2, h3, h4 {
   gap: 6px;
   min-width: 0;
 }
+
+.exam-gen-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-left: 3px solid var(--accent);
+}
+
+.exam-error-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+  color: var(--text);
+}
+.exam-error-banner strong {
+  color: #fca5a5;
+}

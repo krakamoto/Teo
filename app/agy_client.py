@@ -1,11 +1,12 @@
 import asyncio
+import inspect
 import json
 import math
 import re
 import shutil
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Callable, Sequence
 
 from .config import BASE_DIR
 from .usage import record_usage
@@ -134,6 +135,10 @@ async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
+class _AgyStallTimeoutError(asyncio.TimeoutError):
+    """Internal marker for stream inactivity timeout."""
+
+
 async def stream_prompt(
     prompt: str,
     model: str,
@@ -142,6 +147,8 @@ async def stream_prompt(
     add_dirs: Sequence[Path | str] | None = None,
     timeout: int | float | None = 600.0,
     heartbeat_interval: float | None = 3.0,
+    schema: dict[str, Any] | None = None,
+    stall_timeout: float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream text deltas, progress/heartbeats, and final metadata from `agy --output-format stream-json`."""
     cwd = cwd or str(BASE_DIR)
@@ -159,6 +166,8 @@ async def stream_prompt(
     has_timeout = timeout is not None and float(timeout) > 0
     if has_timeout:
         cmd.extend(["--print-timeout", f"{max(1, int(math.ceil(float(timeout))))}s"])
+    if schema is not None:
+        cmd.extend(["--json-schema", json.dumps(schema, ensure_ascii=False)])
     cmd.extend(["-p", safe_prompt])
 
     proc = await asyncio.create_subprocess_exec(
@@ -170,6 +179,7 @@ async def stream_prompt(
     )
 
     started_at = time.monotonic()
+    last_activity_at = started_at
     phase = "starting"
     total_chars = 0
     thinking_tokens = 0
@@ -196,9 +206,12 @@ async def stream_prompt(
     full_chunks: list[str] = []
     final_usage: dict[str, Any] = {}
     final_response = ""
+    final_structured_output: Any = None
     duration_seconds = 0.0
     got_result = False
     deadline = (started_at + float(timeout)) if has_timeout else None
+    has_stall_timeout = stall_timeout is not None and float(stall_timeout) > 0
+    stall_limit = float(stall_timeout) if has_stall_timeout else None
     read_task: asyncio.Task[bytes] | None = None
     stderr_task: asyncio.Task[bytes] | None = (
         asyncio.create_task(proc.stderr.read()) if proc.stderr else None
@@ -210,11 +223,16 @@ async def stream_prompt(
             if read_task is None:
                 read_task = asyncio.create_task(proc.stdout.readline())
 
-            remaining: float | None = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError()
+            now_m = time.monotonic()
+            total_rem = (deadline - now_m) if deadline is not None else None
+            if total_rem is not None and total_rem <= 0:
+                raise asyncio.TimeoutError()
+            stall_rem = (last_activity_at + stall_limit - now_m) if stall_limit is not None else None
+            if stall_rem is not None and stall_rem <= 0:
+                raise _AgyStallTimeoutError()
+
+            rem_candidates = [x for x in (total_rem, stall_rem) if x is not None]
+            remaining: float | None = min(rem_candidates) if rem_candidates else None
 
             if heartbeat_interval is not None and float(heartbeat_interval) > 0:
                 hb = float(heartbeat_interval)
@@ -224,8 +242,11 @@ async def stream_prompt(
 
             done, _ = await asyncio.wait({read_task}, timeout=wait_timeout)
             if read_task not in done:
-                if deadline is not None and time.monotonic() >= deadline:
+                now_m = time.monotonic()
+                if deadline is not None and now_m >= deadline:
                     raise asyncio.TimeoutError()
+                if stall_limit is not None and now_m >= last_activity_at + stall_limit:
+                    raise _AgyStallTimeoutError()
                 yield _progress_event("heartbeat")
                 continue
 
@@ -234,6 +255,7 @@ async def stream_prompt(
             if not raw_line:
                 break
 
+            last_activity_at = time.monotonic()
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -300,6 +322,7 @@ async def stream_prompt(
                 res = event.get("result") or {}
                 got_result = True
                 final_response = res.get("response") or "".join(full_chunks)
+                final_structured_output = res.get("structured_output")
                 final_usage = res.get("usage") or final_usage
                 duration_seconds = float(res.get("duration_seconds") or 0.0)
                 status = res.get("status") or "SUCCESS"
@@ -338,12 +361,20 @@ async def stream_prompt(
         yield {
             "type": "done",
             "response": text_out,
+            "structured_output": final_structured_output,
             "usage": final_usage,
             "duration_seconds": duration_seconds,
+        }
+    except _AgyStallTimeoutError:
+        yield {
+            "type": "error",
+            "error_kind": "stall_timeout",
+            "message": f"Stallo esecuzione agy: nessuna attività per {max(1, int(math.ceil(float(stall_timeout or 0))))}s",
         }
     except asyncio.TimeoutError:
         yield {
             "type": "error",
+            "error_kind": "timeout",
             "message": f"Timeout esecuzione agy ({max(1, int(math.ceil(float(timeout or 0))))}s)",
         }
     finally:
@@ -383,6 +414,81 @@ def _extract_json_from_text(raw: str) -> Any:
         return json.loads(text[start_obj : end_obj + 1])
 
     raise ValueError("Impossibile estrarre JSON valido dalla risposta del modello.")
+
+
+def _parse_outer_payload(outer_obj: dict[str, Any]) -> Any:
+    """Extract structured JSON from an agy JSON or stream-json result object."""
+    so = outer_obj.get("structured_output")
+    if isinstance(so, (dict, list)) and so:
+        return so
+    if isinstance(so, str) and so.strip():
+        return _extract_json_from_text(so)
+    resp = outer_obj.get("response")
+    if isinstance(resp, str) and resp.strip():
+        return _extract_json_from_text(resp)
+    if so is not None:
+        return so
+    return outer_obj
+
+
+async def run_prompt_json_streaming(
+    prompt: str,
+    schema: dict[str, Any],
+    model: str,
+    cwd: str | None = None,
+    purpose: str = "",
+    add_dirs: Sequence[Path | str] | None = None,
+    timeout: int | float | None = 600.0,
+    stall_timeout: float | None = 240.0,
+    on_progress: Callable[[dict[str, Any]], Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Run agy in stream-json mode with schema enforcement, reporting live progress."""
+    from contextlib import aclosing
+
+    done_event: dict[str, Any] | None = None
+    async with aclosing(
+        stream_prompt(
+            prompt=prompt,
+            model=model,
+            cwd=cwd,
+            purpose=purpose,
+            add_dirs=add_dirs,
+            timeout=timeout,
+            heartbeat_interval=2.5,
+            schema=schema,
+            stall_timeout=stall_timeout,
+        )
+    ) as stream:
+        async for ev in stream:
+            ev_type = ev.get("type")
+            if ev_type in ("progress", "heartbeat", "init"):
+                if on_progress is not None:
+                    res = on_progress(ev)
+                    if inspect.isawaitable(res):
+                        await res
+            elif ev_type == "error":
+                msg = ev.get("message") or "Errore durante l'esecuzione di agy."
+                if ev.get("error_kind") in ("timeout", "stall_timeout"):
+                    raise asyncio.TimeoutError(msg)
+                raise RuntimeError(msg)
+            elif ev_type == "done":
+                done_event = ev
+
+    if done_event is None:
+        raise RuntimeError("Stream agy terminato senza risultato.")
+
+    done_so = done_event.get("structured_output")
+    done_resp = done_event.get("response") or ""
+    if done_so is None and not str(done_resp).strip():
+        raise ValueError("Risposta JSON vuota o mancante dal modello.")
+
+    parsed = _parse_outer_payload(
+        {
+            "structured_output": done_so,
+            "response": done_resp,
+        }
+    )
+    return parsed, (done_event.get("usage") or {})
 
 
 async def run_prompt_json(
@@ -431,25 +537,19 @@ async def run_prompt_json(
         limit=16 * 1024 * 1024,
     )
     try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(), timeout=effective_timeout
-        )
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(), timeout=effective_timeout
+            )
+        except asyncio.TimeoutError as exc:
+            raise asyncio.TimeoutError(
+                f"Timeout esecuzione agy ({max(1, int(math.ceil(effective_timeout)))}s)"
+            ) from exc
     finally:
         await _terminate_proc(proc)
 
     stdout_str = stdout_bytes.decode("utf-8", errors="replace").strip()
     stderr_str = stderr_bytes.decode("utf-8", errors="replace").strip()
-
-    def _parse_outer_payload(outer_obj: dict[str, Any]) -> Any:
-        so = outer_obj.get("structured_output")
-        if isinstance(so, (dict, list)) and so:
-            return so
-        resp = outer_obj.get("response")
-        if isinstance(resp, str) and resp.strip():
-            return _extract_json_from_text(resp)
-        if so is not None:
-            return so
-        return outer_obj
 
     if proc.returncode != 0:
         if stdout_str:
@@ -458,6 +558,8 @@ async def run_prompt_json(
                 if isinstance(outer, dict):
                     status = outer.get("status")
                     if status and status != "SUCCESS":
+                        usage = outer.get("usage") or {}
+                        await asyncio.to_thread(record_usage, usage, model=model, purpose=purpose)
                         raise RuntimeError(outer.get("error") or f"Esecuzione terminata con stato: {status}")
                     if "response" in outer or "structured_output" in outer:
                         usage = outer.get("usage") or {}
@@ -484,3 +586,6 @@ async def run_prompt_json(
         if "response" in outer or "structured_output" in outer:
             return _parse_outer_payload(outer), usage
     return outer, usage
+
+
+_DEFAULT_RUN_PROMPT_JSON = run_prompt_json
