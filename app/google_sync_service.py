@@ -608,7 +608,6 @@ def build_oauth_start_url(redirect_uri: str) -> dict[str, str]:
         "scope": " ".join(GOOGLE_SCOPES),
         "access_type": "offline",
         "prompt": "consent",
-        "include_granted_scopes": "true",
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
@@ -749,13 +748,29 @@ def complete_oauth_callback(code: str, state: str) -> dict[str, Any]:
         _, human, _ = _extract_google_error(status, body)
         raise ValueError(f"Scambio token Google fallito: {human}")
 
+    granted_scopes = str(body.get("scope") or "").split()
+    if granted_scopes:
+        granted_set = set(granted_scopes)
+        missing_labels: list[str] = []
+        if "https://www.googleapis.com/auth/calendar" not in granted_set:
+            missing_labels.append("Google Calendar")
+        if "https://www.googleapis.com/auth/tasks" not in granted_set:
+            missing_labels.append("Google Tasks")
+        if missing_labels:
+            missing_str = " e ".join(missing_labels)
+            raise ValueError(
+                f"Permessi mancanti nell'autorizzazione Google: {missing_str}. "
+                "Riprova a collegare l'account assicurandoti di selezionare tutte le caselle dei permessi "
+                "(Google Calendar e Google Tasks) nella schermata di consenso Google."
+            )
+
     expires_in = int(body.get("expires_in") or 3600)
     updated = dict(store)
     updated["access_token"] = str(body["access_token"])
     if body.get("refresh_token"):
         updated["refresh_token"] = str(body["refresh_token"])
     updated["expires_at"] = time.time() + max(60, expires_in)
-    updated["scopes"] = str(body.get("scope") or " ".join(GOOGLE_SCOPES)).split()
+    updated["scopes"] = granted_scopes or list(GOOGLE_SCOPES)
     updated["connected_at"] = now_iso()
     updated["updated_at"] = now_iso()
     save_oauth_store(updated)
@@ -2241,8 +2256,7 @@ def sync_with_google(
             "stats": stats,
             "local_db_changed": local_db_dirty,
         }
-        _last_sync_result = result
-        return result
+        return _record_last_result(result)
 
     except GoogleAPIError as exc:
         err_msg = exc.message
@@ -2255,8 +2269,7 @@ def sync_with_google(
             "at": now_iso(),
             "stats": stats,
         }
-        _last_sync_result = result
-        return result
+        return _record_last_result(result)
     except Exception as exc:
         err_msg = str(exc) or "Errore imprevisto durante la sincronizzazione Google"
         logger.exception("[google-sync] Errore imprevisto")
@@ -2269,8 +2282,7 @@ def sync_with_google(
             "at": now_iso(),
             "stats": stats,
         }
-        _last_sync_result = result
-        return result
+        return _record_last_result(result)
     finally:
         _sync_in_progress = False
         _sync_exec_lock.release()
@@ -2279,6 +2291,24 @@ def sync_with_google(
 # ---------------------------------------------------------------------------
 # Status Summary for UI
 # ---------------------------------------------------------------------------
+
+
+def _snapshot_last_result(res: dict[str, Any]) -> dict[str, Any]:
+    """Return a JSON-safe shallow copy of a sync result without any nested status/cycles."""
+    out = {k: v for k, v in res.items() if k != "status"}
+    if isinstance(out.get("stats"), dict):
+        out["stats"] = dict(out["stats"])
+    return out
+
+
+def _record_last_result(res: dict[str, Any]) -> dict[str, Any]:
+    global _last_sync_result
+    _last_sync_result = _snapshot_last_result(res)
+    return _snapshot_last_result(res)
+
+
+def _last_sync_result_copy() -> dict[str, Any]:
+    return _snapshot_last_result(_last_sync_result)
 
 
 def get_google_status(redirect_uri_hint: str = "") -> dict[str, Any]:
@@ -2323,7 +2353,7 @@ def get_google_status(redirect_uri_hint: str = "") -> dict[str, Any]:
         "auth_error_paused": _auth_error_paused,
         "last_sync_at": cfg.get("google_local_last_sync_at", ""),
         "last_error": cfg.get("google_local_last_error", ""),
-        "last_result": _last_sync_result,
+        "last_result": _last_sync_result_copy(),
         "linked_events_count": counts.get("calendar_event", 0),
         "linked_tasks_count": counts.get("task", 0),
         "settings": {

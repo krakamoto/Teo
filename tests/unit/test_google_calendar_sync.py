@@ -638,6 +638,61 @@ class GoogleCalendarSyncTests(unittest.TestCase):
             self.assertEqual(ex_row["end_time"], "17:00")
             self.assertEqual(ex_row["location"], "Aula D4")
 
+    def test_sync_route_response_has_no_circular_reference_and_scope_validation(self) -> None:
+        """Regress bug: api_google_sync_now attaching status must not create a circular JSON ref via _last_sync_result."""
+        import asyncio
+        from types import SimpleNamespace
+        import app.google_sync_routes as groutes
+
+        desktop_json = json.dumps(
+            {
+                "installed": {
+                    "client_id": "1234567890-abc.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-test-secret",
+                    "redirect_uris": ["http://localhost"],
+                }
+            }
+        )
+        gsync.save_client_credentials(raw_json=desktop_json)
+        start = gsync.build_oauth_start_url("http://127.0.0.1:8765/api/google/oauth/callback")
+        self.assertNotIn("include_granted_scopes", start["auth_url"])
+
+        # Missing Calendar & Tasks scopes (e.g. only Drive returned by Google) must fail clearly
+        orig_handle = self.fake_google.handle
+
+        def _drive_only_handle(method, url, **kwargs):
+            if url == gsync.GOOGLE_TOKEN_URL:
+                return 200, {
+                    "access_token": "tok_drive_only",
+                    "refresh_token": "ref_drive_only",
+                    "expires_in": 3600,
+                    "scope": "https://www.googleapis.com/auth/drive",
+                }
+            return orig_handle(method, url, **kwargs)
+
+        with patch.object(gsync, "_http_json_request", side_effect=_drive_only_handle):
+            with self.assertRaises(ValueError) as ctx:
+                gsync.complete_oauth_callback("mock_code", start["state"])
+            self.assertIn("Google Calendar", str(ctx.exception))
+            self.assertIn("Google Tasks", str(ctx.exception))
+        self.assertFalse(gsync.is_google_connected())
+
+        # Full valid OAuth + route sync call must serialize cleanly to JSON twice
+        self._connect_google()
+        self._seed_sample_planner_data()
+        fake_req = SimpleNamespace(base_url="http://127.0.0.1:8765/")
+        resp = asyncio.run(
+            groutes.api_google_sync_now(
+                fake_req,
+                groutes.GoogleSyncRequest(direction="both", pull_teo_first=False),
+            )
+        )
+        self.assertTrue(resp["ok"])
+        self.assertNotIn("status", resp["status"]["last_result"])
+        # Must not raise ValueError: Circular reference detected
+        json.dumps(resp)
+        json.dumps(groutes.api_google_status(fake_req))
+
 
 if __name__ == "__main__":
     unittest.main()

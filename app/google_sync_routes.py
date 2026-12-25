@@ -261,5 +261,8 @@ async def api_google_sync_now(
         except Exception:
             pass
     res = await asyncio.to_thread(google_sync_service.sync_with_google, payload.direction, False)
-    res["status"] = google_sync_service.get_google_status(redirect_uri_hint=_build_callback_uri(request))
-    return res
+    response_body = dict(res)
+    response_body["status"] = google_sync_service.get_google_status(
+        redirect_uri_hint=_build_callback_uri(request)
+    )
+    return response_body
