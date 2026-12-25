@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import agy_client, planner_prompts, planner_service, sync_client
+from . import agy_client, google_sync_service, planner_prompts, planner_service, sync_client
 from .config import DEFAULT_THEORY_MODEL
 from .db import (
     get_db,
@@ -349,6 +349,7 @@ def api_create_semester(payload: SemesterCreate):
         )
         row = conn.execute("SELECT * FROM semesters WHERE id = ?", (sid,)).fetchone()
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"semester": planner_service.serialize_semester(row)}
 
 
@@ -398,6 +399,7 @@ def api_update_semester(semester_id: str, payload: SemesterUpdate):
         )
         row = conn.execute("SELECT * FROM semesters WHERE id = ?", (semester_id,)).fetchone()
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"semester": planner_service.serialize_semester(row)}
 
 
@@ -410,6 +412,7 @@ def api_delete_semester(semester_id: str):
         record_deletion_cascade(conn, "semesters", semester_id)
         conn.execute("DELETE FROM semesters WHERE id = ?", (semester_id,))
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"deleted": True}
 
 
@@ -482,6 +485,7 @@ def api_create_schedule_rule(payload: ScheduleRuleCreate):
         )
         row = dict(conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rid,)).fetchone())
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"rule": row}
 
 
@@ -524,6 +528,7 @@ def api_update_schedule_rule(rule_id: str, payload: ScheduleRuleUpdate):
         )
         row = dict(conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rule_id,)).fetchone())
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"rule": row}
 
 
@@ -535,6 +540,7 @@ def api_delete_schedule_rule(rule_id: str):
         record_deletion(conn, "schedule_rules", rule_id)
         conn.execute("DELETE FROM schedule_rules WHERE id = ?", (rule_id,))
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"deleted": True}
 
 
@@ -607,6 +613,7 @@ def api_create_schedule_exception(payload: ScheduleExceptionCreate):
         )
         row = dict(conn.execute("SELECT * FROM schedule_exceptions WHERE id = ?", (eid,)).fetchone())
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"exception": row}
 
 
@@ -618,6 +625,7 @@ def api_delete_schedule_exception(exception_id: str):
         record_deletion(conn, "schedule_exceptions", exception_id)
         conn.execute("DELETE FROM schedule_exceptions WHERE id = ?", (exception_id,))
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"deleted": True}
 
 
@@ -737,6 +745,7 @@ def api_create_exam(payload: CalendarExamCreate):
         ex = planner_service.serialize_exam(row, courses_map)
         ex["days_left"] = (planner_service.parse_iso_date(ex["exam_date"]) - date.today()).days
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"exam": ex}
 
 
@@ -821,6 +830,7 @@ def api_update_exam(exam_id: str, payload: CalendarExamUpdate):
         ex = planner_service.serialize_exam(row, courses_map)
         ex["days_left"] = (planner_service.parse_iso_date(ex["exam_date"]) - date.today()).days
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"exam": ex}
 
 
@@ -834,6 +844,7 @@ def api_delete_exam(exam_id: str):
         record_deletion(conn, "calendar_exams", exam_id, ts)
         conn.execute("DELETE FROM calendar_exams WHERE id = ?", (exam_id,))
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"deleted": True}
 
 
@@ -974,6 +985,7 @@ def api_create_goal(payload: StudyGoalCreate):
         row = conn.execute("SELECT * FROM study_goals WHERE id = ?", (gid,)).fetchone()
         goal = planner_service.serialize_goal(row, courses_map, exams_map, lessons_map)
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"goal": goal}
 
 
@@ -1070,6 +1082,7 @@ def api_update_goal(goal_id: str, payload: StudyGoalUpdate):
         row = conn.execute("SELECT * FROM study_goals WHERE id = ?", (goal_id,)).fetchone()
         goal = planner_service.serialize_goal(row, courses_map, exams_map, lessons_map)
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"goal": goal}
 
 
@@ -1081,6 +1094,7 @@ def api_delete_goal(goal_id: str):
         record_deletion(conn, "study_goals", goal_id)
         conn.execute("DELETE FROM study_goals WHERE id = ?", (goal_id,))
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return {"deleted": True}
 
 
@@ -1334,6 +1348,7 @@ def api_apply_planner_message_plan(message_id: str, payload: ApplyPlanRequest):
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
     sync_client.schedule_push()
+    google_sync_service.schedule_google_sync()
     return res
 
 

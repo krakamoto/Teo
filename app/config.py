@@ -76,6 +76,9 @@ def _normalize_url_path(raw: str, default: str = "/webdav") -> str:
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = Path(os.environ.get("TEO_DB_PATH", str(DATA_DIR / "study.db"))).expanduser()
+GOOGLE_OAUTH_PATH = Path(
+    os.environ.get("TEO_GOOGLE_OAUTH_PATH", str(DATA_DIR / "google_oauth.json"))
+).expanduser()
 BACKUPS_DIR = DATA_DIR / "backups"
 UPLOADS_DIR = DATA_DIR / "uploads"
 CAPTURE_DIR = Path(os.environ.get("CAPTURE_DIR", str(DATA_DIR / "capture"))).expanduser()

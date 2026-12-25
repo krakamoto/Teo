@@ -397,6 +397,21 @@ CREATE TABLE IF NOT EXISTS planner_messages (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_planner_messages_thread ON planner_messages(thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS google_sync_links (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    google_container_id TEXT NOT NULL DEFAULT '',
+    google_item_id TEXT NOT NULL DEFAULT '',
+    last_pushed_hash TEXT NOT NULL DEFAULT '',
+    last_remote_updated TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_google_sync_links_entity ON google_sync_links(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_google_sync_links_remote ON google_sync_links(target_kind, google_container_id, google_item_id);
 """
 
 DELETABLE_TABLES = frozenset({
@@ -821,6 +836,30 @@ def _ensure_exam_v2_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_google_sync_tables(conn: sqlite3.Connection) -> None:
+    """Safely create google_sync_links table and indexes on existing DBs."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS google_sync_links (
+            id TEXT PRIMARY KEY,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            target_kind TEXT NOT NULL,
+            google_container_id TEXT NOT NULL DEFAULT '',
+            google_item_id TEXT NOT NULL DEFAULT '',
+            last_pushed_hash TEXT NOT NULL DEFAULT '',
+            last_remote_updated TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_google_sync_links_entity
+            ON google_sync_links(entity_type, entity_id);
+        CREATE INDEX IF NOT EXISTS idx_google_sync_links_remote
+            ON google_sync_links(target_kind, google_container_id, google_item_id);
+        """
+    )
+
+
 def _ensure_indexes(conn: sqlite3.Connection) -> None:
     """Ensure FK and query performance indexes exist on existing databases."""
     conn.executescript(
@@ -853,6 +892,7 @@ def init_db() -> None:
         for tbl in ("lesson_sources", "chat_messages", "lesson_doubts"):
             _ensure_table_updated_at(conn, tbl)
         _ensure_exam_v2_columns(conn)
+        _ensure_google_sync_tables(conn)
         _ensure_indexes(conn)
 
         defaults = {
@@ -896,6 +936,23 @@ def init_db() -> None:
                 '{"lecture_day_hours":2.5,"free_day_hours":6.0,'
                 '"rest_days":[6],"preferred_slot":"misto","notes":""}'
             ),
+            # Google Calendar & Tasks shared preferences (non-secret, synced across PC/laptop)
+            "gcal_calendar_id": "",
+            "gcal_calendar_name": "",
+            "gcal_tasklist_id": "",
+            "gcal_tasklist_name": "",
+            "gcal_sync_lessons": "true",
+            "gcal_sync_exams": "true",
+            "gcal_sync_goals_tasks": "true",
+            "gcal_sync_goals_calendar": "timed",
+            "gcal_bidir_tasks": "true",
+            "gcal_import_new_tasks": "true",
+            "gcal_bidir_exams": "false",
+            "gcal_timezone": "",
+            # Local-only Google sync settings (not synced across machines)
+            "google_local_auto_sync": "true",
+            "google_local_last_sync_at": "",
+            "google_local_last_error": "",
         }
         for key, value in task_model_defaults.items():
             conn.execute(
@@ -910,6 +967,8 @@ def is_syncable_setting(key: str) -> bool:
         bool(key)
         and key not in ("vault_path", "materials_path")
         and not key.startswith("sync_")
+        and not key.startswith("google_local_")
+        and not key.startswith("google_auth_")
     )
 
 
@@ -1044,6 +1103,12 @@ def get_sync_dump_payload(conn: sqlite3.Connection) -> dict[str, Any]:
             dict(r)
             for r in conn.execute(
                 "SELECT * FROM planner_messages ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+        ],
+        "google_sync_links": [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM google_sync_links ORDER BY updated_at ASC, id ASC"
             ).fetchall()
         ],
         "deletions": [
@@ -2031,6 +2096,54 @@ def merge_sync_payload(conn: sqlite3.Connection, payload: dict) -> None:
                     row.get("applied_at", ""),
                     row.get("model", ""),
                     int(row.get("tokens", 0)),
+                    remote_ts,
+                    rid,
+                ),
+            )
+
+    # 8n. Google Calendar & Tasks sync links (LWW on updated_at, soft status='active'|'deleted')
+    for row in payload.get("google_sync_links") or []:
+        rid = str(row.get("id") or "")
+        if not rid:
+            continue
+        existing = conn.execute(
+            "SELECT updated_at FROM google_sync_links WHERE id = ?", (rid,)
+        ).fetchone()
+        remote_ts = row.get("updated_at") or now_iso()
+        if existing is None:
+            conn.execute(
+                """INSERT OR IGNORE INTO google_sync_links
+                   (id, entity_type, entity_id, target_kind, google_container_id,
+                    google_item_id, last_pushed_hash, last_remote_updated, status, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    row.get("entity_type", ""),
+                    str(row.get("entity_id", "")),
+                    row.get("target_kind", ""),
+                    row.get("google_container_id", ""),
+                    row.get("google_item_id", ""),
+                    row.get("last_pushed_hash", ""),
+                    row.get("last_remote_updated", ""),
+                    row.get("status", "active"),
+                    remote_ts,
+                ),
+            )
+        elif remote_ts > (existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE google_sync_links SET
+                   entity_type=?, entity_id=?, target_kind=?, google_container_id=?,
+                   google_item_id=?, last_pushed_hash=?, last_remote_updated=?, status=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    row.get("entity_type", ""),
+                    str(row.get("entity_id", "")),
+                    row.get("target_kind", ""),
+                    row.get("google_container_id", ""),
+                    row.get("google_item_id", ""),
+                    row.get("last_pushed_hash", ""),
+                    row.get("last_remote_updated", ""),
+                    row.get("status", "active"),
                     remote_ts,
                     rid,
                 ),

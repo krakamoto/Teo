@@ -4613,6 +4613,13 @@ async function openSettingsModal(modalOpts = {}) {
       ${s.sync_last_at && s.sync_last_at > "2001" ? `<div class="small muted" style="margin-top:.3rem">Ultima sync: ${escapeHtml(s.sync_last_at.replace("T"," ").slice(0,16))} UTC</div>` : ""}
     </div>
 
+    <hr style="margin:1rem 0;opacity:.2" />
+    <div>
+      <div class="small" style="font-weight:600;margin-bottom:.35rem">📅 Google Calendar &amp; Tasks</div>
+      <div class="small muted" style="margin-bottom:.5rem">Sincronizza lezioni del semestre, esami e obiettivi di studio (bidirezionali su Google Tasks).</div>
+      <button id="set-open-google" type="button" class="btn btn-secondary btn-sm">Configura Google Calendar &amp; Tasks</button>
+    </div>
+
     <button id="set-save" class="btn btn-primary" style="margin-top:1rem">Salva impostazioni</button>
   `
   );
@@ -4626,6 +4633,15 @@ async function openSettingsModal(modalOpts = {}) {
         setTimeout(() => syncSection.classList.remove("settings-section-highlight"), 1500);
       });
     }
+  }
+
+  if ($("set-open-google")) {
+    $("set-open-google").onclick = () => {
+      closeModal();
+      if (window.TeoPlanner?.openGoogleSyncModal) {
+        window.TeoPlanner.openGoogleSyncModal();
+      }
+    };
   }
 
   $("set-sync-test").onclick = async () => {
@@ -5437,6 +5453,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   await loadBootstrap({ followHash: true });
+  if (window.TeoPlanner?.handleGoogleAuthQueryParams) {
+    await window.TeoPlanner.handleGoogleAuthQueryParams();
+  }
 });
 
 // ---------------------------------------------------------------------------

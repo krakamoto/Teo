@@ -23,6 +23,8 @@ from . import (
     capture_routes,
     exam_routes,
     exam_service,
+    google_sync_routes,
+    google_sync_service,
     notation,
     obsidian,
     pdf_utils,
@@ -70,19 +72,24 @@ async def lifespan(_: FastAPI):
     exam_service.recover_interrupted_sessions()
     _init_sync_settings()
     sync_client.set_event_loop(asyncio.get_running_loop())
+    google_sync_service.set_event_loop(asyncio.get_running_loop())
     quota_task = asyncio.create_task(quota.background_loop())
     sync_task = asyncio.create_task(_startup_sync())
     sync_loop_task = asyncio.create_task(sync_client.background_sync_loop())
+    google_sync_loop_task = asyncio.create_task(google_sync_service.background_google_sync_loop())
     vision_pipeline.capture_worker.start()
     yield
     await vision_pipeline.capture_worker.stop()
     sync_client.set_event_loop(None)
-    tasks = [quota_task, sync_task, sync_loop_task]
+    google_sync_service.set_event_loop(None)
+    tasks = [quota_task, sync_task, sync_loop_task, google_sync_loop_task]
     tasks.extend(t for t in exam_service._ACTIVE_GENERATION_TASKS.values() if not t.done())
     tasks.extend(t for t in exam_service._ACTIVE_SOLUTION_TASKS.values() if not t.done())
     tasks.extend(t for t in exam_service._ACTIVE_EXTRACTION_TASKS.values() if not t.done())
     if quota._pending_task and not quota._pending_task.done():
         tasks.append(quota._pending_task)
+    if google_sync_service._pending_sync_task and not google_sync_service._pending_sync_task.done():
+        tasks.append(google_sync_service._pending_sync_task)
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -184,6 +191,7 @@ app.include_router(sync_routes.router)
 app.include_router(capture_routes.router)
 app.include_router(exam_routes.router)
 app.include_router(planner_routes.router)
+app.include_router(google_sync_routes.router)
 app.include_router(vault_routes.router)
 app.include_router(webdav.router)
 app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")

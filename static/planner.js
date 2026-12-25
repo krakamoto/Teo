@@ -73,6 +73,7 @@
     semesters: [],
     allExams: [],
     calendarData: null,
+    googleStatus: null,
     // Goals tab
     goals: [],
     goalHorizon: "week", // "today" | "week" | "two_weeks" | "all"
@@ -265,15 +266,17 @@
   // -------------------------------------------------------------------------
 
   async function loadBasePlannerData() {
-    const [sumRes, semRes, exRes] = await Promise.all([
+    const [sumRes, semRes, exRes, gRes] = await Promise.all([
       api("/api/planner/summary"),
       api("/api/calendar/semesters"),
       api("/api/calendar/exams?include_past=true"),
+      api("/api/google/status").catch(() => null),
     ]);
     plannerState.summary = sumRes;
     if (sumRes?.study_profile) plannerState.profile = sumRes.study_profile;
     plannerState.semesters = semRes.semesters || [];
     plannerState.allExams = exRes.exams || [];
+    if (gRes) plannerState.googleStatus = gRes;
   }
 
   function getVisibleCalendarBounds() {
@@ -405,6 +408,15 @@
     const todayTodo = Number(plannerState.summary?.today_goals_todo || 0);
     const prof = plannerState.profile || {};
     const profSummary = `${prof.lecture_day_hours ?? 2.5}h / ${prof.free_day_hours ?? 6}h`;
+    const gStat = plannerState.googleStatus;
+    const gDotClass = !gStat?.connected
+      ? "is-disconnected"
+      : gStat.last_error || gStat.auth_error_paused
+        ? "is-error"
+        : "is-connected";
+    const gBtnTitle = gStat?.connected
+      ? `Google connesso (${gStat.account_email || "account Google"}) · ${gStat.linked_events_count || 0} eventi, ${gStat.linked_tasks_count || 0} task`
+      : "Collega Google Calendar e Google Tasks";
 
     root.innerHTML = `
       <header class="course-header planner-header">
@@ -423,6 +435,11 @@
           </button>
           <button type="button" id="btn-pl-semesters" class="btn btn-secondary btn-sm">Semestre &amp; Orario</button>
           <button type="button" id="btn-pl-profile" class="btn btn-secondary btn-sm">Preferenze studio</button>
+          <button type="button" id="btn-pl-google" class="btn btn-secondary btn-sm" title="${escapeHtml(gBtnTitle)}">
+            <span class="google-status-dot ${gDotClass}" aria-hidden="true"></span>
+            <span>Google Calendar</span>
+          </button>
+          ${gStat?.connected ? `<button type="button" id="btn-pl-google-sync-quick" class="btn btn-secondary btn-sm" title="Sincronizza ora con Google Calendar e Google Tasks">Sync Google</button>` : ""}
           <button type="button" id="btn-pl-export-ics" class="btn btn-secondary btn-sm">Esporta .ics</button>
           <button type="button" id="btn-pl-export-obs" class="btn btn-secondary btn-sm">Salva su Obsidian</button>
         </div>
@@ -453,6 +470,11 @@
     $("btn-pl-new-exam").onclick = () => openExamModal(null, plannerState.selectedDate);
     $("btn-pl-semesters").onclick = () => openSemesterManagerModal();
     $("btn-pl-profile").onclick = () => openStudyProfileModal();
+    $("btn-pl-google").onclick = () => openGoogleSyncModal();
+    const quickSyncBtn = $("btn-pl-google-sync-quick");
+    if (quickSyncBtn) {
+      quickSyncBtn.onclick = () => runGoogleSyncNow(quickSyncBtn);
+    }
     $("btn-pl-export-ics").onclick = () => openIcsExportModal();
     $("btn-pl-export-obs").onclick = () => openObsidianExportModal();
 
@@ -3266,6 +3288,529 @@
     };
   }
 
+  function formatGoogleSyncStats(stats) {
+    if (!stats) return "";
+    const parts = [];
+    const evTot = (stats.events_created || 0) + (stats.events_updated || 0) + (stats.events_deleted || 0);
+    const tkTot = (stats.tasks_created || 0) + (stats.tasks_updated || 0) + (stats.tasks_deleted || 0);
+    const pullTot =
+      (stats.pulled_tasks_updated || 0) +
+      (stats.pulled_tasks_created || 0) +
+      (stats.pulled_tasks_deleted || 0) +
+      (stats.pulled_exams_updated || 0);
+    if (evTot) {
+      parts.push(
+        `eventi: +${stats.events_created || 0}/~${stats.events_updated || 0}/-${stats.events_deleted || 0}`
+      );
+    }
+    if (tkTot) {
+      parts.push(
+        `task: +${stats.tasks_created || 0}/~${stats.tasks_updated || 0}/-${stats.tasks_deleted || 0}`
+      );
+    }
+    if (pullTot) {
+      parts.push(`aggiornati da Google: ${pullTot}`);
+    }
+    return parts.length ? parts.join(" · ") : "tutto già allineato";
+  }
+
+  async function runGoogleSyncNow(triggerBtn = null) {
+    if (triggerBtn) setButtonLoading(triggerBtn, true, "Sync...");
+    try {
+      const res = await api("/api/google/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ direction: "both", pull_teo_first: true }),
+      });
+      if (res.status) plannerState.googleStatus = res.status;
+      if (res.ok) {
+        toast(`Sync Google completata (${formatGoogleSyncStats(res.stats)})`);
+        await refreshPlannerAfterMutation();
+      } else {
+        toast(res.error || "Errore durante la sincronizzazione Google", "err");
+        if (isPlannerVisible()) renderPlannerShell();
+      }
+      return res;
+    } catch (err) {
+      toast(err.message || "Errore sincronizzazione Google", "err");
+      return { ok: false, error: err.message };
+    } finally {
+      if (triggerBtn) setButtonLoading(triggerBtn, false);
+    }
+  }
+
+  async function openGoogleSyncModal() {
+    let status;
+    try {
+      status = await api("/api/google/status");
+      plannerState.googleStatus = status;
+    } catch (err) {
+      toast(err.message || "Impossibile caricare stato Google", "err");
+      return;
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "planner-modal-stack google-sync-modal";
+
+    function renderModalContent(st, resources = null) {
+      const s = st.settings || {};
+      const connected = Boolean(st.connected);
+      const configured = Boolean(st.configured);
+      const dotClass = !connected
+        ? "is-disconnected"
+        : st.last_error || st.auth_error_paused
+          ? "is-error"
+          : "is-connected";
+      const lastSyncLabel = st.last_sync_at
+        ? `Ultima sync: ${st.last_sync_at.replace("T", " ").slice(0, 16)} UTC`
+        : "Nessuna sincronizzazione eseguita ancora";
+
+      const calOptions = [];
+      if (resources?.calendars?.length) {
+        resources.calendars.forEach((c) => {
+          const sel = c.id === s.gcal_calendar_id ? "selected" : "";
+          const badge = c.primary ? " (Principale)" : "";
+          calOptions.push(
+            `<option value="${escapeHtml(c.id)}" data-name="${escapeHtml(c.summary)}" ${sel}>${escapeHtml(c.summary + badge)}</option>`
+          );
+        });
+      }
+      if (s.gcal_calendar_id && !resources?.calendars?.some((c) => c.id === s.gcal_calendar_id)) {
+        calOptions.unshift(
+          `<option value="${escapeHtml(s.gcal_calendar_id)}" data-name="${escapeHtml(s.gcal_calendar_name || s.gcal_calendar_id)}" selected>${escapeHtml(s.gcal_calendar_name || s.gcal_calendar_id)}</option>`
+        );
+      }
+      if (!calOptions.length) {
+        calOptions.push(`<option value="" data-name="">Crea automaticamente "Teo — Università"</option>`);
+      }
+
+      const tlOptions = [];
+      if (resources?.tasklists?.length) {
+        resources.tasklists.forEach((tl) => {
+          const sel = tl.id === s.gcal_tasklist_id ? "selected" : "";
+          tlOptions.push(
+            `<option value="${escapeHtml(tl.id)}" data-name="${escapeHtml(tl.title)}" ${sel}>${escapeHtml(tl.title)}</option>`
+          );
+        });
+      }
+      if (s.gcal_tasklist_id && !resources?.tasklists?.some((tl) => tl.id === s.gcal_tasklist_id)) {
+        tlOptions.unshift(
+          `<option value="${escapeHtml(s.gcal_tasklist_id)}" data-name="${escapeHtml(s.gcal_tasklist_name || s.gcal_tasklist_id)}" selected>${escapeHtml(s.gcal_tasklist_name || s.gcal_tasklist_id)}</option>`
+        );
+      }
+      if (!tlOptions.length) {
+        tlOptions.push(`<option value="" data-name="">Crea automaticamente "Teo — Piano Studio"</option>`);
+      }
+
+      wrap.innerHTML = `
+        <div class="google-status-banner ${connected ? "is-connected" : ""}">
+          <div class="google-status-banner-main">
+            <span class="google-status-dot ${dotClass}" aria-hidden="true"></span>
+            <div>
+              <div style="font-weight:600;">
+                ${connected ? `Connesso come ${escapeHtml(st.account_email || "account Google")}` : "Google Calendar & Tasks non collegato"}
+              </div>
+              <div class="small muted">
+                ${connected ? `${escapeHtml(lastSyncLabel)} · ${st.linked_events_count || 0} eventi · ${st.linked_tasks_count || 0} task collegati` : "Sincronizza lezioni, esami e obiettivi (con checkbox bidirezionali) tra Teo, Google Calendar e telefono."}
+              </div>
+            </div>
+          </div>
+          ${
+            connected
+              ? `<div class="row-gap">
+                   <button type="button" id="btn-gcal-sync-now" class="btn btn-primary btn-sm">Sincronizza ora</button>
+                   <button type="button" id="btn-gcal-disconnect" class="btn btn-ghost btn-sm">Scollega</button>
+                 </div>`
+              : ""
+          }
+        </div>
+
+        ${
+          st.last_error
+            ? `<div class="google-alert google-alert-err small">${escapeHtml(st.last_error)}</div>`
+            : ""
+        }
+        ${
+          st.redirect_uri_warning
+            ? `<div class="google-alert google-alert-warn small">${escapeHtml(st.redirect_uri_warning)}</div>`
+            : ""
+        }
+
+        <details class="google-setup-details" ${!connected ? "open" : ""}>
+          <summary class="google-setup-summary">
+            <span>1. Credenziali OAuth 2.0 (Google Cloud Console)</span>
+            <span class="small muted">${configured ? `Configurate (${escapeHtml(st.client_id_hint)})` : "Da configurare"}</span>
+          </summary>
+          <div class="google-setup-body">
+            <ol class="google-guide-list small muted">
+              <li>Apri <strong>Google Cloud Console</strong> → crea (o seleziona) un progetto gratuito.</li>
+              <li>In <strong>API e servizi → Libreria</strong> abilita sia <strong>Google Calendar API</strong> sia <strong>Google Tasks API</strong>.</li>
+              <li>In <strong>Schermata consenso OAuth</strong> (Esterno) aggiungiti come <em>Utente di test</em> (oppure clicca <em>Pubblica app</em> per evitare il rinnovo ogni 7 giorni su account Gmail personale).</li>
+              <li>In <strong>Credenziali → Crea credenziali → ID client OAuth</strong> scegli <strong>Applicazione desktop</strong>, scarica il file <code>client_secret_*.json</code> e caricalo qui sotto.</li>
+            </ol>
+            <div class="small muted google-multipc-note">
+              <strong>PC fisso + Portatile + Server:</strong> carica lo stesso file <code>.json</code> anche sul portatile e clicca <em>Connetti con Google</em>. Calendario, lista Tasks e mappature vengono sincronizzati tramite il tuo server Teo per evitare duplicati (sul server centrale non serve collegare Google).
+            </div>
+
+            <div class="row-gap wrap" style="align-items:center;">
+              <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                Carica file JSON Google
+                <input id="gcal-json-file" type="file" accept=".json,application/json" style="display:none;" />
+              </label>
+              <span class="small muted">oppure incolla il JSON / inserisci Client ID e Secret manualmente</span>
+            </div>
+
+            <textarea id="gcal-raw-json" class="input input-full" rows="3" placeholder='Incolla qui il contenuto di client_secret_....json (opzionale)'></textarea>
+
+            <div class="planner-form-grid">
+              <div>
+                <label class="small muted">Client ID</label>
+                <input id="gcal-client-id" type="text" class="input input-full" placeholder="${configured ? escapeHtml(st.client_id_hint) : "xxxx.apps.googleusercontent.com"}" />
+              </div>
+              <div>
+                <label class="small muted">Client Secret</label>
+                <input id="gcal-client-secret" type="password" class="input input-full" placeholder="${st.has_client_secret ? "Configurato — lascia vuoto per mantenerlo" : "GOCSPX-..."}" />
+              </div>
+            </div>
+
+            ${
+              st.redirect_uri_hint
+                ? `<div class="small muted google-redirect-row">
+                     <span>URI reindirizzamento (solo se usi client Web): <code>${escapeHtml(st.redirect_uri_hint)}</code></span>
+                     <button type="button" id="btn-gcal-copy-uri" class="btn btn-ghost btn-sm">Copia</button>
+                   </div>`
+                : ""
+            }
+
+            <div class="row-gap wrap" style="justify-content:space-between;margin-top:4px;">
+              <div class="row-gap">
+                <button type="button" id="btn-gcal-save-creds" class="btn btn-secondary btn-sm">Salva credenziali</button>
+                <button type="button" id="btn-gcal-connect" class="btn btn-primary btn-sm" ${!configured ? "disabled" : ""}>
+                  ${connected ? "Ricollega account Google" : "Connetti con Google"}
+                </button>
+              </div>
+              ${
+                configured
+                  ? `<button type="button" id="btn-gcal-delete-creds" class="btn btn-ghost btn-sm" style="color:var(--danger);">Rimuovi credenziali</button>`
+                  : ""
+              }
+            </div>
+          </div>
+        </details>
+
+        <div class="google-options-section ${!connected ? "is-dimmed" : ""}">
+          <div class="row-gap" style="justify-content:space-between;align-items:center;">
+            <strong class="small">2. Destinazioni &amp; Opzioni di sincronizzazione</strong>
+            ${
+              connected
+                ? `<div class="row-gap">
+                     <button type="button" id="btn-gcal-reload-res" class="btn btn-ghost btn-sm">Ricarica liste</button>
+                     <button type="button" id="btn-gcal-ensure-def" class="btn btn-ghost btn-sm">Usa calendari dedicati Teo</button>
+                   </div>`
+                : ""
+            }
+          </div>
+
+          <div class="planner-form-grid">
+            <div>
+              <label class="small muted">Calendario Google (lezioni, esami, blocchi)</label>
+              <select id="gcal-cal-select" class="input input-full" ${!connected ? "disabled" : ""}>${calOptions.join("")}</select>
+            </div>
+            <div>
+              <label class="small muted">Lista Google Tasks (obiettivi studio)</label>
+              <select id="gcal-tl-select" class="input input-full" ${!connected ? "disabled" : ""}>${tlOptions.join("")}</select>
+            </div>
+          </div>
+
+          <div class="planner-form-grid">
+            <div>
+              <label class="small muted">Blocchi di studio su Google Calendar</label>
+              <select id="gcal-goals-cal-mode" class="input input-full">
+                <option value="timed" ${s.gcal_sync_goals_calendar === "timed" ? "selected" : ""}>Solo obiettivi giornalieri con orario (consigliato)</option>
+                <option value="all" ${s.gcal_sync_goals_calendar === "all" ? "selected" : ""}>Tutti gli obiettivi giornalieri</option>
+                <option value="off" ${s.gcal_sync_goals_calendar === "off" ? "selected" : ""}>Disattivato (solo Google Tasks)</option>
+              </select>
+            </div>
+            <div>
+              <label class="small muted">Fuso orario (IANA)</label>
+              <input id="gcal-timezone" type="text" class="input input-full" value="${escapeHtml(s.gcal_timezone || "Europe/Rome")}" placeholder="Europe/Rome" />
+            </div>
+          </div>
+
+          <div class="google-checks-grid">
+            <label class="checkbox-label"><input id="gcal-sync-lessons" type="checkbox" ${s.gcal_sync_lessons !== false ? "checked" : ""} /> Lezioni del semestre (ricorrenti con pause ed eccezioni)</label>
+            <label class="checkbox-label"><input id="gcal-sync-exams" type="checkbox" ${s.gcal_sync_exams !== false ? "checked" : ""} /> Esami (Scritto / Orale con promemoria 24h e 2h)</label>
+            <label class="checkbox-label"><input id="gcal-sync-tasks" type="checkbox" ${s.gcal_sync_goals_tasks !== false ? "checked" : ""} /> Obiettivi giornalieri e settimanali su <strong>Google Tasks</strong> (visibili in Google Calendar con spunta)</label>
+            <label class="checkbox-label"><input id="gcal-bidir-tasks" type="checkbox" ${s.gcal_bidir_tasks !== false ? "checked" : ""} /> Sync <strong>bidirezionale</strong> task (spunta, titolo e scadenza da Google → Teo)</label>
+            <label class="checkbox-label"><input id="gcal-import-tasks" type="checkbox" ${s.gcal_import_new_tasks !== false ? "checked" : ""} /> Importa nuovi task creati direttamente nella lista Google Tasks</label>
+            <label class="checkbox-label"><input id="gcal-bidir-exams" type="checkbox" ${s.gcal_bidir_exams ? "checked" : ""} /> Aggiorna data/orario/luogo esami se spostati su Google Calendar</label>
+            <label class="checkbox-label"><input id="gcal-local-auto" type="checkbox" ${s.google_local_auto_sync !== false ? "checked" : ""} /> Sincronizzazione automatica su questo PC (ogni 5 min e ad ogni modifica)</label>
+          </div>
+        </div>
+
+        <div class="row-gap" style="justify-content:flex-end;margin-top:6px;">
+          <button type="button" id="btn-gcal-close" class="btn btn-ghost btn-sm">Chiudi</button>
+          <button type="button" id="btn-gcal-save-opts" class="btn btn-secondary btn-sm">Salva opzioni</button>
+          ${connected ? `<button type="button" id="btn-gcal-save-and-sync" class="btn btn-primary btn-sm">Salva e sincronizza</button>` : ""}
+        </div>
+      `;
+
+      // Bind file upload for Google JSON
+      const fileInput = wrap.querySelector("#gcal-json-file");
+      if (fileInput) {
+        fileInput.onchange = () => {
+          const f = fileInput.files?.[0];
+          if (!f) return;
+          const reader = new FileReader();
+          reader.onload = async () => {
+            const text = String(reader.result || "");
+            wrap.querySelector("#gcal-raw-json").value = text;
+            try {
+              const updated = await api("/api/google/credentials", {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ raw_json: text }),
+              });
+              plannerState.googleStatus = updated;
+              toast("Credenziali Google caricate: ora clicca 'Connetti con Google'");
+              renderModalContent(updated, resources);
+            } catch (err) {
+              toast(err.message || "File JSON credenziali non valido", "err");
+            }
+          };
+          reader.readAsText(f);
+        };
+      }
+
+      const copyBtn = wrap.querySelector("#btn-gcal-copy-uri");
+      if (copyBtn && st.redirect_uri_hint) {
+        copyBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(st.redirect_uri_hint);
+            toast("URI copiato negli appunti");
+          } catch {
+            toast(st.redirect_uri_hint);
+          }
+        };
+      }
+
+      wrap.querySelector("#btn-gcal-save-creds").onclick = async () => {
+        const btn = wrap.querySelector("#btn-gcal-save-creds");
+        setButtonLoading(btn, true, "Salvataggio...");
+        try {
+          const updated = await api("/api/google/credentials", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              raw_json: wrap.querySelector("#gcal-raw-json").value.trim(),
+              client_id: wrap.querySelector("#gcal-client-id").value.trim(),
+              client_secret: wrap.querySelector("#gcal-client-secret").value.trim(),
+            }),
+          });
+          plannerState.googleStatus = updated;
+          toast("Credenziali Google salvate");
+          renderModalContent(updated, resources);
+        } catch (err) {
+          toast(err.message || "Errore salvataggio credenziali", "err");
+        } finally {
+          setButtonLoading(btn, false);
+        }
+      };
+
+      wrap.querySelector("#btn-gcal-connect").onclick = async () => {
+        const btn = wrap.querySelector("#btn-gcal-connect");
+        setButtonLoading(btn, true, "Apertura Google...");
+        try {
+          const res = await api("/api/google/oauth/start");
+          window.location.href = res.auth_url;
+        } catch (err) {
+          toast(err.message || "Impossibile avviare il login Google", "err");
+          setButtonLoading(btn, false);
+        }
+      };
+
+      const delCredsBtn = wrap.querySelector("#btn-gcal-delete-creds");
+      if (delCredsBtn) {
+        delCredsBtn.onclick = async () => {
+          if (!confirm("Rimuovere completamente le credenziali OAuth Google salvate su questo PC?")) return;
+          try {
+            const updated = await api("/api/google/credentials", { method: "DELETE" });
+            plannerState.googleStatus = updated;
+            toast("Credenziali Google rimosse da questo PC");
+            renderModalContent(updated, null);
+            if (isPlannerVisible()) renderPlannerShell();
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        };
+      }
+
+      const discBtn = wrap.querySelector("#btn-gcal-disconnect");
+      if (discBtn) {
+        discBtn.onclick = async () => {
+          if (!confirm("Scollegare l'account Google su questo PC? (Gli eventi già su Google non verranno cancellati.)")) return;
+          try {
+            const updated = await api("/api/google/disconnect", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ clear_credentials: false }),
+            });
+            plannerState.googleStatus = updated;
+            toast("Account Google scollegato");
+            renderModalContent(updated, null);
+            if (isPlannerVisible()) renderPlannerShell();
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        };
+      }
+
+      const syncNowBtn = wrap.querySelector("#btn-gcal-sync-now");
+      if (syncNowBtn) {
+        syncNowBtn.onclick = async () => {
+          const res = await runGoogleSyncNow(syncNowBtn);
+          if (res?.status) renderModalContent(res.status, resources);
+        };
+      }
+
+      const reloadResBtn = wrap.querySelector("#btn-gcal-reload-res");
+      if (reloadResBtn) {
+        reloadResBtn.onclick = async () => {
+          setButtonLoading(reloadResBtn, true, "Caricamento...");
+          try {
+            const freshRes = await api("/api/google/resources");
+            renderModalContent(plannerState.googleStatus || st, freshRes);
+            toast("Liste Google aggiornate");
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            setButtonLoading(reloadResBtn, false);
+          }
+        };
+      }
+
+      const ensureDefBtn = wrap.querySelector("#btn-gcal-ensure-def");
+      if (ensureDefBtn) {
+        ensureDefBtn.onclick = async () => {
+          setButtonLoading(ensureDefBtn, true, "Creazione...");
+          try {
+            const defRes = await api("/api/google/resources/ensure-defaults", { method: "POST" });
+            const freshRes = await api("/api/google/resources").catch(() => resources);
+            if (defRes.status) plannerState.googleStatus = defRes.status;
+            toast("Calendario e lista dedicati Teo selezionati");
+            renderModalContent(plannerState.googleStatus || st, freshRes);
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            setButtonLoading(ensureDefBtn, false);
+          }
+        };
+      }
+
+      async function saveOptionsFromForm() {
+        const calSel = wrap.querySelector("#gcal-cal-select");
+        const tlSel = wrap.querySelector("#gcal-tl-select");
+        const calOpt = calSel?.selectedOptions?.[0];
+        const tlOpt = tlSel?.selectedOptions?.[0];
+        const payload = {
+          gcal_sync_lessons: wrap.querySelector("#gcal-sync-lessons").checked,
+          gcal_sync_exams: wrap.querySelector("#gcal-sync-exams").checked,
+          gcal_sync_goals_tasks: wrap.querySelector("#gcal-sync-tasks").checked,
+          gcal_sync_goals_calendar: wrap.querySelector("#gcal-goals-cal-mode").value,
+          gcal_bidir_tasks: wrap.querySelector("#gcal-bidir-tasks").checked,
+          gcal_import_new_tasks: wrap.querySelector("#gcal-import-tasks").checked,
+          gcal_bidir_exams: wrap.querySelector("#gcal-bidir-exams").checked,
+          gcal_timezone: wrap.querySelector("#gcal-timezone").value.trim(),
+          google_local_auto_sync: wrap.querySelector("#gcal-local-auto").checked,
+        };
+        if (connected && calSel && calSel.value) {
+          payload.gcal_calendar_id = calSel.value;
+          payload.gcal_calendar_name = calOpt?.dataset?.name || calOpt?.textContent || "";
+        }
+        if (connected && tlSel && tlSel.value) {
+          payload.gcal_tasklist_id = tlSel.value;
+          payload.gcal_tasklist_name = tlOpt?.dataset?.name || tlOpt?.textContent || "";
+        }
+        const updated = await api("/api/google/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        plannerState.googleStatus = updated;
+        return updated;
+      }
+
+      wrap.querySelector("#btn-gcal-close").onclick = closeModal;
+      wrap.querySelector("#btn-gcal-save-opts").onclick = async () => {
+        const btn = wrap.querySelector("#btn-gcal-save-opts");
+        setButtonLoading(btn, true, "Salvataggio...");
+        try {
+          const updated = await saveOptionsFromForm();
+          toast("Opzioni Google salvate");
+          renderModalContent(updated, resources);
+          if (isPlannerVisible()) renderPlannerShell();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          setButtonLoading(btn, false);
+        }
+      };
+
+      const saveSyncBtn = wrap.querySelector("#btn-gcal-save-and-sync");
+      if (saveSyncBtn) {
+        saveSyncBtn.onclick = async () => {
+          setButtonLoading(saveSyncBtn, true, "Sincronizzazione...");
+          try {
+            await saveOptionsFromForm();
+            const res = await runGoogleSyncNow(null);
+            if (res?.status) renderModalContent(res.status, resources);
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            setButtonLoading(saveSyncBtn, false);
+          }
+        };
+      }
+    }
+
+    openModal("Google Calendar & Tasks", wrap);
+    renderModalContent(status, null);
+
+    if (status.connected) {
+      api("/api/google/resources")
+        .then((res) => {
+          if (wrap.isConnected) {
+            renderModalContent(plannerState.googleStatus || status, res);
+          }
+        })
+        .catch(() => {
+          // Keep current selected IDs visible even if offline
+        });
+    }
+  }
+
+  async function handleGoogleAuthQueryParams() {
+    const params = new URLSearchParams(window.location.search);
+    const authRes = params.get("google_auth");
+    if (!authRes) return;
+    const authErr = params.get("google_error") || "";
+    params.delete("google_auth");
+    params.delete("google_error");
+    const cleanQuery = params.toString();
+    const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${window.location.hash}`;
+    history.replaceState(null, "", cleanUrl);
+
+    if (authRes === "ok") {
+      toast("Account Google collegato! Avvio apertura configurazione...");
+      await open("calendar", { updateHash: false });
+      await openGoogleSyncModal();
+    } else {
+      toast(`Collegamento Google non riuscito: ${authErr || "annullato"}`, "err");
+      await open("calendar", { updateHash: false });
+      await openGoogleSyncModal();
+    }
+  }
+
   function openIcsExportModal() {
     const wrap = document.createElement("div");
     wrap.className = "planner-modal-stack";
@@ -3378,6 +3923,8 @@
     init,
     open,
     refreshSidebarWidget,
+    openGoogleSyncModal,
+    handleGoogleAuthQueryParams,
     onCoursesChanged() {
       if (isPlannerVisible()) {
         refreshPlannerAfterMutation();
