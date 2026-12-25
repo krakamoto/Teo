@@ -4,6 +4,7 @@ import re
 import shutil
 import tempfile
 import unicodedata
+import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -782,3 +783,384 @@ def find_missing_attachments(
         if resolve_attachment(root, course_folder, clean_name) is None:
             missing.append(clean_name)
     return missing
+
+
+# ---------------------------------------------------------------------------
+# Obsidian URI, File State, Wikilinks/Backlinks & Surgical Markdown Patching
+# ---------------------------------------------------------------------------
+
+_WIKILINK_SCAN_RE = re.compile(
+    r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)|(!?)\[\[([^\]|#]+)(#[^\]|]+)?(\|[^\]]+)?\]\]"
+)
+_MD_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+
+
+def build_obsidian_uri(
+    vault_root: Path,
+    rel_path: str,
+    vault_name_override: str = "",
+) -> str:
+    """Build an `obsidian://open?vault=...&file=...` deep-link for a vault note."""
+    raw_rel = (rel_path or "").strip().replace("\\", "/").lstrip("/")
+    if not raw_rel:
+        return ""
+    vault_name = (vault_name_override or "").strip()
+    if not vault_name:
+        try:
+            vault_name = vault_root.expanduser().resolve().name
+        except Exception:
+            vault_name = vault_root.name
+    if not vault_name:
+        return ""
+    if raw_rel.lower().endswith(".md"):
+        file_param = raw_rel[:-3]
+    else:
+        file_param = raw_rel
+    return (
+        "obsidian://open?vault="
+        + urllib.parse.quote(vault_name, safe="")
+        + "&file="
+        + urllib.parse.quote(file_param, safe="/")
+    )
+
+
+def get_vault_file_state(vault_root: Path, rel_path: str) -> dict[str, Any]:
+    """Return lightweight stat info (`exists`, `mtime_ns`, `mtime_iso`, `size`) for a vault note."""
+    clean_rel = (rel_path or "").strip()
+    if not clean_rel:
+        return {"exists": False, "mtime_ns": None, "mtime_iso": "", "size": 0}
+    try:
+        target = safe_vault_path(vault_root, clean_rel)
+        if not target.is_file():
+            return {"exists": False, "mtime_ns": None, "mtime_iso": "", "size": 0}
+        st = target.stat()
+        return {
+            "exists": True,
+            "mtime_ns": st.st_mtime_ns,
+            "mtime_iso": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+            "size": st.st_size,
+        }
+    except (ValueError, OSError):
+        return {"exists": False, "mtime_ns": None, "mtime_iso": "", "size": 0}
+
+
+def _strip_code_spans_keep_lines(text: str) -> str:
+    def _blank(match: re.Match[str]) -> str:
+        return "\n" * match.group(0).count("\n")
+
+    return _WIKILINK_SCAN_RE.sub(
+        lambda m: _blank(m) if m.group(1) else m.group(0),
+        text or "",
+    )
+
+
+def _index_course_lessons_for_links(course_lessons: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    by_stem: dict[str, dict[str, Any]] = {}
+    by_norm: dict[str, dict[str, Any]] = {}
+    by_num: dict[int, dict[str, Any]] = {}
+    for lesson in course_lessons or []:
+        rel = (lesson.get("obsidian_rel_path") or "").strip()
+        if rel:
+            stem = Path(rel).stem
+            by_stem[stem.lower()] = lesson
+            by_stem[rel.replace("\\", "/").lstrip("/").lower()] = lesson
+            if rel.lower().endswith(".md"):
+                by_stem[rel.replace("\\", "/").lstrip("/")[:-3].lower()] = lesson
+            p_stem, stem_title = split_prefix_and_title(stem)
+            if stem_title:
+                by_norm.setdefault(normalize_title(stem_title), lesson)
+            if p_stem.isdigit():
+                by_num.setdefault(int(p_stem), lesson)
+        title = (lesson.get("title") or "").strip()
+        if title:
+            by_norm.setdefault(normalize_title(title), lesson)
+        pref = (lesson.get("number_prefix") or "").strip()
+        if pref.isdigit():
+            by_num.setdefault(int(pref), lesson)
+        if title and pref:
+            by_stem.setdefault(f"{pref} {title}".lower(), lesson)
+    return {"by_stem": by_stem, "by_norm": by_norm, "by_num": by_num}
+
+
+def _resolve_wikilink_target(
+    target: str,
+    indexes: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    clean = (target or "").strip().replace("\\", "/")
+    if not clean:
+        return None
+    low = clean.lower()
+    if low.endswith(".md"):
+        low_no_ext = low[:-3]
+    else:
+        low_no_ext = low
+    by_stem = indexes["by_stem"]
+    by_norm = indexes["by_norm"]
+    by_num = indexes["by_num"]
+
+    for key in (low, low_no_ext, Path(low_no_ext).name):
+        if key in by_stem:
+            return by_stem[key]
+
+    base_name = Path(clean).stem
+    norm_full = normalize_title(base_name)
+    if norm_full and norm_full in by_norm:
+        return by_norm[norm_full]
+
+    pref, stem_title = split_prefix_and_title(base_name)
+    if stem_title:
+        norm_title = normalize_title(stem_title)
+        if norm_title and norm_title in by_norm:
+            return by_norm[norm_title]
+    if pref.isdigit() and int(pref) in by_num:
+        cand = by_num[int(pref)]
+        if not stem_title:
+            return cand
+        cand_words = set(normalize_title(cand.get("title") or "").split())
+        tgt_words = set(normalize_title(stem_title).split())
+        if not cand_words or not tgt_words or len(cand_words & tgt_words) >= 1:
+            return cand
+    return None
+
+
+def _build_vault_note_fallback_index(vault_root: Path, course_folder: str) -> dict[str, str]:
+    """Quickly map lowercase note stems inside course_folder (if available) to rel_paths."""
+    out: dict[str, str] = {}
+    if not vault_root.is_dir():
+        return out
+    try:
+        folder_path = safe_vault_path(vault_root, course_folder) if course_folder else vault_root
+    except ValueError:
+        return out
+    if not folder_path.is_dir():
+        return out
+    root = vault_root.expanduser().resolve()
+    try:
+        for cur, _, filenames in root_walk(folder_path):
+            for fname in filenames:
+                if not fname.endswith(".md") or fname.lower() in IGNORED_NOTE_NAMES:
+                    continue
+                rel = str((cur / fname).relative_to(root))
+                out.setdefault(Path(fname).stem.lower(), rel)
+    except OSError:
+        pass
+    return out
+
+
+def _extract_snippet_for_target(text: str, target_raw: str) -> str:
+    for line in (text or "").splitlines():
+        if f"[[{target_raw}" in line:
+            cleaned = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", lambda m: (m.group(2) or m.group(1)).strip(), line)
+            cleaned = re.sub(r"^[#>\-*\s]+", "", cleaned).strip()
+            if len(cleaned) > 110:
+                return cleaned[:107].rstrip() + "…"
+            return cleaned
+    return ""
+
+
+def extract_lesson_links(
+    content_md: str,
+    lesson_id: str,
+    course_lessons: list[dict[str, Any]],
+    vault_root: Path,
+    course_folder: str = "",
+    vault_name_override: str = "",
+) -> dict[str, Any]:
+    """Extract outgoing `[[wikilink]]`s and course-internal backlinks for a lesson."""
+    indexes = _index_course_lessons_for_links(course_lessons)
+    root = vault_root.expanduser().resolve()
+    vault_fallback: dict[str, str] | None = None
+
+    outgoing: list[dict[str, Any]] = []
+    seen_out: set[str] = set()
+    for m in _WIKILINK_SCAN_RE.finditer(content_md or ""):
+        if m.group(1) or m.group(2) == "!":
+            continue
+        target = (m.group(3) or "").strip()
+        if not target:
+            continue
+        dedup_key = target.lower()
+        if dedup_key in seen_out:
+            continue
+        seen_out.add(dedup_key)
+        alias_raw = (m.group(5) or "").lstrip("|").strip()
+        label = alias_raw or Path(target).stem
+        matched = _resolve_wikilink_target(target, indexes)
+        if matched is not None:
+            rel = (matched.get("obsidian_rel_path") or "").strip()
+            uri = build_obsidian_uri(root, rel, vault_name_override) if rel else ""
+            outgoing.append(
+                {
+                    "target": target,
+                    "alias": alias_raw,
+                    "label": label,
+                    "resolved": True,
+                    "lesson_id": matched.get("id") or "",
+                    "number_prefix": matched.get("number_prefix") or "",
+                    "title": matched.get("title") or label,
+                    "obsidian_rel_path": rel,
+                    "obsidian_uri": uri,
+                }
+            )
+        else:
+            if vault_fallback is None:
+                vault_fallback = _build_vault_note_fallback_index(root, course_folder)
+            rel = vault_fallback.get(Path(target).stem.lower(), "")
+            uri = build_obsidian_uri(root, rel, vault_name_override) if rel else ""
+            outgoing.append(
+                {
+                    "target": target,
+                    "alias": alias_raw,
+                    "label": label,
+                    "resolved": bool(rel),
+                    "lesson_id": "",
+                    "number_prefix": "",
+                    "title": label,
+                    "obsidian_rel_path": rel,
+                    "obsidian_uri": uri,
+                }
+            )
+
+    backlinks: list[dict[str, Any]] = []
+    seen_back: set[str] = set()
+    for other in course_lessons or []:
+        oid = other.get("id") or ""
+        if not oid or oid == lesson_id or oid in seen_back:
+            continue
+        other_md = other.get("content_md") or ""
+        if "[[" not in other_md:
+            continue
+        for m in _WIKILINK_SCAN_RE.finditer(other_md):
+            if m.group(1) or m.group(2) == "!":
+                continue
+            target = (m.group(3) or "").strip()
+            if not target:
+                continue
+            matched = _resolve_wikilink_target(target, indexes)
+            if matched is not None and matched.get("id") == lesson_id:
+                seen_back.add(oid)
+                rel = (other.get("obsidian_rel_path") or "").strip()
+                backlinks.append(
+                    {
+                        "lesson_id": oid,
+                        "number_prefix": other.get("number_prefix") or "",
+                        "title": other.get("title") or "",
+                        "obsidian_rel_path": rel,
+                        "obsidian_uri": build_obsidian_uri(root, rel, vault_name_override) if rel else "",
+                        "snippet": _extract_snippet_for_target(other_md, target),
+                    }
+                )
+                break
+
+    return {"outgoing": outgoing, "backlinks": backlinks}
+
+
+def apply_markdown_patch(
+    raw_text: str,
+    *,
+    target_heading: str = "",
+    insert_mode: str = "end_of_section",
+    anchor_text: str = "",
+    patch_md: str = "",
+) -> dict[str, Any]:
+    """Deterministically insert a surgical Markdown block while preserving YAML frontmatter."""
+    clean_patch = (patch_md or "").strip("\r\n").rstrip()
+    if not clean_patch.strip():
+        raise ValueError("Il contenuto della patch non può essere vuoto")
+
+    meta, body = parse_frontmatter(raw_text or "")
+    has_frontmatter = bool(meta)
+    lines = body.splitlines()
+    patch_lines = clean_patch.splitlines()
+
+    insert_idx: int | None = None
+    applied_location = "In fondo alla nota"
+
+    norm_mode = (insert_mode or "end_of_section").strip().lower()
+    clean_anchor = (anchor_text or "").strip()
+
+    # 1. Exact/whitespace-normalized unique anchor match
+    if norm_mode == "after_anchor" and clean_anchor:
+        exact_matches = [i for i, ln in enumerate(lines) if clean_anchor in ln]
+        if len(exact_matches) == 1:
+            insert_idx = exact_matches[0] + 1
+            applied_location = "Subito dopo il punto indicato"
+        else:
+            norm_anchor = re.sub(r"\s+", " ", clean_anchor).lower()
+            fuzzy_matches = [
+                i for i, ln in enumerate(lines) if norm_anchor in re.sub(r"\s+", " ", ln).lower()
+            ]
+            if len(fuzzy_matches) == 1:
+                insert_idx = fuzzy_matches[0] + 1
+                applied_location = "Subito dopo il punto indicato"
+
+    # 2. Target heading section end
+    clean_heading = (target_heading or "").strip()
+    if insert_idx is None and clean_heading and norm_mode != "end_of_note":
+        clean_heading_text = re.sub(r"^#{1,6}\s+", "", clean_heading).strip()
+        norm_tgt = normalize_title(clean_heading_text)
+        heading_hits: list[tuple[int, int, str]] = []
+        for idx, ln in enumerate(lines):
+            hm = _MD_HEADING_LINE_RE.match(ln)
+            if not hm:
+                continue
+            lvl = len(hm.group(1))
+            htxt = hm.group(2).strip()
+            if normalize_title(htxt) == norm_tgt or (
+                norm_tgt and (norm_tgt in normalize_title(htxt) or normalize_title(htxt) in norm_tgt)
+            ):
+                heading_hits.append((idx, lvl, htxt))
+        if heading_hits:
+            h_idx, h_lvl, matched_title = heading_hits[0]
+            end_idx = len(lines)
+            for j in range(h_idx + 1, len(lines)):
+                hm = _MD_HEADING_LINE_RE.match(lines[j])
+                if hm and len(hm.group(1)) <= h_lvl:
+                    end_idx = j
+                    break
+            # Back up over trailing blank lines inside the section
+            while end_idx > h_idx + 1 and not lines[end_idx - 1].strip():
+                end_idx -= 1
+            insert_idx = end_idx
+            applied_location = f"In fondo a «{matched_title}»"
+
+    # 3. Fallback: end of note
+    if insert_idx is None:
+        end_idx = len(lines)
+        while end_idx > 0 and not lines[end_idx - 1].strip():
+            end_idx -= 1
+        insert_idx = end_idx
+        applied_location = "In fondo alla nota"
+
+    before = lines[:insert_idx]
+    after = lines[insert_idx:]
+
+    block: list[str] = []
+    if before and before[-1].strip():
+        block.append("")
+    block.extend(patch_lines)
+    if after and after[0].strip():
+        block.append("")
+
+    new_lines = before + block + after
+    new_body = "\n".join(new_lines).lstrip("\r\n").rstrip() + "\n"
+    patched_raw = serialize_frontmatter(meta, new_body) if has_frontmatter else new_body
+
+    # Build compact diff preview hunks (2 context lines before/after)
+    ctx_before = [ln for ln in before[-3:] if ln is not None]
+    ctx_after = [ln for ln in after[:3] if ln is not None]
+    diff_hunks: list[dict[str, str]] = []
+    for ln in ctx_before[-2:]:
+        diff_hunks.append({"type": "ctx", "text": ln})
+    for ln in patch_lines:
+        diff_hunks.append({"type": "add", "text": ln})
+    for ln in ctx_after[:2]:
+        diff_hunks.append({"type": "ctx", "text": ln})
+
+    return {
+        "patched_raw": patched_raw,
+        "patched_body": new_body,
+        "applied_location": applied_location,
+        "added_lines": len(patch_lines),
+        "diff_hunks": diff_hunks,
+    }

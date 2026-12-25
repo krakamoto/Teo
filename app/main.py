@@ -1,11 +1,13 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ from . import (
     obsidian,
     pdf_utils,
     planner_routes,
+    planner_service,
     prompts,
     quota,
     sync_client,
@@ -204,6 +207,8 @@ app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static
 
 class SettingsUpdate(BaseModel):
     vault_path: str | None = None
+    obsidian_vault_name: str | None = None
+    ui_theme: str | None = None
     materials_path: str | None = None
     theory_model: str | None = None
     chat_model: str | None = None
@@ -325,6 +330,23 @@ class DoubtCreateRequest(BaseModel):
 class IntegrateDoubtsRequest(BaseModel):
     model: str = ""
     save_to_obsidian: bool = True
+
+
+class ProposePatchRequest(BaseModel):
+    message_id: str | None = None
+    doubt_ids: list[str] | None = None
+    instruction: str = ""
+    model: str = ""
+
+
+class ApplyPatchRequest(BaseModel):
+    base_mtime_ns: int | None = None
+    target_heading: str = ""
+    insert_mode: str = "end_of_section"
+    anchor_text: str = ""
+    patch_md: str
+    doubt_ids: list[str] | None = None
+    force: bool = False
 
 
 class QuizGenerateRequest(BaseModel):
@@ -725,6 +747,26 @@ def _format_lesson_summary(conn, lesson_row: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _vault_name_override(conn) -> str:
+    return (get_setting(conn, "obsidian_vault_name", "") or "").strip()
+
+
+def _resolved_vault_name(raw_settings: dict[str, str]) -> str:
+    override = (raw_settings.get("obsidian_vault_name") or "").strip()
+    if override:
+        return override
+    vp = (raw_settings.get("vault_path") or "").strip()
+    if not vp:
+        return ""
+    try:
+        return Path(vp).expanduser().resolve().name
+    except Exception:
+        return Path(vp).name
+
+
+_STATIC_ASSET_RE = re.compile(r'((?:href|src)="/static/([^"?]+))(?:\?[^"]*)?(")')
+
+
 @app.get("/")
 def serve_index():
     index_path = STATIC_DIR / "index.html"
@@ -732,12 +774,7 @@ def serve_index():
         raise HTTPException(status_code=404, detail="Frontend non trovato")
     ver = _compute_code_version()
     html = index_path.read_text(encoding="utf-8")
-    html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={ver}"')
-    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={ver}"')
-    html = html.replace('src="/static/exam.js"', f'src="/static/exam.js?v={ver}"')
-    html = html.replace('src="/static/planner.js"', f'src="/static/planner.js?v={ver}"')
-    html = html.replace('href="/static/teo-icon.svg"', f'href="/static/teo-icon.svg?v={ver}"')
-    html = html.replace('src="/static/teo-icon.svg"', f'src="/static/teo-icon.svg?v={ver}"')
+    html = _STATIC_ASSET_RE.sub(lambda m: f'{m.group(1)}?v={ver}{m.group(3)}', html)
     return HTMLResponse(content=html, headers=NO_CACHE_HEADERS)
 
 
@@ -787,6 +824,7 @@ def api_get_settings():
         "settings": _public_settings(raw_settings),
         "vault_exists": vault_ok,
         "materials_exists": mat_ok,
+        "resolved_vault_name": _resolved_vault_name(raw_settings),
     }
 
 
@@ -806,6 +844,16 @@ async def api_update_settings(payload: SettingsUpdate):
         updates: list[tuple[str, str]] = []
         if payload.vault_path is not None:
             updates.append(("vault_path", payload.vault_path.strip()))
+        if payload.obsidian_vault_name is not None:
+            updates.append(("obsidian_vault_name", payload.obsidian_vault_name.strip()))
+        if payload.ui_theme is not None:
+            theme_val = payload.ui_theme.strip().lower()
+            if theme_val not in ("dark", "carta"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Tema non valido (usa: dark, carta)",
+                )
+            updates.append(("ui_theme", theme_val))
         if payload.materials_path is not None:
             updates.append(("materials_path", payload.materials_path.strip()))
         if payload.theory_model is not None:
@@ -885,6 +933,7 @@ async def api_update_settings(payload: SettingsUpdate):
         "settings": _public_settings(raw_settings),
         "vault_exists": vault_ok,
         "materials_exists": mat_ok,
+        "resolved_vault_name": _resolved_vault_name(raw_settings),
     }
 
 
@@ -1001,13 +1050,17 @@ def api_list_courses():
             SELECT c.*,
                    COALESCE(ls.total_lessons, 0) AS total_lessons,
                    COALESCE(ls.completed_lessons, 0) AS completed_lessons,
+                   COALESCE(ls.in_progress_lessons, 0) AS in_progress_lessons,
+                   COALESCE(ls.last_lesson_updated_at, '') AS last_lesson_updated_at,
                    COALESCE(db.pending_doubts, 0) AS pending_doubts,
                    COALESCE(eb.exam_items_count, 0) AS exam_items_count
             FROM courses c
             LEFT JOIN (
                 SELECT course_id,
                        COUNT(*) AS total_lessons,
-                       SUM(CASE WHEN status = 'completata' THEN 1 ELSE 0 END) AS completed_lessons
+                       SUM(CASE WHEN status = 'completata' THEN 1 ELSE 0 END) AS completed_lessons,
+                       SUM(CASE WHEN status = 'in_corso' THEN 1 ELSE 0 END) AS in_progress_lessons,
+                       MAX(updated_at) AS last_lesson_updated_at
                 FROM lessons
                 GROUP BY course_id
             ) ls ON ls.course_id = c.id
@@ -1027,6 +1080,149 @@ def api_list_courses():
             """
         ).fetchall()
     return {"courses": [dict(r) for r in rows]}
+
+
+@app.get("/api/dashboard/today")
+def api_dashboard_today():
+    today = date.today()
+    today_iso = today.isoformat()
+    with get_db() as conn:
+        raw_settings = get_all_settings(conn)
+        root = _vault_root(conn)
+        vault_exists = root.is_dir()
+        vault_override = (raw_settings.get("obsidian_vault_name") or "").strip()
+        vault_name = _resolved_vault_name(raw_settings)
+
+        course_rows = conn.execute(
+            """
+            SELECT c.*,
+                   COALESCE(ls.total_lessons, 0) AS total_lessons,
+                   COALESCE(ls.completed_lessons, 0) AS completed_lessons,
+                   COALESCE(ls.in_progress_lessons, 0) AS in_progress_lessons,
+                   COALESCE(ls.last_lesson_updated_at, '') AS last_lesson_updated_at,
+                   COALESCE(db.pending_doubts, 0) AS pending_doubts,
+                   COALESCE(eb.exam_items_count, 0) AS exam_items_count
+            FROM courses c
+            LEFT JOIN (
+                SELECT course_id,
+                       COUNT(*) AS total_lessons,
+                       SUM(CASE WHEN status = 'completata' THEN 1 ELSE 0 END) AS completed_lessons,
+                       SUM(CASE WHEN status = 'in_corso' THEN 1 ELSE 0 END) AS in_progress_lessons,
+                       MAX(updated_at) AS last_lesson_updated_at
+                FROM lessons
+                GROUP BY course_id
+            ) ls ON ls.course_id = c.id
+            LEFT JOIN (
+                SELECT l.course_id, COUNT(*) AS pending_doubts
+                FROM lesson_doubts d
+                JOIN lessons l ON l.id = d.lesson_id
+                WHERE d.integrated = 0
+                GROUP BY l.course_id
+            ) db ON db.course_id = c.id
+            LEFT JOIN (
+                SELECT course_id, COUNT(*) AS exam_items_count
+                FROM exam_bank_items
+                GROUP BY course_id
+            ) eb ON eb.course_id = c.id
+            ORDER BY ls.last_lesson_updated_at DESC, c.created_at DESC
+            """
+        ).fetchall()
+
+        courses_map = {r["id"]: r["name"] for r in course_rows}
+        courses: list[dict[str, Any]] = []
+        resume_candidates: list[dict[str, Any]] = []
+        for cr in course_rows:
+            cdict = dict(cr)
+            last_row = conn.execute(
+                """
+                SELECT id, course_id, position, number_prefix, title, status,
+                       obsidian_rel_path, updated_at
+                FROM lessons
+                WHERE course_id = ?
+                ORDER BY CASE WHEN status = 'in_corso' THEN 0 ELSE 1 END ASC,
+                         updated_at DESC, position ASC
+                LIMIT 1
+                """,
+                (cr["id"],),
+            ).fetchone()
+            last_lesson = None
+            if last_row:
+                ld = dict(last_row)
+                ld["course_name"] = cr["name"]
+                missing = _is_obsidian_note_missing(root, vault_exists, ld.get("obsidian_rel_path"))
+                ld["obsidian_missing"] = missing
+                ld["obsidian_uri"] = (
+                    obsidian.build_obsidian_uri(root, ld.get("obsidian_rel_path") or "", vault_override)
+                    if ld.get("obsidian_rel_path") and not missing
+                    else ""
+                )
+                last_lesson = ld
+                resume_candidates.append(ld)
+            cdict["last_lesson"] = last_lesson
+            courses.append(cdict)
+
+        resume_lesson = None
+        if resume_candidates:
+            wip = [x for x in resume_candidates if x.get("status") == "in_corso"]
+            pool = wip if wip else resume_candidates
+            pool.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+            resume_lesson = pool[0]
+
+        exam_rows = conn.execute(
+            """
+            SELECT * FROM calendar_exams
+            WHERE status = 'pianificato' AND exam_date >= ?
+            ORDER BY exam_date ASC, start_time ASC
+            LIMIT 5
+            """,
+            (today_iso,),
+        ).fetchall()
+        upcoming_exams = []
+        for er in exam_rows:
+            ex = planner_service.serialize_exam(er, courses_map)
+            ex["days_left"] = (planner_service.parse_iso_date(ex["exam_date"]) - today).days
+            upcoming_exams.append(ex)
+        exams_map = {e["id"]: e for e in upcoming_exams}
+
+        goal_rows = conn.execute(
+            """
+            SELECT * FROM study_goals
+            WHERE granularity = 'daily' AND target_date = ?
+            ORDER BY CASE WHEN status = 'todo' THEN 0 ELSE 1 END ASC,
+                     sort_order ASC, created_at ASC
+            """,
+            (today_iso,),
+        ).fetchall()
+        today_goals = [
+            planner_service.serialize_goal(gr, courses_map, exams_map)
+            for gr in goal_rows
+        ]
+
+        pending_doubts_total = conn.execute(
+            "SELECT COUNT(*) FROM lesson_doubts WHERE integrated = 0"
+        ).fetchone()[0]
+        capture_jobs_total = conn.execute("SELECT COUNT(*) FROM capture_jobs").fetchone()[0]
+        capture_jobs_pending = conn.execute(
+            "SELECT COUNT(*) FROM capture_jobs WHERE status IN ('uploaded', 'queued', 'processing', 'pending', 'running')"
+        ).fetchone()[0]
+
+    return {
+        "today": today_iso,
+        "courses": courses,
+        "resume_lesson": resume_lesson,
+        "upcoming_exams": upcoming_exams,
+        "today_goals": today_goals,
+        "activity": {
+            "pending_doubts_total": pending_doubts_total,
+            "capture_jobs_pending": capture_jobs_pending,
+            "capture_jobs_total": capture_jobs_total,
+        },
+        "vault": {
+            "exists": vault_exists,
+            "path": raw_settings.get("vault_path", ""),
+            "vault_name": vault_name,
+        },
+    }
 
 
 @app.post("/api/courses")
@@ -1182,11 +1378,13 @@ def api_list_lessons(course_id: str):
     with get_db() as conn:
         course = _sync_course_notation_from_vault(conn, _get_course_or_404(conn, course_id))
         root = _vault_root(conn)
+        vault_override = _vault_name_override(conn)
         vault_exists = root.is_dir()
         rows = conn.execute(
             """
             SELECT l.id, l.course_id, l.position, l.number_prefix, l.title, l.status,
                    l.obsidian_rel_path, l.created_at, l.updated_at,
+                   LENGTH(COALESCE(l.content_md, '')) AS content_length,
                    CASE WHEN LENGTH(TRIM(COALESCE(l.content_md, ''))) > 0 THEN 1 ELSE 0 END AS has_content,
                    COALESCE(src.c, 0) AS sources_count,
                    COALESCE(dbt.pending_c, 0) AS pending_doubts_count,
@@ -1243,6 +1441,11 @@ def api_list_lessons(course_id: str):
             summary["best_quiz"] = best_by_lesson.get(summary["id"])
             missing = _is_obsidian_note_missing(root, vault_exists, summary.get("obsidian_rel_path"))
             summary["obsidian_missing"] = missing
+            summary["obsidian_uri"] = (
+                obsidian.build_obsidian_uri(root, summary.get("obsidian_rel_path") or "", vault_override)
+                if summary.get("obsidian_rel_path") and not missing
+                else ""
+            )
             if missing:
                 missing_count += 1
             if summary.get("position") != idx or (summary.get("number_prefix") or "").strip() != f"{idx:03d}":
@@ -1542,7 +1745,16 @@ def api_get_lesson_detail(lesson_id: str):
                 (lesson_id,),
             ).fetchall()
         ]
+        course_lessons = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, position, number_prefix, title, obsidian_rel_path, content_md "
+                "FROM lessons WHERE course_id = ? ORDER BY position ASC, created_at ASC, id ASC",
+                (lesson["course_id"],),
+            ).fetchall()
+        ]
         root = _vault_root(conn)
+        vault_override = _vault_name_override(conn)
         prior = _get_prior_lessons(
             conn,
             lesson["course_id"],
@@ -1551,8 +1763,26 @@ def api_get_lesson_detail(lesson_id: str):
             course_folder=course.get("obsidian_folder") or "",
         )
         summary = _format_lesson_summary(conn, lesson)
-        summary["obsidian_missing"] = _is_obsidian_note_missing(
+        missing = _is_obsidian_note_missing(
             root, root.is_dir(), summary.get("obsidian_rel_path")
+        )
+        summary["obsidian_missing"] = missing
+        summary["content_length"] = len(lesson.get("content_md") or "")
+        summary["obsidian_uri"] = (
+            obsidian.build_obsidian_uri(root, summary.get("obsidian_rel_path") or "", vault_override)
+            if summary.get("obsidian_rel_path") and not missing
+            else ""
+        )
+        obsidian_links = obsidian.extract_lesson_links(
+            lesson.get("content_md") or "",
+            lesson_id,
+            course_lessons,
+            root,
+            course.get("obsidian_folder") or "",
+            vault_override,
+        )
+        obsidian_file_state = obsidian.get_vault_file_state(
+            root, summary.get("obsidian_rel_path") or ""
         )
         missing_attachments = obsidian.find_missing_attachments(
             root, course.get("obsidian_folder") or "", lesson.get("content_md") or ""
@@ -1563,7 +1793,31 @@ def api_get_lesson_detail(lesson_id: str):
         "sources": sources,
         "doubts": doubts,
         "prior_lessons": prior,
+        "obsidian_links": obsidian_links,
+        "obsidian_file_state": obsidian_file_state,
         "missing_attachments": missing_attachments,
+    }
+
+
+@app.get("/api/lessons/{lesson_id}/obsidian-state")
+def api_get_lesson_obsidian_state(lesson_id: str):
+    with get_db() as conn:
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        root = _vault_root(conn)
+        vault_override = _vault_name_override(conn)
+        rel = (lesson.get("obsidian_rel_path") or "").strip()
+        file_state = obsidian.get_vault_file_state(root, rel)
+        uri = (
+            obsidian.build_obsidian_uri(root, rel, vault_override)
+            if rel and file_state.get("exists")
+            else ""
+        )
+    return {
+        "lesson_id": lesson_id,
+        "obsidian_rel_path": rel,
+        "obsidian_uri": uri,
+        "file_state": file_state,
+        "lesson_updated_at": lesson.get("updated_at") or "",
     }
 
 
@@ -2686,6 +2940,302 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
             yield _sse({"type": "error", "message": str(exc)})
 
     return _sse_response(event_stream())
+
+
+# ---------------------------------------------------------------------------
+# Surgical Obsidian Patching (propose + conflict-safe apply)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/lessons/{lesson_id}/propose-patch")
+async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest):
+    def _prepare():
+        with get_db() as conn:
+            lesson = _get_lesson_or_404(conn, lesson_id)
+            course = _get_course_or_404(conn, lesson["course_id"])
+            root = _vault_root(conn)
+            rel = (lesson.get("obsidian_rel_path") or "").strip()
+            file_state = obsidian.get_vault_file_state(root, rel)
+            raw_md = lesson.get("content_md") or ""
+            body_md = raw_md
+            if file_state.get("exists") and rel:
+                try:
+                    note = obsidian.read_vault_note(root, rel)
+                    raw_md = note["raw"]
+                    body_md = note["body"]
+                except Exception:
+                    pass
+
+            doubts_rows = []
+            if payload.doubt_ids:
+                placeholders = ",".join("?" for _ in payload.doubt_ids)
+                doubts_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM lesson_doubts WHERE lesson_id = ? AND id IN ({placeholders}) ORDER BY created_at ASC",
+                        (lesson_id, *payload.doubt_ids),
+                    ).fetchall()
+                ]
+            elif not payload.message_id:
+                doubts_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM lesson_doubts WHERE lesson_id = ? AND integrated = 0 ORDER BY created_at ASC",
+                        (lesson_id,),
+                    ).fetchall()
+                ]
+
+            focus_text = (payload.instruction or "").strip()
+            chat_excerpt = ""
+            if payload.message_id:
+                msg_row = conn.execute(
+                    "SELECT * FROM chat_messages WHERE id = ? AND lesson_id = ?",
+                    (payload.message_id, lesson_id),
+                ).fetchone()
+                if msg_row:
+                    msg_dict = dict(msg_row)
+                    focus_parts = []
+                    if msg_dict.get("role") == "assistant":
+                        prev_user = conn.execute(
+                            "SELECT content FROM chat_messages "
+                            "WHERE lesson_id = ? AND role = 'user' AND created_at <= ? AND id != ? "
+                            "ORDER BY created_at DESC LIMIT 1",
+                            (lesson_id, msg_dict["created_at"], msg_dict["id"]),
+                        ).fetchone()
+                        if prev_user and prev_user["content"]:
+                            focus_parts.append(f"Domanda studente: {prev_user['content']}")
+                        focus_parts.append(f"Risposta tutor:\n{msg_dict['content']}")
+                    else:
+                        focus_parts.append(f"Messaggio studente:\n{msg_dict['content']}")
+                    if focus_text:
+                        focus_parts.append(f"Istruzione aggiuntiva: {focus_text}")
+                    focus_text = "\n\n".join(focus_parts)
+            elif not doubts_rows and not focus_text:
+                recent_chat = conn.execute(
+                    "SELECT role, content FROM chat_messages WHERE lesson_id = ? ORDER BY created_at DESC LIMIT 6",
+                    (lesson_id,),
+                ).fetchall()
+                if recent_chat:
+                    chat_excerpt = "\n".join(
+                        f"{'Studente' if r['role'] == 'user' else 'Tutor'}: {r['content']}"
+                        for r in reversed(recent_chat)
+                    )
+
+            if not doubts_rows and not focus_text and not chat_excerpt:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Seleziona un messaggio, almeno un dubbio o inserisci un'istruzione per proporre la patch.",
+                )
+
+            model = (
+                (payload.model or "").strip()
+                or get_setting(conn, "chat_model", "")
+                or get_setting(conn, "theory_model", DEFAULT_THEORY_MODEL)
+            )
+            prior = _get_prior_lessons(
+                conn,
+                lesson["course_id"],
+                lesson["position"],
+                vault_root=root,
+                course_folder=course.get("obsidian_folder") or "",
+            )
+            course_notation = _get_filtered_notation_for_lesson(
+                conn, course, lesson, prior, root=root
+            )
+        return (
+            lesson,
+            course,
+            root,
+            rel,
+            file_state,
+            raw_md,
+            body_md,
+            doubts_rows,
+            focus_text,
+            chat_excerpt,
+            prior,
+            course_notation,
+            model,
+        )
+
+    (
+        lesson,
+        course,
+        root,
+        rel,
+        file_state,
+        raw_md,
+        body_md,
+        doubts_rows,
+        focus_text,
+        chat_excerpt,
+        prior,
+        course_notation,
+        model,
+    ) = await asyncio.to_thread(_prepare)
+
+    prompt = prompts.build_propose_patch_prompt(
+        course_name=course["name"],
+        lesson_title=lesson["title"],
+        lesson_md=body_md,
+        focus_text=focus_text,
+        doubts=doubts_rows,
+        chat_excerpt=chat_excerpt,
+        prior_lessons=prior,
+        course_notation=course_notation,
+    )
+
+    data, usage_data = await agy_client.run_prompt_json(
+        prompt,
+        schema=prompts.PATCH_JSON_SCHEMA,
+        model=model,
+        purpose="chiarimenti",
+    )
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=502, detail="Risposta non valida dal modello per la proposta patch")
+
+    patch_md = str(data.get("patch_md") or "").strip()
+    if not patch_md:
+        raise HTTPException(status_code=502, detail="Il modello non ha prodotto testo per la patch")
+
+    patch_md, _ = vault_maintenance.normalize_wikilinks_text(
+        patch_md,
+        root,
+        course_folder=course.get("obsidian_folder") or "",
+    )
+    target_heading = str(data.get("target_heading") or "").strip()
+    insert_mode = str(data.get("insert_mode") or "end_of_section").strip().lower()
+    if insert_mode not in ("end_of_section", "after_anchor", "end_of_note"):
+        insert_mode = "end_of_section"
+    anchor_text = str(data.get("anchor_text") or "").strip()
+    summary = str(data.get("summary") or "Aggiunta chiarimento alla nota").strip()
+
+    preview = obsidian.apply_markdown_patch(
+        raw_md,
+        target_heading=target_heading,
+        insert_mode=insert_mode,
+        anchor_text=anchor_text,
+        patch_md=patch_md,
+    )
+
+    return {
+        "base_mtime_ns": file_state.get("mtime_ns"),
+        "obsidian_rel_path": rel,
+        "target_heading": target_heading,
+        "insert_mode": insert_mode,
+        "anchor_text": anchor_text,
+        "patch_md": patch_md,
+        "summary": summary,
+        "applied_location": preview["applied_location"],
+        "added_lines": preview["added_lines"],
+        "diff_hunks": preview["diff_hunks"],
+        "doubt_ids": [d["id"] for d in doubts_rows],
+        "usage": usage_data or {},
+    }
+
+
+@app.post("/api/lessons/{lesson_id}/apply-patch")
+def api_apply_lesson_patch(lesson_id: str, payload: ApplyPatchRequest):
+    if not (payload.patch_md or "").strip():
+        raise HTTPException(status_code=400, detail="Il testo della patch non può essere vuoto")
+
+    with get_db() as conn:
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        course = _get_course_or_404(conn, lesson["course_id"])
+        root = _vault_root(conn)
+        vault_override = _vault_name_override(conn)
+        rel = (lesson.get("obsidian_rel_path") or "").strip()
+        file_state = obsidian.get_vault_file_state(root, rel)
+
+        if (
+            file_state.get("exists")
+            and payload.base_mtime_ns is not None
+            and not payload.force
+            and file_state.get("mtime_ns") != payload.base_mtime_ns
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Il file è stato modificato su Obsidian dopo la generazione della patch. "
+                    "Ricarica la nota o scegli 'Applica comunque'."
+                ),
+            )
+
+        raw_md = lesson.get("content_md") or ""
+        if file_state.get("exists") and rel:
+            try:
+                note = obsidian.read_vault_note(root, rel)
+                raw_md = note["raw"]
+            except Exception:
+                pass
+
+        patch_clean, _ = vault_maintenance.normalize_wikilinks_text(
+            payload.patch_md,
+            root,
+            course_folder=course.get("obsidian_folder") or "",
+        )
+        try:
+            res_patch = obsidian.apply_markdown_patch(
+                raw_md,
+                target_heading=payload.target_heading,
+                insert_mode=payload.insert_mode,
+                anchor_text=payload.anchor_text,
+                patch_md=patch_clean,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        obs_res = None
+        new_rel = rel
+        body_to_store = res_patch["patched_body"]
+        clean_title = obsidian.sanitize_obsidian_title(lesson["title"])
+        if root.is_dir() and (rel or (course.get("obsidian_folder") or "").strip()):
+            try:
+                obs_res = obsidian.save_lesson_to_vault(
+                    vault_root=root,
+                    course_name=course["name"],
+                    course_folder=course.get("obsidian_folder") or "",
+                    obsidian_rel_path=rel,
+                    number_prefix=lesson.get("number_prefix") or "",
+                    title=clean_title,
+                    status=lesson["status"],
+                    content_md=body_to_store,
+                )
+                new_rel = obs_res.get("rel_path") or rel
+            except (FileNotFoundError, ValueError) as exc:
+                obs_res = {"error": str(exc)}
+
+        ts = now_iso()
+        conn.execute(
+            "UPDATE lessons SET content_md = ?, obsidian_rel_path = ?, updated_at = ? WHERE id = ?",
+            (body_to_store, new_rel, ts, lesson_id),
+        )
+        if payload.doubt_ids:
+            placeholders = ",".join("?" for _ in payload.doubt_ids)
+            conn.execute(
+                f"UPDATE lesson_doubts SET integrated = 1, updated_at = ? WHERE lesson_id = ? AND id IN ({placeholders})",
+                (ts, lesson_id, *payload.doubt_ids),
+            )
+        updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
+        updated["content_length"] = len(body_to_store)
+        new_file_state = obsidian.get_vault_file_state(root, new_rel)
+        obs_uri = (
+            obsidian.build_obsidian_uri(root, new_rel, vault_override)
+            if new_rel and new_file_state.get("exists")
+            else ""
+        )
+        updated["obsidian_uri"] = obs_uri
+        updated["obsidian_missing"] = bool(new_rel and not new_file_state.get("exists"))
+
+    sync_client.schedule_push()
+    return {
+        "lesson": updated,
+        "obsidian": obs_res,
+        "obsidian_uri": obs_uri,
+        "file_state": new_file_state,
+        "applied_location": res_patch["applied_location"],
+        "added_lines": res_patch["added_lines"],
+    }
 
 
 # ---------------------------------------------------------------------------

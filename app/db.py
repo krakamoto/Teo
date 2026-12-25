@@ -953,6 +953,9 @@ def init_db() -> None:
             "google_local_auto_sync": "true",
             "google_local_last_sync_at": "",
             "google_local_last_error": "",
+            # UI & Obsidian companion defaults
+            "obsidian_vault_name": "",
+            "ui_theme": "dark",
         }
         for key, value in task_model_defaults.items():
             conn.execute(
@@ -965,7 +968,7 @@ def is_syncable_setting(key: str) -> bool:
     """Return True if a settings key should be synchronized across clients."""
     return (
         bool(key)
-        and key not in ("vault_path", "materials_path")
+        and key not in ("vault_path", "materials_path", "obsidian_vault_name")
         and not key.startswith("sync_")
         and not key.startswith("google_local_")
         and not key.startswith("google_auth_")

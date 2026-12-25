@@ -910,3 +910,108 @@ Restituisci **SOLO** il corpo Markdown della nota (SENZA frontmatter YAML `---` 
 {existing_block}{extra_block}
 ### LEZIONI GIÀ GENERATE FINORA
 {lessons_text}"""
+
+
+PATCH_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "target_heading": {"type": "string"},
+        "insert_mode": {
+            "type": "string",
+            "enum": ["end_of_section", "after_anchor", "end_of_note"],
+        },
+        "anchor_text": {"type": "string"},
+        "patch_md": {"type": "string"},
+        "summary": {"type": "string"},
+    },
+    "required": ["target_heading", "insert_mode", "anchor_text", "patch_md", "summary"],
+}
+
+
+def build_propose_patch_prompt(
+    course_name: str,
+    lesson_title: str,
+    lesson_md: str,
+    *,
+    focus_text: str = "",
+    doubts: list[dict[str, Any]] | None = None,
+    chat_excerpt: str = "",
+    prior_lessons: list[dict[str, Any]] | None = None,
+    course_notation: str = "",
+) -> str:
+    """Build prompt to generate a small surgical Markdown/LaTeX patch for an Obsidian note."""
+    prior_list = prior_lessons or []
+    prior_lines = []
+    for p in prior_list[-12:]:
+        pref = (p.get("number_prefix") or "").strip()
+        title = (p.get("title") or "").strip()
+        stem = (p.get("obsidian_stem") or "").strip()
+        label = f"{pref} {title}".strip()
+        if stem:
+            prior_lines.append(f"- [[{stem}]] ({label})")
+        else:
+            prior_lines.append(f"- {label}")
+    prior_block = (
+        "\n".join(prior_lines)
+        if prior_lines
+        else "(Nessuna lezione precedente — prima lezione del corso.)"
+    )
+
+    doubts_block = ""
+    if doubts:
+        lines = [
+            f"- **{d.get('topic') or 'Punto critico'}**: {d.get('detail') or ''}".strip()
+            for d in doubts
+        ]
+        doubts_block = "\n### PUNTI CRITICI DA CHIARIRE\n" + "\n".join(lines) + "\n"
+
+    focus_block = (
+        f"\n### CONTENUTO / RISPOSTA DA INTEGRARE\n{focus_text.strip()[:6000]}\n"
+        if (focus_text or "").strip()
+        else ""
+    )
+    chat_block = (
+        f"\n### ESTRATTO CHAT RECENTE\n{chat_excerpt.strip()[:5000]}\n"
+        if (chat_excerpt or "").strip()
+        else ""
+    )
+    notation_block = (
+        f"\n### NOTAZIONE DEL CORSO (rispetta questi simboli)\n{course_notation.strip()[:6000]}\n"
+        if (course_notation or "").strip()
+        else ""
+    )
+
+    headings = [
+        m.group(0).strip()
+        for m in re.finditer(r"^#{1,4}\s+.+$", lesson_md or "", flags=re.MULTILINE)
+    ]
+    headings_block = (
+        "\n".join(headings[:40]) if headings else "(Nessun heading presente nella nota.)"
+    )
+
+    note_excerpt = _strip_frontmatter_and_deltas(lesson_md)[:14000]
+
+    return f"""Sei un tutor universitario rigoroso. Lo studente studia e modifica questa nota direttamente su Obsidian e vuole **inserire una patch chirurgica** (NON riscrivere la nota).
+
+Corso: **{course_name}**
+Lezione: **{lesson_title}**
+
+### ISOLAMENTO CRONOLOGICO (OBBLIGATORIO)
+Puoi citare tramite `[[wikilink]]` **solo** le seguenti lezioni precedenti (MAI lezioni future):
+{prior_block}
+{notation_block}{doubts_block}{focus_block}{chat_block}
+### HEADING ESISTENTI NELLA NOTA
+{headings_block}
+
+### ESTRATTO NOTA ATTUALE (da Obsidian)
+{note_excerpt or "(Nota ancora vuota.)"}
+
+### REGOLE DI OUTPUT (SOLO JSON conforme allo schema)
+1. `patch_md`: scrivi **SOLO il breve blocco Markdown/LaTeX da aggiungere** (tipicamente 3–12 righe, ad esempio un callout Obsidian `> [!tip] ...`, `> [!info] ...` oppure un breve chiarimento mirato). NON includere frontmatter YAML e NON riscrivere paragrafi già presenti.
+2. `target_heading`: copia **esattamente** uno degli heading elencati sopra in cui inserire la patch (senza `#` iniziali). Se la nota è vuota o va in fondo, lascia stringa vuota `""`.
+3. `insert_mode`:
+   - `"end_of_section"` (preferito): inserisce in fondo alla sezione `target_heading`.
+   - `"after_anchor"`: solo se fornisci in `anchor_text` una singola riga/frase **esatta e univoca** presa dalla nota sopra.
+   - `"end_of_note"`: in fondo alla nota.
+4. `summary`: una singola frase breve in italiano che spiega cosa aggiunge la patch.
+5. Usa LaTeX pulito (`$...$` inline, `$$...$$` display)."""

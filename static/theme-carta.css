@@ -1,0 +1,405 @@
+/* ---------------------------------------------------------------------------
+   Tema Carta Accademica — Modalità chiara editoriale per Teo
+   Attivato via html[data-theme="carta"]
+   --------------------------------------------------------------------------- */
+
+html[data-theme="carta"] {
+  --bg: #f6f2ea;
+  --bg-elevated: #efeae0;
+  --surface: #fcfaf6;
+  --surface-solid: #fcfaf6;
+  --surface-2: #f2ede3;
+  --surface-3: #e7e0d2;
+  --border: #dfd7c7;
+  --border-strong: #cdc2ae;
+
+  --text: #1e2024;
+  --text-soft: #3d424b;
+  --muted: #6f6a60;
+
+  --accent: #1d4ed8;
+  --accent-strong: #1e40af;
+  --accent-soft: rgba(29, 78, 216, 0.10);
+  --nebula: #6d28d9;
+  --nebula-soft: rgba(109, 40, 217, 0.10);
+
+  --success: #047857;
+  --success-soft: rgba(4, 120, 87, 0.11);
+  --warning: #b45309;
+  --warning-soft: rgba(180, 83, 9, 0.13);
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.11);
+
+  --obsidian: #6d28d9;
+  --obsidian-soft: rgba(109, 40, 217, 0.10);
+
+  --shadow-sm: 0 3px 12px rgba(30, 32, 36, 0.06);
+  --shadow-lg: 0 18px 44px rgba(30, 32, 36, 0.12);
+}
+
+html[data-theme="carta"] body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+html[data-theme="carta"] ::-webkit-scrollbar-thumb {
+  background: rgba(111, 106, 96, 0.28);
+}
+html[data-theme="carta"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(111, 106, 96, 0.45);
+}
+
+html[data-theme="carta"] .icon-rail {
+  background: #eae4d8;
+  border-right-color: var(--border);
+}
+html[data-theme="carta"] .rail-btn {
+  color: #5c574e;
+}
+html[data-theme="carta"] .rail-btn:hover {
+  background: rgba(30, 32, 36, 0.06);
+  color: var(--text);
+}
+html[data-theme="carta"] .rail-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(29, 78, 216, 0.26);
+}
+html[data-theme="carta"] .rail-dot {
+  border-color: #eae4d8;
+}
+
+html[data-theme="carta"] .sidebar {
+  background: #efeae0;
+  border-right-color: var(--border);
+}
+html[data-theme="carta"] .main-area {
+  background-color: var(--bg);
+  background-image: none;
+}
+
+html[data-theme="carta"] .course-item {
+  background: rgba(252, 250, 246, 0.65);
+  border-color: transparent;
+}
+html[data-theme="carta"] .course-item:hover {
+  background: var(--surface);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .course-item.active {
+  background: var(--surface);
+  border-color: rgba(29, 78, 216, 0.34);
+  box-shadow: inset 3px 0 0 var(--accent), var(--shadow-sm);
+}
+html[data-theme="carta"] .course-ring-track {
+  stroke: #d9d0c0;
+}
+
+html[data-theme="carta"] .input,
+html[data-theme="carta"] select.input,
+html[data-theme="carta"] textarea.input {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+html[data-theme="carta"] .input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.14);
+}
+html[data-theme="carta"] .btn-primary {
+  background: linear-gradient(135deg, #1d4ed8, #2563eb);
+  border-color: rgba(29, 78, 216, 0.5);
+  color: #ffffff;
+  box-shadow: 0 2px 10px rgba(29, 78, 216, 0.22);
+}
+html[data-theme="carta"] .btn-success {
+  background: linear-gradient(135deg, #047857, #059669);
+  border-color: rgba(4, 120, 87, 0.45);
+  color: #ffffff;
+}
+html[data-theme="carta"] .btn-secondary {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+html[data-theme="carta"] .btn-secondary:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+html[data-theme="carta"] .btn-obsidian {
+  background: rgba(109, 40, 217, 0.10);
+  border-color: rgba(109, 40, 217, 0.34);
+  color: #5b21b6;
+}
+html[data-theme="carta"] .btn-obsidian:hover:not(:disabled) {
+  background: rgba(109, 40, 217, 0.16);
+}
+html[data-theme="carta"] .kbd-hint {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--muted);
+}
+
+html[data-theme="carta"] .card,
+html[data-theme="carta"] .course-progress-block,
+html[data-theme="carta"] .lesson-card,
+html[data-theme="carta"] .mc-module,
+html[data-theme="carta"] .mc-kpi,
+html[data-theme="carta"] .today-card,
+html[data-theme="carta"] .welcome-card,
+html[data-theme="carta"] .usage-widget,
+html[data-theme="carta"] .sync-widget,
+html[data-theme="carta"] .modal-box,
+html[data-theme="carta"] .toast {
+  background: var(--surface);
+  border-color: var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+html[data-theme="carta"] .today-hero {
+  background: linear-gradient(135deg, #fcfaf6 0%, #f1f4fc 60%, #f3effb 100%);
+  border-color: rgba(29, 78, 216, 0.25);
+}
+html[data-theme="carta"] .today-ring-track {
+  stroke: #dfd7c7;
+}
+html[data-theme="carta"] .today-ring-num {
+  color: var(--text);
+}
+html[data-theme="carta"] .today-mini-course,
+html[data-theme="carta"] .today-q-item,
+html[data-theme="carta"] .today-qa-btn,
+html[data-theme="carta"] .mc-search-input,
+html[data-theme="carta"] .comp-link-card,
+html[data-theme="carta"] .comp-src-card {
+  background: #f8f4ec;
+  border-color: var(--border);
+}
+html[data-theme="carta"] .mc-mod-head {
+  background: #f3eee3;
+  border-bottom-color: var(--border);
+}
+html[data-theme="carta"] .mc-row:hover {
+  background: #f7f3eb;
+}
+html[data-theme="carta"] .mc-row.highlight {
+  background: rgba(29, 78, 216, 0.06);
+}
+html[data-theme="carta"] .mc-seg-tabs,
+html[data-theme="carta"] .layout-switch,
+html[data-theme="carta"] .status-pills {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .mc-seg-tabs .tab-btn.active,
+html[data-theme="carta"] .layout-switch button.active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: 0 1px 4px rgba(30, 32, 36, 0.09);
+}
+
+html[data-theme="carta"] .lesson-topbar,
+html[data-theme="carta"] .mc-topbar,
+html[data-theme="carta"] .today-topbar {
+  background: rgba(246, 242, 234, 0.94);
+  border-color: var(--border);
+}
+
+html[data-theme="carta"] .companion-pane {
+  background: #efeae0;
+  border-color: var(--border);
+}
+html[data-theme="carta"] .diff-card {
+  background: #f8f5ee;
+  border-color: var(--border-strong);
+}
+html[data-theme="carta"] .diff-file {
+  background: #ede7da;
+  border-bottom-color: var(--border);
+  color: var(--text-soft);
+}
+html[data-theme="carta"] .diff-line.ctx {
+  color: var(--muted);
+}
+html[data-theme="carta"] .diff-line.add {
+  background: rgba(4, 120, 87, 0.11);
+  color: #065f46;
+  border-left-color: var(--success);
+}
+
+/* Editorial serif typography for Theory reader in Carta mode */
+html[data-theme="carta"] #view-lesson .theory-content.markdown-body,
+html[data-theme="carta"] .reader-sheet .markdown-body {
+  font-family: "Noto Serif", "Liberation Serif", Georgia, serif;
+  font-size: 15.8px;
+  line-height: 1.78;
+  color: #262930;
+}
+html[data-theme="carta"] #view-lesson .theory-content.markdown-body h1,
+html[data-theme="carta"] #view-lesson .theory-content.markdown-body h2,
+html[data-theme="carta"] #view-lesson .theory-content.markdown-body h3,
+html[data-theme="carta"] .reader-sheet .markdown-body h1,
+html[data-theme="carta"] .reader-sheet .markdown-body h2 {
+  font-family: "Noto Serif", "Liberation Serif", Georgia, serif;
+  color: var(--text);
+}
+html[data-theme="carta"] .theory-content {
+  background: var(--surface);
+  border-color: var(--border);
+  box-shadow: var(--shadow-sm);
+}
+html[data-theme="carta"] .theory-toolbar,
+html[data-theme="carta"] .toolbar-group,
+html[data-theme="carta"] .toolbar-group-ai,
+html[data-theme="carta"] .toolbar-group-obsidian {
+  background: var(--surface);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .theory-content pre,
+html[data-theme="carta"] .markdown-body pre,
+html[data-theme="carta"] .raw-editor {
+  background: #f2ede3;
+  border-color: var(--border);
+  color: #1e2024;
+}
+html[data-theme="carta"] .markdown-body code {
+  background: #efeae0;
+  color: #1e3a8a;
+}
+html[data-theme="carta"] .callout {
+  background: #f3f6fc;
+  border-color: #dbe4f3;
+  border-left-color: var(--accent);
+  color: #243044;
+}
+html[data-theme="carta"] .callout-tip {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  border-left-color: var(--success);
+}
+html[data-theme="carta"] .callout-warning {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  border-left-color: var(--warning);
+}
+html[data-theme="carta"] .callout-question {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+  border-left-color: var(--nebula);
+}
+html[data-theme="carta"] .wikilink-chip {
+  background: rgba(109, 40, 217, 0.09);
+  border-color: rgba(109, 40, 217, 0.25);
+  color: #5b21b6;
+}
+html[data-theme="carta"] .wikilink-chip:hover {
+  background: rgba(109, 40, 217, 0.16);
+}
+html[data-theme="carta"] .wikilink-chip.unresolved {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--muted);
+}
+
+/* Chat, Doubts, Quiz, Planner, Exam surfaces in Carta mode */
+html[data-theme="carta"] .chat-topbar {
+  background: rgba(246, 242, 234, 0.94);
+  border-bottom-color: var(--border);
+}
+html[data-theme="carta"] .chat-user-bubble {
+  background: #e8eefb;
+  border-color: rgba(29, 78, 216, 0.24);
+  color: #1e293b;
+}
+html[data-theme="carta"] .chat-composer {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+html[data-theme="carta"] .chat-composer-input {
+  color: var(--text);
+}
+html[data-theme="carta"] .chat-send-btn {
+  background: var(--accent);
+  color: #ffffff;
+}
+html[data-theme="carta"] .doubts-panel {
+  background: #efeae0;
+  border-left-color: var(--border);
+}
+html[data-theme="carta"] .doubt-item,
+html[data-theme="carta"] .quiz-question-card,
+html[data-theme="carta"] .quiz-list-item,
+html[data-theme="carta"] .source-item,
+html[data-theme="carta"] .vault-list-item {
+  background: var(--surface);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .modal-backdrop {
+  background: rgba(30, 32, 36, 0.36);
+}
+html[data-theme="carta"] .course-overflow-menu {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-lg);
+}
+html[data-theme="carta"] .sidebar-exams-widget,
+html[data-theme="carta"] .compact-exam-card {
+  background: #fdf6e7;
+  border-color: rgba(180, 83, 9, 0.28);
+}
+html[data-theme="carta"] .badge-muted {
+  background: var(--surface-2);
+  color: var(--text-soft);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .progress-bar-wrap,
+html[data-theme="carta"] .usage-bar,
+html[data-theme="carta"] .mc-kpi-bar,
+html[data-theme="carta"] .today-bar {
+  background: #e3dbcc;
+  border-color: var(--border);
+}
+html[data-theme="carta"] .status-pill.active[data-status="da_fare"] {
+  background: #e2e8f0;
+  color: #1e293b;
+}
+html[data-theme="carta"] .status-pill.active[data-status="in_corso"] {
+  background: rgba(29, 78, 216, 0.14);
+  color: #1e40af;
+  box-shadow: inset 0 0 0 1px rgba(29, 78, 216, 0.35);
+}
+html[data-theme="carta"] .status-pill.active[data-status="completata"] {
+  background: rgba(4, 120, 87, 0.14);
+  color: #065f46;
+  box-shadow: inset 0 0 0 1px rgba(4, 120, 87, 0.35);
+}
+html[data-theme="carta"] .teo-win,
+html[data-theme="carta"] .sidekick-note-strip {
+  background: var(--surface);
+}
+html[data-theme="carta"] .reader-tufte-col {
+  background: transparent;
+  border-left-color: var(--border);
+}
+html[data-theme="carta"] .tufte-link,
+html[data-theme="carta"] .tufte-box {
+  background: #f4efe5;
+  border-color: var(--border);
+  color: var(--text-soft);
+}
+html[data-theme="carta"] .tufte-doubt {
+  background: var(--warning-soft);
+  border-color: rgba(180, 83, 9, 0.3);
+  color: #78350f;
+}
+html[data-theme="carta"] .reader-floating-bar {
+  background: rgba(30, 32, 36, 0.94);
+  color: #f6f2ea;
+}
+html[data-theme="carta"] .reader-floating-bar .rfb-btn {
+  color: #e2ddd3;
+}
+html[data-theme="carta"] .reader-floating-bar .rfb-btn.active {
+  background: #f6f2ea;
+  color: #1e2024;
+}

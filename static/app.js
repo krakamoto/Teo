@@ -23,7 +23,243 @@ const state = {
   syncStatus: null,
   syncBusy: false,
   sequentialQueues: new Map(),
+  obsidianFileState: null,
+  obsidianWatchTimer: null,
+  obsidianModifiedOutsideEditor: false,
+  courseFilter: "all",
+  courseSearch: "",
+  courseViewMode: "modules",
+  resolvedVaultName: "",
 };
+window.state = state;
+
+const COURSE_PALETTE_TEO = [
+  "#38bdf8",
+  "#818cf8",
+  "#34d399",
+  "#fbbf24",
+  "#f472b6",
+  "#fb923c",
+  "#2dd4bf",
+  "#a78bfa",
+];
+
+function getTeoCourseColor(courseId, fallbackIdx = 0) {
+  const list = state.courses || [];
+  const idx = list.findIndex((c) => c.id === courseId);
+  const useIdx = idx >= 0 ? idx : fallbackIdx;
+  return COURSE_PALETTE_TEO[Math.abs(useIdx) % COURSE_PALETTE_TEO.length];
+}
+
+function formatCourseDisplayName(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function openInObsidianUri(uri) {
+  const clean = String(uri || "").trim();
+  if (!clean.startsWith("obsidian://open?")) {
+    toast("Nota non ancora collegata a un file Obsidian esistente", "err");
+    return false;
+  }
+  const a = document.createElement("a");
+  a.href = clean;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  return true;
+}
+
+function applyUiTheme(theme, { persistBackend = false } = {}) {
+  const next = theme === "carta" ? "carta" : "dark";
+  if (next === "carta") {
+    document.documentElement.dataset.theme = "carta";
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  try {
+    localStorage.setItem("teo_ui_theme", next);
+  } catch {
+    // ignore storage errors
+  }
+  const iconEl = $("rail-theme-icon");
+  if (iconEl) iconEl.textContent = next === "carta" ? "☾" : "☀";
+  const btn = $("rail-btn-theme");
+  if (btn) btn.title = next === "carta" ? "Passa a tema Notte Deep-Space" : "Passa a tema Carta Accademica";
+  if (persistBackend) {
+    api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ui_theme: next }),
+    }).then((res) => {
+      if (res?.settings) state.settings = res.settings;
+    }).catch(() => {});
+  }
+}
+
+function setDrawerCollapsed(collapsed) {
+  const shell = $("app-shell");
+  if (shell) shell.classList.toggle("drawer-collapsed", Boolean(collapsed));
+}
+
+function stopLessonObsidianWatch() {
+  if (state.obsidianWatchTimer) {
+    clearInterval(state.obsidianWatchTimer);
+    state.obsidianWatchTimer = null;
+  }
+}
+
+function updateObsidianLivePill(text, isWarn = false) {
+  const pill = $("lesson-obsidian-live-pill");
+  if (!pill) return;
+  if (!text) {
+    pill.classList.add("hidden");
+    pill.textContent = "";
+    return;
+  }
+  pill.textContent = text;
+  pill.classList.toggle("warn", Boolean(isWarn));
+  pill.classList.remove("hidden");
+}
+
+async function checkLessonObsidianState() {
+  const d = state.currentLessonDetail;
+  if (!d?.lesson?.id || !$("view-lesson")?.classList.contains("active")) return;
+  if (document.visibilityState !== "visible") return;
+  const lid = d.lesson.id;
+  if (state.activeJobs.has(`theory:${lid}`) || state.activeJobs.has(`doubts:${lid}`)) return;
+  if (!d.lesson.obsidian_rel_path) return;
+  try {
+    const res = await api(`/api/lessons/${encodeURIComponent(lid)}/obsidian-state`);
+    if (!isCurrentLesson(lid)) return;
+    const fs = res?.file_state;
+    if (!fs?.exists) {
+      updateObsidianLivePill("File non trovato", true);
+      return;
+    }
+    const prevMtime = state.obsidianFileState?.mtime_ns;
+    if (prevMtime && fs.mtime_ns && fs.mtime_ns !== prevMtime) {
+      state.obsidianFileState = fs;
+      const editorOpen = !$("theory-editor-wrap")?.classList.contains("hidden");
+      if (editorOpen) {
+        state.obsidianModifiedOutsideEditor = true;
+        const banner = $("lesson-obsidian-conflict-banner");
+        if (banner) {
+          banner.className = "status-banner status-banner-warning";
+          banner.innerHTML =
+            '<span>Questa nota è stata modificata su Obsidian.</span> <button type="button" class="btn btn-secondary btn-xs" id="btn-reload-from-conflict">Ricarica da Obsidian</button>';
+          banner.querySelector("#btn-reload-from-conflict").onclick = () => reloadFromObsidian();
+        }
+        updateObsidianLivePill("Mod. su Obsidian", true);
+        return;
+      }
+      // Silent live reload when internal editor is closed
+      const reloaded = await api(`/api/lessons/${encodeURIComponent(lid)}/reload-obsidian`, { method: "POST" });
+      if (isCurrentLesson(lid) && reloaded?.lesson) {
+        const refreshed = await api(`/api/lessons/${encodeURIComponent(lid)}`);
+        if (isCurrentLesson(lid)) {
+          state.currentLessonDetail = refreshed;
+          state.obsidianFileState = refreshed.obsidian_file_state || fs;
+          renderLessonWorkspace();
+          if (window.TeoCompanion?.renderLinksPanel) window.TeoCompanion.renderLinksPanel();
+          if (window.TeoCompanion?.renderOutlineIntoReader) window.TeoCompanion.renderOutlineIntoReader();
+          if (window.TeoCompanion?.renderTufteMargin) window.TeoCompanion.renderTufteMargin();
+          updateObsidianLivePill("Sync live · aggiornata ora");
+        }
+      }
+    } else {
+      state.obsidianFileState = fs;
+      const rel = formatRelativeTimeIt(fs.mtime_iso);
+      updateObsidianLivePill(rel ? `Sync live · mod. ${rel}` : "Sync file live");
+    }
+  } catch {
+    // Non-blocking background poll
+  }
+}
+
+function startLessonObsidianWatch(lessonId) {
+  stopLessonObsidianWatch();
+  if (!lessonId) return;
+  const d = state.currentLessonDetail;
+  if (d?.lesson?.obsidian_rel_path && state.obsidianFileState?.exists) {
+    const rel = formatRelativeTimeIt(state.obsidianFileState.mtime_iso);
+    updateObsidianLivePill(rel ? `Sync live · mod. ${rel}` : "Sync file live");
+  } else {
+    updateObsidianLivePill("");
+  }
+  state.obsidianWatchTimer = setInterval(() => {
+    checkLessonObsidianState();
+  }, 4000);
+}
+
+function _buildFallbackObsidianUri(relPath) {
+  const cleanRel = String(relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  const vaultName = (state.settings?.obsidian_vault_name || state.resolvedVaultName || "").trim();
+  if (!cleanRel || !vaultName) return "";
+  const noExt = cleanRel.toLowerCase().endsWith(".md") ? cleanRel.slice(0, -3) : cleanRel;
+  return `obsidian://open?vault=${encodeURIComponent(vaultName)}&file=${noExt.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function _resolveWikilinkChipInfo(target) {
+  const clean = String(target || "").trim();
+  const low = clean.toLowerCase();
+  const noExt = low.endsWith(".md") ? low.slice(0, -3) : low;
+  const baseName = noExt.split("/").pop();
+  const outgoing = state.currentLessonDetail?.obsidian_links?.outgoing || [];
+  const exact = outgoing.find(
+    (o) =>
+      String(o.target || "").toLowerCase() === low ||
+      String(o.label || "").toLowerCase() === low ||
+      String(o.label || "").toLowerCase() === baseName
+  );
+  if (exact) {
+    return exact;
+  }
+  const numMatch = baseName.match(/^(\d{1,4})[\s._-]/);
+  const pools = [state.lessons || []];
+  for (const arr of state.lessonsByCourseCache.values()) {
+    pools.push(arr);
+  }
+  for (const list of pools) {
+    for (const l of list) {
+      const stem = (l.obsidian_rel_path || "").split("/").pop().replace(/\.md$/i, "").toLowerCase();
+      if (
+        (stem && (stem === noExt || stem === baseName)) ||
+        (l.title || "").toLowerCase() === baseName ||
+        (numMatch && (l.number_prefix || "").replace(/^0+/, "") === numMatch[1].replace(/^0+/, "") && stem.startsWith(numMatch[1]))
+      ) {
+        return {
+          lesson_id: l.id,
+          course_id: l.course_id,
+          obsidian_rel_path: l.obsidian_rel_path || "",
+          obsidian_uri: l.obsidian_uri || _buildFallbackObsidianUri(l.obsidian_rel_path || ""),
+          resolved: true,
+        };
+      }
+    }
+  }
+  return { lesson_id: "", obsidian_rel_path: "", obsidian_uri: "", resolved: false };
+}
+
+function _openCourseOverflowMenu(force) {
+  const menu = $("course-overflow-menu");
+  const btn = $("btn-course-more");
+  if (!menu || !btn) return;
+  const next = typeof force === "boolean" ? force : menu.classList.contains("hidden");
+  menu.classList.toggle("hidden", !next);
+  btn.setAttribute("aria-expanded", next ? "true" : "false");
+}
+
+function _openLessonOverflowMenu(force) {
+  const menu = $("lesson-overflow-menu");
+  const btn = $("btn-lesson-more");
+  if (!menu || !btn) return;
+  const next = typeof force === "boolean" ? force : menu.classList.contains("hidden");
+  menu.classList.toggle("hidden", !next);
+  btn.setAttribute("aria-expanded", next ? "true" : "false");
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -404,6 +640,7 @@ function sanitizeRenderedHtml(html) {
       FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "input", "textarea", "select"],
       FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "onblur"],
       ALLOW_DATA_ATTR: false,
+      ADD_ATTR: ["data-wl-target", "data-wl-ext", "role", "tabindex"],
     });
   }
   // Safe fallback if DOMPurify CDN fails to load offline
@@ -490,10 +727,11 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
     return `<img src="${url}" alt="${escapeHtml(clean)}"${wAttr} loading="lazy" />`;
   });
 
-  // Obsidian wikilinks: [[target|alias]] or [[target]]
+  // Obsidian wikilinks: [[target|alias]] or [[target]] — clickable (Teo or ↗ Obsidian)
   safe = safe.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => {
+    const cleanTarget = target.trim();
     const label = (alias || target).trim();
-    return `<span class="badge badge-muted">${escapeHtml(label)}</span>`;
+    return `<span class="wikilink-chip" data-wl-target="${escapeHtml(cleanTarget)}" role="button" tabindex="0" title="Clic: apri in Teo · Ctrl+Clic o ↗: apri in Obsidian"><span>${escapeHtml(label)}</span><span class="wl-ext" data-wl-ext="1" title="Apri in Obsidian">↗</span></span>`;
   });
 
   // Restore code blocks & inline code before marked parses
@@ -566,8 +804,34 @@ function showView(name) {
   if (name !== "capture" && typeof stopCapturePolling === "function") {
     stopCapturePolling();
   }
+  if (name !== "lesson") {
+    stopLessonObsidianWatch();
+    updateObsidianLivePill("");
+  }
   document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
-  $(`view-${name}`).classList.add("active");
+  $(`view-${name}`)?.classList.add("active");
+
+  // Update active icon rail button
+  const railMap = {
+    today: "rail-btn-today",
+    course: "rail-btn-courses",
+    lesson: "rail-btn-courses",
+    planner: "btn-open-planner",
+    capture: "btn-open-capture",
+    "vault-tools": "btn-open-vault-tools",
+  };
+  document.querySelectorAll(".icon-rail .rail-btn[data-nav]").forEach((b) => {
+    b.classList.toggle("active", b.id === railMap[name]);
+  });
+
+  // Auto-collapse course drawer on focused full-width views
+  if (["today", "planner", "capture", "vault-tools"].includes(name)) {
+    setDrawerCollapsed(true);
+  } else if (name === "course") {
+    setDrawerCollapsed(false);
+  } else if (name === "lesson") {
+    setDrawerCollapsed(true);
+  }
 }
 
 function updateUrlHash(newHash) {
@@ -586,6 +850,9 @@ function parseUrlHash() {
   } catch {
     return null;
   }
+  if (parts[0] === "today") {
+    return { today: true };
+  }
   if (parts[0] === "planner") {
     const validSub = new Set(["calendar", "goals", "chat"]);
     const subTab = validSub.has(parts[1]) ? parts[1] : "calendar";
@@ -594,7 +861,7 @@ function parseUrlHash() {
   }
   if (parts[0] === "course" && parts[1]) {
     if (parts[2] === "lesson" && parts[3]) {
-      const validTabs = new Set(["theory", "sources", "chat", "quiz"]);
+      const validTabs = new Set(["theory", "sources", "chat", "quiz", "links"]);
       const tab = validTabs.has(parts[4]) ? parts[4] : "theory";
       return { courseId: parts[1], lessonId: parts[3], tab, courseTab: "lessons" };
     }
@@ -605,7 +872,7 @@ function parseUrlHash() {
 }
 
 function showTab(tabName) {
-  const validTabs = new Set(["theory", "sources", "chat", "quiz"]);
+  const validTabs = new Set(["theory", "sources", "chat", "quiz", "links"]);
   const nextTab = validTabs.has(tabName) ? tabName : "theory";
   state.currentTab = nextTab;
   const lessonView = $("view-lesson");
@@ -685,10 +952,19 @@ async function loadBootstrap(opts = {}) {
     api("/api/courses"),
   ]);
   state.settings = settingsRes.settings || {};
+  state.resolvedVaultName = settingsRes.resolved_vault_name || "";
   state.lastSettingsSyncAt = Date.now();
   state.models = modelsRes.models || [];
   state.courses = coursesRes.courses || [];
   state.lessonsByCourseCache.clear();
+
+  try {
+    const localTheme = localStorage.getItem("teo_ui_theme");
+    const serverTheme = state.settings.ui_theme === "carta" ? "carta" : "dark";
+    applyUiTheme(localTheme || serverTheme, { persistBackend: false });
+  } catch {
+    applyUiTheme(state.settings.ui_theme || "dark", { persistBackend: false });
+  }
 
   const pill = $("vault-status-pill");
   if (settingsRes.vault_exists) {
@@ -710,6 +986,10 @@ async function loadBootstrap(opts = {}) {
 
   if (opts.followHash) {
     const route = parseUrlHash();
+    if (route?.today && window.TeoToday?.open) {
+      await window.TeoToday.open({ updateHash: false });
+      return;
+    }
     if (route?.planner && window.TeoPlanner?.open) {
       await window.TeoPlanner.open(route.subTab || "calendar", {
         threadId: route.threadId || null,
@@ -749,8 +1029,17 @@ async function loadBootstrap(opts = {}) {
     return;
   }
 
+  if ($("view-today")?.classList.contains("active")) {
+    if (window.TeoToday?.refresh) await window.TeoToday.refresh();
+    return;
+  }
+
   if (state.courses.length > 0) {
-    await selectCourse(state.courses[0].id);
+    if (window.TeoToday?.open) {
+      await window.TeoToday.open({ updateHash: false });
+    } else {
+      await selectCourse(state.courses[0].id);
+    }
   } else {
     state.currentCourse = null;
     state.lessons = [];
@@ -895,17 +1184,28 @@ function renderCoursesSidebar() {
     wrap.innerHTML = '<div class="muted small">Nessun corso ancora.</div>';
     return;
   }
-  for (const c of state.courses) {
+  state.courses.forEach((c, idx) => {
     const pct = c.total_lessons > 0 ? Math.round((c.completed_lessons / c.total_lessons) * 100) : 0;
+    const color = getTeoCourseColor(c.id, idx);
+    const circ = 2 * Math.PI * 14;
+    const dash = Math.round((circ * pct) / 100);
     const row = document.createElement("div");
     row.className = "course-item-row" + (state.currentCourse?.id === c.id ? " active" : "");
 
     const btn = document.createElement("button");
     btn.className = "course-item" + (state.currentCourse?.id === c.id ? " active" : "");
     btn.innerHTML = `
-      <div class="course-item-title">${escapeHtml(c.name)}</div>
-      <div class="course-item-meta">${c.completed_lessons}/${c.total_lessons} lezioni${c.pending_doubts ? ` · ${c.pending_doubts} dubbi` : ""}</div>
-      <div class="course-item-progress"><div class="course-item-progress-fill" style="width:${pct}%"></div></div>
+      <div class="course-item-flex">
+        <span class="course-color-dot" style="background:${color}"></span>
+        <div class="course-item-body">
+          <div class="course-item-title">${escapeHtml(formatCourseDisplayName(c.name))}</div>
+          <div class="course-item-meta">${c.completed_lessons}/${c.total_lessons} · ${pct}%${c.pending_doubts ? ` · ${c.pending_doubts}d` : ""}</div>
+        </div>
+        <svg class="course-ring" viewBox="0 0 36 36" aria-hidden="true">
+          <circle class="course-ring-track" cx="18" cy="18" r="14" fill="none" stroke-width="3.5"/>
+          <circle cx="18" cy="18" r="14" fill="none" stroke="${color}" stroke-width="3.5" stroke-dasharray="${dash} ${Math.round(circ)}" stroke-linecap="round" transform="rotate(-90 18 18)"/>
+        </svg>
+      </div>
     `;
     btn.onclick = () => selectCourse(c.id);
 
@@ -922,7 +1222,7 @@ function renderCoursesSidebar() {
     row.appendChild(btn);
     row.appendChild(delBtn);
     wrap.appendChild(row);
-  }
+  });
 }
 
 function openDeleteCourseModal(course) {
@@ -983,6 +1283,11 @@ async function selectCourse(courseId, opts = { updateHash: true, courseTab: "les
   try {
     const data = await api(`/api/courses/${courseId}/lessons`);
     if (seq !== state.courseLoadSeq) return;
+    if (state.currentCourse?.id !== courseId) {
+      state.courseFilter = "all";
+      state.courseSearch = "";
+      if ($("course-lesson-search")) $("course-lesson-search").value = "";
+    }
     state.currentCourse = data.course;
     state.lessons = data.lessons || [];
     state.courseAlignment = data.alignment || null;
@@ -1006,14 +1311,138 @@ async function selectCourse(courseId, opts = { updateHash: true, courseTab: "les
   }
 }
 
+function _moduleOpenPrefsKey(courseId) {
+  return `teo_mod_open:${courseId}`;
+}
+
+function _loadModuleOpenPrefs(courseId) {
+  try {
+    const raw = localStorage.getItem(_moduleOpenPrefsKey(courseId));
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function _saveModuleOpenPrefs(courseId, mapObj) {
+  try {
+    localStorage.setItem(_moduleOpenPrefsKey(courseId), JSON.stringify(mapObj));
+  } catch {
+    // ignore
+  }
+}
+
+function _extractThemeLead(title) {
+  const s = String(title || "").trim();
+  const split = s.split(/\s+[—–-]\s+|:\s+/)[0] || s;
+  const words = split.split(/\s+/).filter(Boolean).slice(0, 4).join(" ");
+  return words.length > 34 ? words.slice(0, 34).trim() : words;
+}
+
+function groupLessonsIntoModules(lessons) {
+  const list = lessons || [];
+  if (list.length <= 12) {
+    return [
+      {
+        id: "mod-0",
+        tag: "TUTTE",
+        label: "Programma del corso",
+        lessons: list,
+      },
+    ];
+  }
+  const chunkSize = list.length > 60 ? 12 : 10;
+  const mods = [];
+  for (let i = 0; i < list.length; i += chunkSize) {
+    const slice = list.slice(i, i + chunkSize);
+    const firstNum = slice[0].number_prefix || String(i + 1).padStart(3, "0");
+    const lastNum = slice[slice.length - 1].number_prefix || String(i + slice.length).padStart(3, "0");
+    const modNum = String(mods.length + 1).padStart(2, "0");
+    const lead = _extractThemeLead(slice[0].title);
+    mods.push({
+      id: `mod-${modNum}`,
+      tag: `MOD ${modNum}`,
+      label: `${lead} (${firstNum}–${lastNum})`,
+      lessons: slice,
+    });
+  }
+  return mods;
+}
+
+function _createCompactLessonRow(l, idx, total) {
+  const statusVal = l.status || "da_fare";
+  const statusIcon = statusVal === "completata" ? "✓" : "";
+  const lenText = Number(l.content_length) > 0 ? `${formatCompactCount(l.content_length)}` : "—";
+  const doubtBadge =
+    l.pending_doubts_count > 0
+      ? `<span class="badge badge-warning">${l.pending_doubts_count} ${l.pending_doubts_count === 1 ? "dubbio" : "dubbi"}</span>`
+      : "";
+  const missingBadge = l.obsidian_missing
+    ? `<span class="badge badge-danger" title="File Obsidian mancante">Mancante</span>`
+    : "";
+  const contentBadge =
+    !missingBadge && !doubtBadge
+      ? l.has_content
+        ? `<span class="badge badge-muted">Teoria ok</span>`
+        : `<span class="badge badge-muted">Bozza</span>`
+      : "";
+  const quizBadge = l.best_quiz
+    ? `<span class="badge badge-success">${l.best_quiz.score}/${l.best_quiz.total}</span>`
+    : "";
+  const obsBtn = l.obsidian_uri
+    ? `<button type="button" class="btn btn-obsidian btn-xs btn-row-obs" title="Apri direttamente in Obsidian">↗ Obsidian</button>`
+    : "";
+
+  const row = document.createElement("div");
+  row.className = "mc-row" + (statusVal === "in_corso" ? " highlight" : "");
+  row.innerHTML = `
+    <button type="button" class="mc-status-dot-btn status-${escapeHtml(statusVal)}" title="Clicca per cambiare stato">${statusIcon}</button>
+    <span class="mc-r-num">${escapeHtml(l.number_prefix || String(idx + 1).padStart(3, "0"))}</span>
+    <button type="button" class="mc-r-title" title="${escapeHtml(l.title)}">${escapeHtml(l.title)}</button>
+    <div class="mc-r-badges">${missingBadge}${doubtBadge}${quizBadge}${contentBadge}</div>
+    <span class="mc-r-len">${escapeHtml(lenText)}</span>
+    <div class="mc-r-reorder">
+      <button type="button" class="btn btn-ghost btn-xs btn-move-up" title="Sposta su" ${idx === 0 ? "disabled" : ""}>↑</button>
+      <button type="button" class="btn btn-ghost btn-xs btn-move-down" title="Sposta giù" ${idx === total - 1 ? "disabled" : ""}>↓</button>
+    </div>
+    <div class="mc-r-actions">
+      ${obsBtn}
+      <button type="button" class="btn btn-ghost btn-xs btn-open-lesson">Apri →</button>
+    </div>
+  `;
+  row.querySelector(".mc-status-dot-btn").onclick = (e) => {
+    e.stopPropagation();
+    const next = statusVal === "da_fare" ? "in_corso" : statusVal === "in_corso" ? "completata" : "da_fare";
+    updateLessonStatus(l.id, next);
+  };
+  row.querySelector(".mc-r-title").onclick = () => openLesson(l.id);
+  row.querySelector(".btn-open-lesson").onclick = () => openLesson(l.id);
+  row.querySelector(".btn-row-obs")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openInObsidianUri(l.obsidian_uri);
+  });
+  row.querySelector(".btn-move-up").onclick = (e) => {
+    e.stopPropagation();
+    moveLesson(idx, -1);
+  };
+  row.querySelector(".btn-move-down").onclick = (e) => {
+    e.stopPropagation();
+    moveLesson(idx, 1);
+  };
+  return row;
+}
+
 function renderCourseHome() {
   const c = state.currentCourse;
   if (!c) return;
-  $("course-title").textContent = c.name;
+  const displayName = formatCourseDisplayName(c.name);
+  $("course-title").textContent = displayName;
+  if ($("mc-crumb-course-name")) $("mc-crumb-course-name").textContent = displayName;
+  if ($("course-title-dot")) $("course-title-dot").style.background = getTeoCourseColor(c.id);
   $("course-desc").textContent = c.description || "";
   const badge = $("course-vault-badge");
   if (c.obsidian_folder) {
-    badge.textContent = `Obsidian: ${c.obsidian_folder}`;
+    badge.textContent = `obsidian://${c.obsidian_folder}`;
     badge.className = "badge badge-accent";
   } else {
     badge.textContent = "Solo locale";
@@ -1022,39 +1451,206 @@ function renderCourseHome() {
   $("btn-sync-course").disabled = !c.obsidian_folder;
 
   const total = state.lessons.length;
+  if ($("course-tab-lessons-count")) $("course-tab-lessons-count").textContent = String(total);
   const seqBtn = $("btn-sequential-queue");
-  if (seqBtn) {
-    seqBtn.disabled = total === 0;
-  }
+  if (seqBtn) seqBtn.disabled = total === 0;
   renderCourseSequentialQueueBanner();
+
   const realignBtn = $("btn-realign-course");
   const realignBadge = $("btn-realign-badge");
+  const moreBadge = $("btn-course-more-badge");
   if (realignBtn) {
     realignBtn.disabled = total === 0;
     const align = state.courseAlignment;
     const needed = Boolean(align && align.needs_realign);
     realignBtn.classList.toggle("btn-realign-needed", needed);
+    const issueCount = needed ? (align.missing_count || 0) + (align.misaligned_count || 0) : 0;
     if (realignBadge) {
-      const issueCount = needed ? (align.missing_count || 0) + (align.misaligned_count || 0) : 0;
       realignBadge.textContent = String(issueCount);
       realignBadge.classList.toggle("hidden", !needed || issueCount <= 0);
     }
+    if (moreBadge) {
+      moreBadge.textContent = String(issueCount);
+      moreBadge.classList.toggle("hidden", !needed || issueCount <= 0);
+    }
   }
+
   const completed = state.lessons.filter((l) => l.status === "completata").length;
+  const wipCount = state.lessons.filter((l) => l.status === "in_corso").length;
+  const todoCount = state.lessons.filter((l) => !l.status || l.status === "da_fare").length;
+  const doubtsLessonsCount = state.lessons.filter((l) => (l.pending_doubts_count || 0) > 0).length;
+  const totalDoubts = state.lessons.reduce((acc, l) => acc + (l.pending_doubts_count || 0), 0);
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+
   $("course-progress-text").textContent = `${completed} / ${total} completate`;
   $("course-progress-fill").style.width = `${pct}%`;
   if ($("course-progress-pct")) $("course-progress-pct").textContent = `${pct}%`;
+  if ($("mc-kpi-progress-sub")) $("mc-kpi-progress-sub").textContent = `${completed} / ${total}`;
+  if ($("mc-kpi-wip")) $("mc-kpi-wip").textContent = String(wipCount);
+  if ($("mc-kpi-wip-fill")) $("mc-kpi-wip-fill").style.width = `${total > 0 ? Math.min(100, Math.round((wipCount / total) * 100) + (wipCount ? 8 : 0)) : 0}%`;
+  if ($("mc-kpi-doubts")) $("mc-kpi-doubts").textContent = String(totalDoubts);
+  if ($("mc-kpi-doubts-fill")) $("mc-kpi-doubts-fill").style.width = `${totalDoubts > 0 ? Math.min(100, totalDoubts * 20) : 0}%`;
+
+  // Populate next exam KPI & rail badge from planner summary (non-blocking)
+  api("/api/planner/summary").then((ps) => {
+    const exams = ps?.upcoming_exams || [];
+    const courseExam = exams.find((e) => e.course_id === c.id) || exams[0];
+    const railBadge = $("rail-exam-badge");
+    if (railBadge) {
+      const first = exams[0];
+      if (first && typeof first.days_left === "number") {
+        railBadge.textContent = `${first.days_left}g`;
+        railBadge.classList.remove("hidden");
+      } else {
+        railBadge.classList.add("hidden");
+      }
+    }
+    if (state.currentCourse?.id !== c.id) return;
+    if (courseExam && typeof courseExam.days_left === "number") {
+      if ($("mc-kpi-exam-days")) $("mc-kpi-exam-days").textContent = `${courseExam.days_left} gg`;
+      if ($("mc-kpi-exam-sub")) $("mc-kpi-exam-sub").textContent = `${courseExam.title}`;
+      const barPct = Math.max(10, Math.min(100, Math.round(((30 - Math.min(courseExam.days_left, 30)) / 30) * 100)));
+      if ($("mc-kpi-exam-fill")) $("mc-kpi-exam-fill").style.width = `${barPct}%`;
+    } else {
+      if ($("mc-kpi-exam-days")) $("mc-kpi-exam-days").textContent = "—";
+      if ($("mc-kpi-exam-sub")) $("mc-kpi-exam-sub").textContent = "Nessun esame";
+      if ($("mc-kpi-exam-fill")) $("mc-kpi-exam-fill").style.width = "0%";
+    }
+  }).catch(() => {});
+
+  // Filter pill counts
+  if ($("fc-all")) $("fc-all").textContent = String(total);
+  if ($("fc-wip")) $("fc-wip").textContent = String(wipCount);
+  if ($("fc-todo")) $("fc-todo").textContent = String(todoCount);
+  if ($("fc-done")) $("fc-done").textContent = String(completed);
+  if ($("fc-doubts")) $("fc-doubts").textContent = String(doubtsLessonsCount);
+
+  document.querySelectorAll("#course-status-filters .f-pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.filter === (state.courseFilter || "all"));
+  });
+  document.querySelectorAll("#course-view-switch button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.viewMode === (state.courseViewMode || "modules"));
+  });
+
+  // Resume CTA
+  const resumeWrap = $("mc-resume-wrap");
+  if (resumeWrap) {
+    const resumeTarget =
+      state.lessons.find((l) => l.status === "in_corso") ||
+      state.lessons.find((l) => !l.status || l.status === "da_fare") ||
+      state.lessons[0];
+    if (resumeTarget) {
+      const shortTitle = resumeTarget.title.length > 28 ? resumeTarget.title.slice(0, 28) + "…" : resumeTarget.title;
+      resumeWrap.innerHTML = `
+        ${resumeTarget.obsidian_uri ? `<button type="button" class="btn btn-obsidian btn-sm" id="mc-resume-obs">↗ Obsidian · ${escapeHtml(resumeTarget.number_prefix || "")}</button>` : ""}
+        <button type="button" class="btn btn-secondary btn-sm" id="mc-resume-teo">▶ Riprendi ${escapeHtml(resumeTarget.number_prefix || "")} · ${escapeHtml(shortTitle)}</button>
+      `;
+      resumeWrap.querySelector("#mc-resume-obs")?.addEventListener("click", () => openInObsidianUri(resumeTarget.obsidian_uri));
+      resumeWrap.querySelector("#mc-resume-teo")?.addEventListener("click", () => openLesson(resumeTarget.id));
+    } else {
+      resumeWrap.innerHTML = "";
+    }
+  }
+
+  // Apply search & filter
+  const q = (state.courseSearch || "").trim().toLowerCase();
+  const filter = state.courseFilter || "all";
+  const indexById = new Map(state.lessons.map((l, i) => [l.id, i]));
+  const filtered = state.lessons.filter((l) => {
+    if (filter === "in_corso" && l.status !== "in_corso") return false;
+    if (filter === "da_fare" && l.status && l.status !== "da_fare") return false;
+    if (filter === "completata" && l.status !== "completata") return false;
+    if (filter === "doubts" && !(l.pending_doubts_count > 0)) return false;
+    if (q) {
+      const hay = `${l.number_prefix || ""} ${l.title || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 
   const tl = $("lessons-timeline");
   tl.innerHTML = "";
+  const mode = state.courseViewMode || "modules";
+  tl.className = `lessons-timeline mode-${mode}`;
+
   if (total === 0) {
     tl.innerHTML =
       '<div class="card muted">Nessuna lezione presente. Aggiungine una o proponi la scaletta da un PDF/nota.</div>';
     return;
   }
+  if (filtered.length === 0) {
+    tl.innerHTML = '<div class="card muted small">Nessuna lezione corrisponde ai filtri attivi.</div>';
+    return;
+  }
 
-  state.lessons.forEach((l, idx) => {
+  if (mode === "modules" && !q && filter === "all") {
+    const prefs = _loadModuleOpenPrefs(c.id);
+    const modules = groupLessonsIntoModules(filtered);
+    let defaultOpenAssigned = false;
+    for (const mod of modules) {
+      const modDone = mod.lessons.filter((l) => l.status === "completata").length;
+      const modWip = mod.lessons.filter((l) => l.status === "in_corso").length;
+      const modPct = mod.lessons.length > 0 ? Math.round((modDone / mod.lessons.length) * 100) : 0;
+
+      let isOpen = prefs[mod.id];
+      if (typeof isOpen !== "boolean") {
+        if (!defaultOpenAssigned && (modWip > 0 || modDone < mod.lessons.length)) {
+          isOpen = true;
+          defaultOpenAssigned = true;
+        } else {
+          isOpen = modules.length === 1;
+        }
+      }
+
+      const modEl = document.createElement("div");
+      modEl.className = "mc-module" + (isOpen ? "" : " collapsed");
+      modEl.innerHTML = `
+        <button type="button" class="mc-mod-head">
+          <div class="mc-mod-title">
+            <span class="mc-mod-chev">${isOpen ? "▾" : "▸"}</span>
+            <span class="mc-mod-tag">${escapeHtml(mod.tag)}</span>
+            <span>${escapeHtml(mod.label)}</span>
+          </div>
+          <div class="mc-mod-meta">
+            <span>${modDone} / ${mod.lessons.length}${modWip ? ` · ${modWip} in corso` : ""}</span>
+            <div class="mc-mod-mini"><div style="width:${modPct}%;background:${modPct === 100 ? "var(--success)" : "var(--accent)"}"></div></div>
+          </div>
+        </button>
+        <div class="mc-mod-body"></div>
+      `;
+      const bodyEl = modEl.querySelector(".mc-mod-body");
+      for (const l of mod.lessons) {
+        bodyEl.appendChild(_createCompactLessonRow(l, indexById.get(l.id) ?? 0, total));
+      }
+      modEl.querySelector(".mc-mod-head").onclick = () => {
+        const nextOpen = modEl.classList.contains("collapsed");
+        modEl.classList.toggle("collapsed", !nextOpen);
+        modEl.querySelector(".mc-mod-chev").textContent = nextOpen ? "▾" : "▸";
+        const curPrefs = _loadModuleOpenPrefs(c.id);
+        curPrefs[mod.id] = nextOpen;
+        _saveModuleOpenPrefs(c.id, curPrefs);
+      };
+      tl.appendChild(modEl);
+    }
+    return;
+  }
+
+  if (mode === "compact" || (mode === "modules" && (q || filter !== "all"))) {
+    const box = document.createElement("div");
+    box.className = "mc-module";
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "mc-mod-body";
+    for (const l of filtered) {
+      bodyEl.appendChild(_createCompactLessonRow(l, indexById.get(l.id) ?? 0, total));
+    }
+    box.appendChild(bodyEl);
+    tl.appendChild(box);
+    return;
+  }
+
+  // Classic orbital timeline mode
+  filtered.forEach((l) => {
+    const idx = indexById.get(l.id) ?? 0;
     const statusLabel =
       l.status === "completata" ? "Completata" : l.status === "in_corso" ? "In corso" : "Da fare";
     const statusCls =
@@ -1089,6 +1685,7 @@ function renderCourseHome() {
         </div>
       </div>
       <div class="lesson-card-actions">
+        ${l.obsidian_uri ? '<button class="btn btn-obsidian btn-sm btn-obs-lesson">↗ Obsidian</button>' : ""}
         <select class="input input-sm lesson-card-status-select status-${escapeHtml(l.status || "da_fare")}" title="Cambia stato">
           <option value="da_fare" ${l.status === "da_fare" || !l.status ? "selected" : ""}>Da fare</option>
           <option value="in_corso" ${l.status === "in_corso" ? "selected" : ""}>In corso</option>
@@ -1101,6 +1698,10 @@ function renderCourseHome() {
     `;
     card.querySelector(".lesson-card-left").onclick = () => openLesson(l.id);
     card.querySelector(".btn-open-lesson").onclick = () => openLesson(l.id);
+    card.querySelector(".btn-obs-lesson")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openInObsidianUri(l.obsidian_uri);
+    });
     card.querySelector(".btn-move-up").onclick = () => moveLesson(idx, -1);
     card.querySelector(".btn-move-down").onclick = () => moveLesson(idx, 1);
     const cardStatusSel = card.querySelector(".lesson-card-status-select");
@@ -1833,7 +2434,7 @@ function renderTheoryLivePreview() {
   preview.innerHTML = renderMarkdownWithMath(editor.value, folder);
 }
 
-async function openLesson(lessonId, tab = "theory") {
+async function openLesson(lessonId, tab = null) {
   const seq = ++state.lessonLoadSeq;
   try {
     const [detail, chatRes, quizRes] = await Promise.all([
@@ -1843,12 +2444,17 @@ async function openLesson(lessonId, tab = "theory") {
     ]);
     if (seq !== state.lessonLoadSeq) return;
     state.currentLessonDetail = detail;
+    state.obsidianFileState = detail.obsidian_file_state || null;
+    state.obsidianModifiedOutsideEditor = false;
     state.chatMessages = chatRes.messages || [];
     state.doubts = detail.doubts || [];
     state.quizzes = quizRes.quizzes || [];
     state.activeQuizId = state.quizzes[0]?.id || null;
     state.activeQuizResult = null;
     state.quizQaMessages = [];
+
+    const conflictBanner = $("lesson-obsidian-conflict-banner");
+    if (conflictBanner) conflictBanner.classList.add("hidden");
 
     renderLessonWorkspace();
     const theoryBanner = $("theory-status-banner");
@@ -1863,7 +2469,13 @@ async function openLesson(lessonId, tab = "theory") {
       }
     }
     showView("lesson");
-    showTab(tab);
+    if (window.TeoCompanion?.onLessonLoaded) {
+      window.TeoCompanion.onLessonLoaded(detail);
+    }
+    const mode = window.TeoCompanion?.getLayoutMode?.() || "companion";
+    const defaultTab = mode === "companion" || mode === "sidekick" ? "chat" : "theory";
+    showTab(tab || defaultTab);
+    startLessonObsidianWatch(lessonId);
   } catch (err) {
     if (seq === state.lessonLoadSeq) toast(err.message, "err");
   }
@@ -1978,10 +2590,12 @@ function renderLessonWorkspace() {
 
   $("lesson-prefix-badge").textContent = l.number_prefix || String(l.position).padStart(3, "0");
   $("lesson-title-heading").textContent = l.title;
+  if ($("lesson-course-crumb")) $("lesson-course-crumb").textContent = formatCourseDisplayName(c.name);
   renderLessonStatusPills(l.status);
   renderMissingAttachmentsBanner();
   updatePrevNextButtons();
   updateUndoTheoryButton();
+  if (window.TeoCompanion?.syncHeaderMeta) window.TeoCompanion.syncHeaderMeta();
 
   const modeSel = $("theory-mode-select");
   if (modeSel) {
@@ -1989,15 +2603,17 @@ function renderLessonWorkspace() {
   }
 
   const obsBadge = $("lesson-obsidian-badge");
-  if (l.obsidian_missing) {
-    obsBadge.textContent = `File mancante: ${l.obsidian_rel_path}`;
-    obsBadge.className = "badge badge-danger";
-  } else if (l.obsidian_rel_path) {
-    obsBadge.textContent = `Obsidian: ${l.obsidian_rel_path}`;
-    obsBadge.className = "badge badge-success";
-  } else {
-    obsBadge.textContent = "Non ancora salvata su Obsidian";
-    obsBadge.className = "badge badge-muted";
+  if (obsBadge) {
+    if (l.obsidian_missing) {
+      obsBadge.textContent = `File mancante: ${l.obsidian_rel_path}`;
+      obsBadge.className = "badge badge-danger";
+    } else if (l.obsidian_rel_path) {
+      obsBadge.textContent = `Obsidian: ${l.obsidian_rel_path}`;
+      obsBadge.className = "badge badge-success hidden";
+    } else {
+      obsBadge.textContent = "Non ancora salvata su Obsidian";
+      obsBadge.className = "badge badge-muted hidden";
+    }
   }
 
   $("tab-sources-count").textContent = d.sources.length;
@@ -2561,7 +3177,8 @@ function syncDoubtsDrawerState() {
     return;
   }
   const pendingCount = (state.doubts || []).filter((x) => !x.integrated).length;
-  const shouldAutoOpen = pendingCount > 0 && window.innerWidth > 1180;
+  const inCompanion = window.TeoCompanion?.getLayoutMode?.() === "companion";
+  const shouldAutoOpen = !inCompanion && pendingCount > 0 && window.innerWidth > 1180;
   setDoubtsDrawerOpen(shouldAutoOpen, false);
 }
 
@@ -2938,6 +3555,15 @@ function renderChatMessages(opts = { scrollToBottom: true }) {
       const actions = article.querySelector(".chat-msg-actions");
       actions.appendChild(buildCopyActionButton(m.content));
       actions.appendChild(buildFlagActionButton(m));
+      if (m.id && window.TeoCompanion?.proposePatch) {
+        const patchBtn = document.createElement("button");
+        patchBtn.type = "button";
+        patchBtn.className = "chat-patch-btn";
+        patchBtn.textContent = "⊕ Proponi patch";
+        patchBtn.title = "Genera una patch chirurgica per Obsidian da questa risposta";
+        patchBtn.onclick = () => window.TeoCompanion.proposePatch({ message_id: m.id });
+        actions.appendChild(patchBtn);
+      }
       if (Number(m.tokens) > 0) {
         const tokSpan = document.createElement("span");
         tokSpan.className = "chat-tokens-meta";
@@ -3016,12 +3642,18 @@ function renderDoubtsList() {
       <div class="doubt-item-detail" title="Clicca per espandere o ridurre">${escapeHtml(d.detail)}</div>
       <div class="doubt-item-foot">
         <span class="doubt-source-pill">${escapeHtml(srcLabel)}</span>
-        <button type="button" class="btn btn-danger-ghost btn-xs">Elimina</button>
+        <div class="row-gap">
+          ${!d.integrated ? '<button type="button" class="chat-patch-btn btn-doubt-patch">⊕ Patch</button>' : ""}
+          <button type="button" class="btn btn-danger-ghost btn-xs btn-doubt-del">Elimina</button>
+        </div>
       </div>
     `;
     const detailEl = el.querySelector(".doubt-item-detail");
     detailEl.onclick = () => detailEl.classList.toggle("expanded");
-    el.querySelector("button").onclick = async () => {
+    el.querySelector(".btn-doubt-patch")?.addEventListener("click", () => {
+      window.TeoCompanion?.proposePatch({ doubt_ids: [d.id] });
+    });
+    el.querySelector(".btn-doubt-del").onclick = async () => {
       try {
         await api(`/api/doubts/${d.id}`, { method: "DELETE" });
         state.doubts = state.doubts.filter((x) => x.id !== d.id);
@@ -4561,6 +5193,13 @@ async function openSettingsModal(modalOpts = {}) {
     `
     <label class="small">Percorso Vault Obsidian</label>
     <input id="set-vault" type="text" class="input input-full" value="${escapeHtml(s.vault_path || "")}" />
+    <label class="small">Nome vault Obsidian (opzionale, per link obsidian://)</label>
+    <input id="set-obsidian-vault-name" type="text" class="input input-full" value="${escapeHtml(s.obsidian_vault_name || "")}" placeholder="${escapeHtml(state.resolvedVaultName ? `Auto: ${state.resolvedVaultName}` : "Auto dal nome cartella")}" />
+    <label class="small">Tema interfaccia</label>
+    <select id="set-ui-theme" class="input input-full">
+      <option value="dark" ${document.documentElement.dataset.theme === "carta" ? "" : "selected"}>Notte Deep-Space</option>
+      <option value="carta" ${document.documentElement.dataset.theme === "carta" ? "selected" : ""}>Carta Accademica (chiaro editoriale)</option>
+    </select>
     <label class="small">Percorso cartella Materiali/PDF (opzionale, locale a questo PC)</label>
     <input id="set-materials-path" type="text" class="input input-full" value="${escapeHtml(s.materials_path || "")}" placeholder="/home/giacomo/MaterialiUni" />
     <label class="small">Modello per Teoria &amp; Nota</label>
@@ -4696,6 +5335,8 @@ async function openSettingsModal(modalOpts = {}) {
     const quizModel = $("set-quiz-model").value;
     const body = {
       vault_path: $("set-vault").value.trim(),
+      obsidian_vault_name: $("set-obsidian-vault-name")?.value.trim() ?? "",
+      ui_theme: $("set-ui-theme")?.value || "dark",
       materials_path: $("set-materials-path").value.trim(),
       theory_model: $("set-theory-model").value,
       chat_model: $("set-chat-model").value,
@@ -4720,6 +5361,7 @@ async function openSettingsModal(modalOpts = {}) {
         body: JSON.stringify(body),
       });
       closeModal();
+      applyUiTheme(body.ui_theme, { persistBackend: false });
       await loadBootstrap();
       await refreshSyncStatus();
       toast("Impostazioni salvate");
@@ -4843,6 +5485,16 @@ function renderSyncWidget(status) {
     effectiveState === "disabled"
       ? "Configura e attiva la sincronizzazione"
       : "Avvia sincronizzazione bidirezionale (pull + push)";
+
+  const railDot = $("rail-sync-dot");
+  if (railDot) {
+    railDot.className = "rail-dot";
+    if (effectiveState === "synced") railDot.classList.add("ok");
+    else if (effectiveState === "syncing") railDot.classList.add("accent");
+    else if (effectiveState === "error") railDot.classList.add("err");
+    else if (effectiveState === "pending" || effectiveState === "fallback") railDot.classList.add("warn");
+  }
+  window.TeoToday?.renderIfActive?.();
 }
 
 async function refreshSyncStatus() {
@@ -4982,6 +5634,13 @@ function renderUsageWidget(q) {
     hint.className = "usage-hint";
     hint.textContent = `${q.plan_tier || "Piano Google"} · nessun rischio`;
   }
+  const compactSum = $("usage-compact-summary");
+  if (compactSum) {
+    const firstPool = q.pools.find((p) => used.has(p.id)) || q.pools[0];
+    const w5 = firstPool?.windows?.find((w) => w.window === "5h") || firstPool?.windows?.[0];
+    compactSum.textContent = w5 ? `${Math.round(w5.remaining_pct)}%` : "ok";
+  }
+  window.TeoToday?.renderIfActive?.();
 }
 
 async function refreshUsage(force = false) {
@@ -5090,9 +5749,107 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("welcome-import-btn").onclick = openImportObsidianModal;
   $("btn-new-course").onclick = openNewCourseModal;
   $("welcome-new-btn").onclick = openNewCourseModal;
-  $("btn-open-settings").onclick = () => openSettingsModal();
-  $("btn-sync-status-open").onclick = () => openSettingsModal({ focusSync: true });
-  $("btn-quick-sync").onclick = triggerQuickSync;
+  if ($("btn-open-settings")) $("btn-open-settings").onclick = () => openSettingsModal();
+  if ($("btn-sync-status-open")) $("btn-sync-status-open").onclick = () => openSettingsModal({ focusSync: true });
+  if ($("btn-quick-sync")) $("btn-quick-sync").onclick = triggerQuickSync;
+  if ($("rail-btn-sync")) $("rail-btn-sync").onclick = triggerQuickSync;
+  if ($("rail-btn-theme")) {
+    $("rail-btn-theme").onclick = () => {
+      const next = document.documentElement.dataset.theme === "carta" ? "dark" : "carta";
+      applyUiTheme(next, { persistBackend: true });
+    };
+  }
+  if ($("rail-logo-btn")) {
+    $("rail-logo-btn").onclick = () => window.TeoToday?.open?.();
+  }
+  if ($("rail-btn-today")) {
+    $("rail-btn-today").onclick = () => window.TeoToday?.open?.();
+  }
+  if ($("rail-btn-courses")) {
+    $("rail-btn-courses").onclick = () => {
+      const inCourse = $("view-course")?.classList.contains("active");
+      const shell = $("app-shell");
+      if (inCourse && shell) {
+        setDrawerCollapsed(!shell.classList.contains("drawer-collapsed"));
+      } else if (state.currentCourse) {
+        selectCourse(state.currentCourse.id);
+      } else if (state.courses[0]) {
+        selectCourse(state.courses[0].id);
+      } else {
+        setDrawerCollapsed(false);
+      }
+    };
+  }
+  if ($("mc-crumb-courses")) {
+    $("mc-crumb-courses").onclick = () => window.TeoToday?.open?.();
+  }
+  if ($("btn-course-more")) {
+    $("btn-course-more").onclick = (e) => {
+      e.stopPropagation();
+      _openLessonOverflowMenu(false);
+      _openCourseOverflowMenu();
+    };
+  }
+  if ($("btn-lesson-more")) {
+    $("btn-lesson-more").onclick = (e) => {
+      e.stopPropagation();
+      _openCourseOverflowMenu(false);
+      _openLessonOverflowMenu();
+    };
+  }
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".overflow-wrap")) {
+      _openCourseOverflowMenu(false);
+      _openLessonOverflowMenu(false);
+    }
+    const wlChip = e.target.closest(".wikilink-chip");
+    if (wlChip) {
+      e.preventDefault();
+      e.stopPropagation();
+      const target = wlChip.dataset.wlTarget || "";
+      const info = _resolveWikilinkChipInfo(target);
+      const wantsObs = Boolean(e.target.closest("[data-wl-ext]") || e.ctrlKey || e.metaKey);
+      if (wantsObs) {
+        if (info.obsidian_uri) openInObsidianUri(info.obsidian_uri);
+        else toast(`Nota "${target}" non ancora collegata a Obsidian`, "err");
+      } else if (info.lesson_id) {
+        openLesson(info.lesson_id, state.currentTab || "chat");
+      } else if (info.obsidian_uri) {
+        openInObsidianUri(info.obsidian_uri);
+      } else {
+        toast(`Wikilink "${target}" non trovato nel corso corrente`);
+      }
+    }
+  });
+  if ($("course-lesson-search")) {
+    $("course-lesson-search").addEventListener("input", (e) => {
+      state.courseSearch = e.target.value;
+      renderCourseHome();
+    });
+  }
+  document.querySelectorAll("#course-status-filters .f-pill").forEach((btn) => {
+    btn.onclick = () => {
+      state.courseFilter = btn.dataset.filter || "all";
+      renderCourseHome();
+    };
+  });
+  document.querySelectorAll("#course-view-switch button").forEach((btn) => {
+    btn.onclick = () => {
+      state.courseViewMode = btn.dataset.viewMode || "modules";
+      renderCourseHome();
+    };
+  });
+  window.addEventListener("focus", () => checkLessonObsidianState());
+  if (window.TeoCompanion?.init) window.TeoCompanion.init();
+  const initialLocalTheme = (() => {
+    try { return localStorage.getItem("teo_ui_theme"); } catch { return null; }
+  })();
+  if (initialLocalTheme) {
+    applyUiTheme(initialLocalTheme, { persistBackend: false });
+  } else {
+    const iconEl = $("rail-theme-icon");
+    if (iconEl) iconEl.textContent = document.documentElement.dataset.theme === "carta" ? "☾" : "☀";
+  }
   $("usage-widget").onclick = openUsageModal;
   refreshUsage();
   refreshSyncStatus();
@@ -5887,6 +6644,7 @@ function initQuickSearchAndShortcuts() {
             lessonId: l.id,
             title: `${prefix}${l.title}`,
             subtitle: c.name,
+            obsidianUri: l.obsidian_uri || "",
           });
         }
       }
@@ -5904,17 +6662,31 @@ function initQuickSearchAndShortcuts() {
       .map(
         (it, idx) => `
         <button type="button" class="quick-search-item${idx === activeIdx ? " active" : ""}" data-idx="${idx}">
-          <div>
+          <div class="quick-search-main">
             <div class="quick-search-title">${escapeHtml(it.title)}</div>
             <div class="quick-search-sub">${escapeHtml(it.subtitle)}</div>
           </div>
-          <span class="badge ${it.kind === "course" ? "badge-accent" : "badge-muted"}">${it.kind === "course" ? "Corso" : "Lezione"}</span>
+          <div class="quick-search-meta">
+            ${it.obsidianUri ? `<span class="quick-search-obs" data-obs-uri="${escapeHtml(it.obsidianUri)}" title="Apri direttamente in Obsidian">↗ Obsidian</span>` : ""}
+            <span class="badge ${it.kind === "course" ? "badge-accent" : "badge-muted"}">${it.kind === "course" ? "Corso" : "Lezione"}</span>
+          </div>
         </button>`
       )
       .join("");
 
     resultsEl.querySelectorAll(".quick-search-item").forEach((btn) => {
-      btn.onclick = () => activateMatch(Number(btn.dataset.idx));
+      btn.onclick = (e) => {
+        const obsEl = e.target.closest(".quick-search-obs");
+        const item = currentMatches[Number(btn.dataset.idx)];
+        if (obsEl || ((e.ctrlKey || e.metaKey) && item?.obsidianUri)) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeQuickSearch();
+          openInObsidianUri(obsEl?.dataset.obsUri || item.obsidianUri);
+          return;
+        }
+        activateMatch(Number(btn.dataset.idx));
+      };
     });
   };
 
@@ -5928,7 +6700,7 @@ function initQuickSearchAndShortcuts() {
       if (state.currentCourse?.id !== item.courseId) {
         await selectCourse(item.courseId, { updateHash: false });
       }
-      await openLesson(item.lessonId, "theory");
+      await openLesson(item.lessonId);
     }
   };
 
