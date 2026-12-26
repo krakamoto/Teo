@@ -5929,6 +5929,191 @@ h1, h2, h3, h4 {
   padding: 0;
 }
 
+.today-date-kicker {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.today-pill-muted,
+.today-pill-accent,
+.today-pill-warn {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.today-pill-muted {
+  background: rgba(148, 179, 226, 0.1);
+  border: 1px solid var(--border);
+  color: var(--text-soft);
+}
+.today-pill-accent {
+  background: var(--accent-soft);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: var(--accent);
+}
+.today-pill-warn {
+  background: var(--warning-soft);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  color: var(--warning);
+}
+
+.today-hero-compact {
+  grid-column: span 6;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+  background: linear-gradient(140deg, rgba(17, 29, 54, 0.98) 0%, rgba(16, 22, 40, 0.98) 65%, rgba(28, 25, 58, 0.95) 100%);
+  border-color: rgba(56, 189, 248, 0.25);
+  padding: 18px 20px;
+}
+.today-hero-compact .today-kicker {
+  margin-bottom: 0;
+}
+.today-hero-main {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.today-hero-compact .today-hero-copy {
+  min-width: 0;
+}
+.today-hero-compact h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+  line-height: 1.25;
+}
+.today-hero-meta {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.today-hero-course {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-top: 2px;
+}
+.today-countdown-ring.is-compact {
+  width: 92px;
+  height: 92px;
+}
+.today-ring-num.is-compact {
+  font-size: 23px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.today-ring-sub.is-compact {
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  margin-top: 2px;
+}
+.today-ring-sub.is-accent {
+  color: var(--accent);
+}
+.today-hero-ctas.is-single-row {
+  display: flex;
+  gap: 7px;
+  flex-wrap: nowrap;
+}
+.today-hero-ctas.is-single-row .btn {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.today-goals-bento {
+  grid-column: span 6;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 20px;
+}
+.today-goals-bento .today-kicker {
+  margin-bottom: 0;
+}
+.today-goals-bento .today-goals-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.today-goal-row.is-compact {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--border);
+}
+.today-goal-row.is-compact.done {
+  background: rgba(52, 211, 153, 0.06);
+  border-color: rgba(52, 211, 153, 0.25);
+}
+.today-goal-row.is-compact .today-goal-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.today-goal-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.today-quick-goal-form {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+}
+.today-quick-goal-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.today-mini-course .course-color-dot.is-right {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.today-mc-obs {
+  border: 1px solid rgba(167, 139, 250, 0.34);
+  background: var(--obsidian-soft);
+  color: #ddd6fe;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 6px;
+  padding: 2px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.today-mc-obs:hover {
+  background: rgba(167, 139, 250, 0.22);
+}
+.today-qa-btn.is-obsidian {
+  color: #ddd6fe;
+  border-color: rgba(167, 139, 250, 0.34);
+  background: var(--obsidian-soft);
+}
+.today-qa-btn.is-obsidian:hover {
+  background: rgba(167, 139, 250, 0.22);
+}
+
 .today-hero {
   grid-column: span 8;
   display: flex;
@@ -7496,12 +7681,17 @@ body.sidekick-mode .chat-topbar-context {
     grid-template-columns: repeat(2, 1fr);
   }
   .today-hero,
+  .today-hero-compact,
   .today-goals-card,
+  .today-goals-bento,
   .today-courses-card,
   .today-queue-card,
   .today-quota-card,
   .today-quick-card {
     grid-column: span 12;
+  }
+  .today-hero-ctas.is-single-row {
+    flex-wrap: wrap;
   }
 }
 

@@ -155,9 +155,28 @@ html[data-theme="carta"] .toast {
   box-shadow: var(--shadow-sm);
 }
 
-html[data-theme="carta"] .today-hero {
+html[data-theme="carta"] .today-hero,
+html[data-theme="carta"] .today-hero-compact {
   background: linear-gradient(135deg, #fcfaf6 0%, #f1f4fc 60%, #f3effb 100%);
   border-color: rgba(29, 78, 216, 0.25);
+}
+html[data-theme="carta"] .today-goal-row.is-compact {
+  background: #f8f4ec;
+  border-color: var(--border);
+}
+html[data-theme="carta"] .today-goal-row.is-compact.done {
+  background: rgba(4, 120, 87, 0.08);
+  border-color: rgba(4, 120, 87, 0.28);
+}
+html[data-theme="carta"] .today-mc-obs,
+html[data-theme="carta"] .today-qa-btn.is-obsidian {
+  color: #5b21b6;
+  background: rgba(109, 40, 217, 0.09);
+  border-color: rgba(109, 40, 217, 0.28);
+}
+html[data-theme="carta"] .today-pill-muted {
+  background: var(--surface-2);
+  color: var(--text-soft);
 }
 html[data-theme="carta"] .today-ring-track {
   stroke: #dfd7c7;

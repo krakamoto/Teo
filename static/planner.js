@@ -144,7 +144,7 @@
     if (Number.isNaN(n)) return "";
     if (n === 0) return "Oggi";
     if (n === 1) return "Domani";
-    if (n > 1) return `-${n}g`;
+    if (n > 1) return `${n}g`;
     return `${Math.abs(n)}g fa`;
   }
 
@@ -212,8 +212,8 @@
 
     box.classList.remove("hidden");
     const goalsMeta =
-      todayTodo + todayDone > 0
-        ? `<span class="sidebar-exams-today">${todayDone}/${todayTodo + todayDone} oggi</span>`
+      exams.length > 0
+        ? `<span class="sidebar-exams-today">${exams.length} ${exams.length === 1 ? "appello" : "appelli"}</span>`
         : "";
     const rowsHtml =
       exams.length === 0
