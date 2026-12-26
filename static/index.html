@@ -245,6 +245,8 @@
             <div id="mc-resume-wrap" class="mc-resume-wrap"></div>
           </div>
 
+          <div id="mc-realign-banner" class="mc-realign-banner hidden"></div>
+
           <!-- 4 KPI Tiles -->
           <div id="mc-course-kpis" class="mc-kpis">
             <div class="mc-kpi">
@@ -330,6 +332,9 @@
               <button type="button" data-layout="reader" title="Lettura Editoriale (Alt+R)">Lettura</button>
               <button type="button" data-layout="sidekick" title="Modalità compatta affiancabile a Obsidian">Sidekick</button>
             </div>
+            <button id="btn-lesson-theme-toggle" type="button" class="btn btn-ghost btn-xs lesson-theme-btn" title="Alterna tema Dark / Carta Accademica" aria-label="Alterna tema Dark / Carta Accademica">
+              <span id="lesson-theme-label">Carta</span>
+            </button>
             <div id="lesson-status-pills" class="status-pills" role="group" aria-label="Stato lezione">
               <button type="button" class="status-pill" data-status="da_fare">Da fare</button>
               <button type="button" class="status-pill" data-status="in_corso">In corso</button>
@@ -392,42 +397,60 @@
               </button>
             </nav>
 
+            <nav id="sidekick-tabs-bar" class="sidekick-tabs-bar" role="tablist" aria-label="Schede Sidekick">
+              <button type="button" class="sk-tab-btn active" data-sk-tab="chat" role="tab">Tutor AI</button>
+              <button type="button" class="sk-tab-btn" data-sk-tab="patch" role="tab">
+                <span>Patch</span>
+                <span id="sk-tab-patch-count" class="tab-count">0</span>
+              </button>
+              <button type="button" class="sk-tab-btn" data-sk-tab="links" role="tab">
+                <span>Link</span>
+                <span id="sk-tab-links-count" class="tab-count">0</span>
+              </button>
+            </nav>
+
             <!-- TAB 1: THEORY -->
             <div id="tab-theory" class="tab-panel active">
-              <div class="theory-toolbar">
-                <div class="toolbar-group toolbar-group-ai">
-                  <select id="theory-model-select" class="input input-sm" title="Modello per teoria"></select>
-                  <select id="theory-mode-select" class="input input-sm">
-                    <option value="generate">Genera / Rigenera completa</option>
-                    <option value="improve">Migliora nota esistente</option>
-                  </select>
-                  <select id="theory-expansion-select" class="input input-sm" title="Livello di espansione della nota">
-                    <option value="fedele">Espansione: Fedele</option>
-                    <option value="bilanciato" selected>Espansione: Bilanciata</option>
-                    <option value="esteso">Espansione: Estesa</option>
-                  </select>
-                  <button id="btn-generate-theory" class="btn btn-primary btn-sm">
-                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                    <span>Genera Teoria</span>
-                  </button>
-                  <button id="btn-undo-theory" class="btn btn-ghost btn-sm hidden" title="Ripristina la nota precedente all'ultima generazione">↩ Annulla</button>
+              <details id="theory-ai-drawer" class="theory-ai-drawer">
+                <summary class="theory-ai-summary">
+                  <span>✦ Strumenti AI</span>
+                  <span class="theory-ai-summary-hint">Rigenera, migliora o modifica Markdown</span>
+                </summary>
+                <div class="theory-toolbar">
+                  <div class="toolbar-group toolbar-group-ai">
+                    <select id="theory-model-select" class="input input-sm" title="Modello per teoria"></select>
+                    <select id="theory-mode-select" class="input input-sm">
+                      <option value="generate">Genera / Rigenera completa</option>
+                      <option value="improve">Migliora nota esistente</option>
+                    </select>
+                    <select id="theory-expansion-select" class="input input-sm" title="Livello di espansione della nota">
+                      <option value="fedele">Espansione: Fedele</option>
+                      <option value="bilanciato" selected>Espansione: Bilanciata</option>
+                      <option value="esteso">Espansione: Estesa</option>
+                    </select>
+                    <button id="btn-generate-theory" class="btn btn-primary btn-sm">
+                      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                      <span>Genera Teoria</span>
+                    </button>
+                    <button id="btn-undo-theory" class="btn btn-ghost btn-sm hidden" title="Ripristina la nota precedente all'ultima generazione">↩ Annulla</button>
+                  </div>
+                  <div class="toolbar-group toolbar-group-obsidian">
+                    <button id="btn-toggle-editor" class="btn btn-secondary btn-sm">
+                      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                      <span>Modifica Markdown</span>
+                    </button>
+                  </div>
                 </div>
-                <div class="toolbar-group toolbar-group-obsidian">
-                  <button id="btn-toggle-editor" class="btn btn-secondary btn-sm">
-                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                    <span>Modifica Markdown</span>
-                  </button>
-                </div>
-              </div>
 
-              <div class="instructions-bar">
-                <input
-                  id="theory-instructions-input"
-                  type="text"
-                  class="input input-full"
-                  placeholder="Istruzioni opzionali (es. 'Parti dalla definizione di applicazione lineare e non usare ancora i tensori')"
-                />
-              </div>
+                <div class="instructions-bar">
+                  <input
+                    id="theory-instructions-input"
+                    type="text"
+                    class="input input-full"
+                    placeholder="Istruzioni opzionali (es. 'Parti dalla definizione di applicazione lineare e non usare ancora i tensori')"
+                  />
+                </div>
+              </details>
 
               <div id="theory-status-banner" class="status-banner hidden"></div>
               <div id="theory-missing-attachments-banner" class="status-banner status-banner-warning hidden"></div>
@@ -658,6 +681,11 @@
             <!-- TAB 5: LINKS (shown in Sidekick / narrow mode) -->
             <div id="tab-links" class="tab-panel">
               <div id="links-tab-content"></div>
+            </div>
+
+            <!-- TAB 6: PATCH (shown in Sidekick Tab Switcher mode) -->
+            <div id="tab-patch" class="tab-panel">
+              <div id="patch-tab-content" class="sk-patch-tab-content"></div>
             </div>
           </div>
 

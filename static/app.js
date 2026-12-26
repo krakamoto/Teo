@@ -85,6 +85,10 @@ function applyUiTheme(theme, { persistBackend = false } = {}) {
   } catch {
     // ignore storage errors
   }
+  const lessonThemeLbl = $("lesson-theme-label");
+  if (lessonThemeLbl) {
+    lessonThemeLbl.textContent = next === "carta" ? "Dark" : "Carta";
+  }
   const iconEl = $("rail-theme-icon");
   if (iconEl) iconEl.textContent = next === "carta" ? "☾" : "☀";
   const btn = $("rail-btn-theme");
@@ -868,7 +872,7 @@ function parseUrlHash() {
   }
   if (parts[0] === "course" && parts[1]) {
     if (parts[2] === "lesson" && parts[3]) {
-      const validTabs = new Set(["theory", "sources", "chat", "quiz", "links"]);
+      const validTabs = new Set(["theory", "sources", "chat", "quiz", "links", "patch"]);
       const tab = validTabs.has(parts[4]) ? parts[4] : "theory";
       return { courseId: parts[1], lessonId: parts[3], tab, courseTab: "lessons" };
     }
@@ -879,13 +883,16 @@ function parseUrlHash() {
 }
 
 function showTab(tabName) {
-  const validTabs = new Set(["theory", "sources", "chat", "quiz", "links"]);
+  const validTabs = new Set(["theory", "sources", "chat", "quiz", "links", "patch"]);
   const nextTab = validTabs.has(tabName) ? tabName : "theory";
   state.currentTab = nextTab;
   const lessonView = $("view-lesson");
   if (lessonView) {
     lessonView.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === nextTab);
+    });
+    lessonView.querySelectorAll(".sk-tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.skTab === nextTab);
     });
     lessonView.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
   }
@@ -1342,17 +1349,47 @@ function _saveModuleOpenPrefs(courseId, mapObj) {
 function _extractThemeLead(title) {
   const s = String(title || "").trim();
   const split = s.split(/\s+[—–-]\s+|:\s+/)[0] || s;
-  const words = split.split(/\s+/).filter(Boolean).slice(0, 4).join(" ");
-  return words.length > 34 ? words.slice(0, 34).trim() : words;
+  const words = split.split(/\s+/).filter(Boolean).slice(0, 4);
+  while (words.length > 2 && /^(e|ed|o|di|del|dello|della|dei|degli|delle|da|in|a|al|alla|per|con|su)$/i.test(words[words.length - 1])) {
+    words.pop();
+  }
+  const joined = words.join(" ");
+  return joined.length > 34 ? joined.slice(0, 34).trim() : joined;
 }
 
 function groupLessonsIntoModules(lessons) {
   const list = lessons || [];
+  if (list.length === 0) return [];
+
+  // Group by numeric module prefix (e.g. "1.1", "1.2" -> "Modulo 1") when present
+  const dotPrefixCount = list.filter((l) => /^\d+\.\d+/.test(String(l.number_prefix || "").trim())).length;
+  if (dotPrefixCount >= Math.max(2, Math.floor(list.length * 0.5))) {
+    const map = new Map();
+    for (const l of list) {
+      const m = String(l.number_prefix || "").trim().match(/^(\d+)\.\d+/);
+      const key = m ? `mod-${m[1]}` : "mod-misc";
+      const tag = m ? `Modulo ${m[1]}` : "Altre";
+      if (!map.has(key)) map.set(key, { id: key, tag, lessons: [] });
+      map.get(key).lessons.push(l);
+    }
+    const out = [];
+    for (const entry of map.values()) {
+      const lead = _extractThemeLead(entry.lessons[0]?.title || "Argomenti");
+      out.push({
+        id: entry.id,
+        tag: entry.tag,
+        label: lead,
+        lessons: entry.lessons,
+      });
+    }
+    return out;
+  }
+
   if (list.length <= 12) {
     return [
       {
         id: "mod-0",
-        tag: "TUTTE",
+        tag: "Modulo 1",
         label: "Programma del corso",
         lessons: list,
       },
@@ -1364,11 +1401,11 @@ function groupLessonsIntoModules(lessons) {
     const slice = list.slice(i, i + chunkSize);
     const firstNum = slice[0].number_prefix || String(i + 1).padStart(3, "0");
     const lastNum = slice[slice.length - 1].number_prefix || String(i + slice.length).padStart(3, "0");
-    const modNum = String(mods.length + 1).padStart(2, "0");
+    const modNum = mods.length + 1;
     const lead = _extractThemeLead(slice[0].title);
     mods.push({
-      id: `mod-${modNum}`,
-      tag: `MOD ${modNum}`,
+      id: `mod-${String(modNum).padStart(2, "0")}`,
+      tag: `Modulo ${modNum}`,
       label: `${lead} (${firstNum}–${lastNum})`,
       lessons: slice,
     });
@@ -1379,16 +1416,17 @@ function groupLessonsIntoModules(lessons) {
 function _createCompactLessonRow(l, idx, total) {
   const statusVal = l.status || "da_fare";
   const statusIcon = statusVal === "completata" ? "✓" : "";
-  const lenText = Number(l.content_length) > 0 ? `${formatCompactCount(l.content_length)}` : "—";
+  const lenText = Number(l.content_length) > 0 ? `${formatCompactCount(l.content_length)} parole` : "—";
   const doubtBadge =
     l.pending_doubts_count > 0
       ? `<span class="badge badge-warning">${l.pending_doubts_count} ${l.pending_doubts_count === 1 ? "dubbio" : "dubbi"}</span>`
       : "";
-  const missingBadge = l.obsidian_missing
-    ? `<span class="badge badge-danger" title="File Obsidian mancante">Mancante</span>`
+  const isUnlinked = !l.obsidian_rel_path || l.obsidian_missing;
+  const missingBadge = isUnlinked
+    ? `<button type="button" class="badge badge-warning btn-row-link-obs" title="Collega o crea la nota su Obsidian">Collega nota</button>`
     : "";
   const contentBadge =
-    !missingBadge && !doubtBadge
+    !isUnlinked && !doubtBadge
       ? l.has_content
         ? `<span class="badge badge-muted">Teoria ok</span>`
         : `<span class="badge badge-muted">Bozza</span>`
@@ -1403,14 +1441,14 @@ function _createCompactLessonRow(l, idx, total) {
   const row = document.createElement("div");
   row.className = "mc-row" + (statusVal === "in_corso" ? " highlight" : "");
   row.innerHTML = `
-    <button type="button" class="mc-status-dot-btn status-${escapeHtml(statusVal)}" title="Clicca per cambiare stato">${statusIcon}</button>
+    <button type="button" class="mc-status-dot-btn status-${escapeHtml(statusVal)}" title="Clicca per cambiare stato" aria-label="Cambia stato lezione ${escapeHtml(l.title)}">${statusIcon}</button>
     <span class="mc-r-num">${escapeHtml(l.number_prefix || String(idx + 1).padStart(3, "0"))}</span>
     <button type="button" class="mc-r-title" title="${escapeHtml(l.title)}">${escapeHtml(l.title)}</button>
     <div class="mc-r-badges">${missingBadge}${doubtBadge}${quizBadge}${contentBadge}</div>
     <span class="mc-r-len">${escapeHtml(lenText)}</span>
     <div class="mc-r-reorder">
-      <button type="button" class="btn btn-ghost btn-xs btn-move-up" title="Sposta su" ${idx === 0 ? "disabled" : ""}>↑</button>
-      <button type="button" class="btn btn-ghost btn-xs btn-move-down" title="Sposta giù" ${idx === total - 1 ? "disabled" : ""}>↓</button>
+      <button type="button" class="btn btn-ghost btn-xs btn-move-up" title="Sposta su" aria-label="Sposta su" ${idx === 0 ? "disabled" : ""}>↑</button>
+      <button type="button" class="btn btn-ghost btn-xs btn-move-down" title="Sposta giù" aria-label="Sposta giù" ${idx === total - 1 ? "disabled" : ""}>↓</button>
     </div>
     <div class="mc-r-actions">
       ${obsBtn}
@@ -1427,6 +1465,10 @@ function _createCompactLessonRow(l, idx, total) {
   row.querySelector(".btn-row-obs")?.addEventListener("click", (e) => {
     e.stopPropagation();
     openInObsidianUri(l.obsidian_uri);
+  });
+  row.querySelector(".btn-row-link-obs")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openLesson(l.id, "theory");
   });
   row.querySelector(".btn-move-up").onclick = (e) => {
     e.stopPropagation();
@@ -1487,6 +1529,20 @@ function renderCourseHome() {
         moreBtn.setAttribute("aria-label", moreBtn.title);
       }
     }
+    const mcRealignBanner = $("mc-realign-banner");
+    if (mcRealignBanner) {
+      if (needed && issueCount > 0) {
+        mcRealignBanner.classList.remove("hidden");
+        mcRealignBanner.innerHTML = `
+          <span><strong>Riallineamento consigliato</strong> · ${issueCount} ${issueCount === 1 ? "nota da verificare" : "note da verificare"} con Obsidian.</span>
+          <button type="button" class="btn btn-secondary btn-xs" id="mc-realign-banner-btn">Riallinea con Obsidian</button>
+        `;
+        mcRealignBanner.querySelector("#mc-realign-banner-btn").onclick = openRealignCourseModal;
+      } else {
+        mcRealignBanner.classList.add("hidden");
+        mcRealignBanner.innerHTML = "";
+      }
+    }
   }
 
   const completed = state.lessons.filter((l) => l.status === "completata").length;
@@ -1521,7 +1577,7 @@ function renderCourseHome() {
     }
     if (state.currentCourse?.id !== c.id) return;
     if (courseExam && typeof courseExam.days_left === "number") {
-      if ($("mc-kpi-exam-days")) $("mc-kpi-exam-days").textContent = `${courseExam.days_left} gg`;
+      if ($("mc-kpi-exam-days")) $("mc-kpi-exam-days").textContent = `${courseExam.days_left}g`;
       if ($("mc-kpi-exam-sub")) $("mc-kpi-exam-sub").textContent = `${courseExam.title}`;
       const barPct = Math.max(10, Math.min(100, Math.round(((30 - Math.min(courseExam.days_left, 30)) / 30) * 100)));
       if ($("mc-kpi-exam-fill")) $("mc-kpi-exam-fill").style.width = `${barPct}%`;
@@ -1593,7 +1649,19 @@ function renderCourseHome() {
     return;
   }
   if (filtered.length === 0) {
-    tl.innerHTML = '<div class="card muted small">Nessuna lezione corrisponde ai filtri attivi.</div>';
+    const emptyCard = document.createElement("div");
+    emptyCard.className = "card mc-empty-filter";
+    emptyCard.innerHTML = `
+      <span class="muted small">Nessuna lezione corrisponde ai filtri attivi.</span>
+      <button type="button" class="btn btn-secondary btn-xs" id="mc-reset-filters-btn">Reimposta filtri</button>
+    `;
+    emptyCard.querySelector("#mc-reset-filters-btn").onclick = () => {
+      state.courseSearch = "";
+      state.courseFilter = "all";
+      if ($("course-lesson-search")) $("course-lesson-search").value = "";
+      renderCourseHome();
+    };
+    tl.appendChild(emptyCard);
     return;
   }
 

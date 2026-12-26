@@ -7756,3 +7756,302 @@ html[data-theme="carta"] .quick-search-obs {
   background: rgba(109, 40, 217, 0.09);
   border-color: rgba(109, 40, 217, 0.28);
 }
+
+/* ---------------------------------------------------------------------------
+   Corso v2 (Moduli Strutturati — Variante A)
+   --------------------------------------------------------------------------- */
+.mc-realign-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.34);
+  background: var(--warning-soft);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+.mc-realign-banner.hidden {
+  display: none !important;
+}
+.btn-row-link-obs {
+  cursor: pointer;
+  border: 1px solid rgba(251, 191, 36, 0.42);
+}
+.mc-empty-filter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+}
+
+/* ---------------------------------------------------------------------------
+   Teoria v2 (Lettura Tufte Dark & Carta Accademica — Varianti A + B)
+   --------------------------------------------------------------------------- */
+.lesson-theme-btn {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-soft);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.lesson-theme-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.theory-ai-drawer {
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+}
+.theory-ai-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+  cursor: pointer;
+  user-select: none;
+}
+.theory-ai-summary::-webkit-details-marker {
+  display: none;
+}
+.theory-ai-summary::after {
+  content: "▾";
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.14s ease;
+}
+.theory-ai-drawer[open] .theory-ai-summary::after {
+  transform: rotate(180deg);
+}
+.theory-ai-summary-hint {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.theory-ai-drawer[open] .theory-ai-summary {
+  border-bottom: 1px solid var(--border);
+}
+.theory-ai-drawer .theory-toolbar {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 12px 6px;
+}
+.theory-ai-drawer .instructions-bar {
+  margin: 0;
+  padding: 0 12px 10px;
+}
+#view-lesson.mode-reader .theory-content.markdown-body {
+  max-width: 70ch;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* ---------------------------------------------------------------------------
+   Calendario v2 (Mese + Agenda & Timeline Settimanale — Varianti A + B)
+   --------------------------------------------------------------------------- */
+.planner-header-compact {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.planner-g-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.planner-more-details {
+  position: relative;
+}
+.planner-more-details > summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.planner-more-details > summary::-webkit-details-marker {
+  display: none;
+}
+.planner-more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  min-width: 210px;
+}
+.planner-onboarding-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: var(--accent-soft);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  margin-bottom: 14px;
+}
+.cal-pill-goal {
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: var(--text);
+}
+.cal-pill-goal.is-done {
+  background: var(--success-soft);
+  border-color: rgba(52, 211, 153, 0.34);
+  color: #a7f3d0;
+}
+.cal-week-exam-strip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.08), rgba(15, 22, 39, 0.85));
+  margin-bottom: 10px;
+}
+.cal-week-exam-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.cal-week-exam-copy strong {
+  font-size: 13px;
+  color: var(--text);
+}
+.cal-week-exam-copy span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.cal-week-load {
+  margin: 4px 0 6px;
+}
+.cal-week-load-meta {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.cal-week-load-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 179, 226, 0.16);
+  overflow: hidden;
+}
+.cal-week-load-bar > div {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* ---------------------------------------------------------------------------
+   Sidekick v2 (Tab Switcher — Variante B)
+   --------------------------------------------------------------------------- */
+.sidekick-tabs-bar {
+  display: none;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  margin-bottom: 10px;
+}
+.sk-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.sk-tab-btn.active {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.sk-patch-tab-content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 72px;
+}
+.sk-patch-sticky-foot {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  padding: 10px 0 4px;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  z-index: 12;
+}
+body.sidekick-mode #lesson-tabs-bar,
+body.sidekick-mode #lesson-layout-switch,
+body.sidekick-mode #btn-lesson-theme-toggle {
+  display: none !important;
+}
+body.sidekick-mode .sidekick-tabs-bar {
+  display: grid;
+}
+body.sidekick-mode .lesson-topbar-slim {
+  flex-wrap: nowrap !important;
+  gap: 6px;
+}
+body.sidekick-mode .lesson-topbar-slim .lesson-topbar-left {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+body.sidekick-mode .lesson-topbar-slim .lesson-topbar-right {
+  width: auto;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+body.sidekick-mode #btn-open-obsidian {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.planner-agenda-goal-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
+  flex: 1;
+}
+.planner-agenda-goal-text .prep-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}

@@ -211,6 +211,8 @@
 
     const outCountEl = $("tab-links-count");
     if (outCountEl) outCountEl.textContent = String(outgoing.length + backlinks.length);
+    const skLinksCountEl = $("sk-tab-links-count");
+    if (skLinksCountEl) skLinksCountEl.textContent = String(outgoing.length + backlinks.length);
 
     const innerHtml = `
       <div class="comp-section">
@@ -442,11 +444,14 @@
 
   function renderPatchPanel() {
     const pane = $("companion-patch-pane");
+    const patchTabPane = $("patch-tab-content");
     const inlineWrap = $("sidekick-patch-inline");
     const d = state.currentLessonDetail;
     if (!d) return;
 
     const pendingDoubts = (state.doubts || []).filter((x) => !x.integrated);
+    const skPatchCnt = $("sk-tab-patch-count");
+    if (skPatchCnt) skPatchCnt.textContent = String(_activePatch ? 1 : pendingDoubts.length);
     const stepperHtml = _renderStepperHtml(pendingDoubts.length, Boolean(_activePatch));
     const doubtCardHtml = _renderActiveDoubtCardHtml(pendingDoubts);
     let bodyHtml = "";
@@ -563,6 +568,7 @@
       });
       el.querySelector("#comp-btn-improve")?.addEventListener("click", () => {
         showTab("theory");
+        if ($("theory-ai-drawer")) $("theory-ai-drawer").open = true;
         if ($("theory-mode-select")) $("theory-mode-select").value = "improve";
         generateTheory();
       });
@@ -595,15 +601,23 @@
       }
       bindPatchEvents(pane);
     }
-    if (inlineWrap) {
-      if (_patchBusy || _activePatch) {
-        inlineWrap.classList.remove("hidden");
-        inlineWrap.innerHTML = stepperHtml + bodyHtml;
-        bindPatchEvents(inlineWrap);
-      } else {
-        inlineWrap.classList.add("hidden");
-        inlineWrap.innerHTML = "";
+    if (patchTabPane) {
+      const stickyApply = _activePatch
+        ? `<div class="sk-patch-sticky-foot">
+             <button type="button" class="btn btn-success btn-full" id="comp-apply-patch">✓ Applica patch su Obsidian</button>
+             <div class="comp-backup-hint">Backup automatico prima di scrivere nel vault</div>
+           </div>`
+        : "";
+      patchTabPane.innerHTML = stepperHtml + doubtCardHtml + bodyHtml + stickyApply;
+      // Remove duplicate non-sticky apply button inside Sidekick tab when sticky footer is shown
+      if (_activePatch) {
+        patchTabPane.querySelector(".comp-patch-actions #comp-apply-patch")?.remove();
       }
+      bindPatchEvents(patchTabPane);
+    }
+    if (inlineWrap) {
+      inlineWrap.classList.add("hidden");
+      inlineWrap.innerHTML = "";
     }
   }
 
@@ -617,6 +631,9 @@
     }
     _patchBusy = true;
     _patchEditing = false;
+    if (document.body.classList.contains("sidekick-mode")) {
+      showTab("patch");
+    }
     renderPatchPanel();
     try {
       const res = await api(`/api/lessons/${d.lesson.id}/propose-patch`, {
@@ -718,6 +735,17 @@
     document.querySelectorAll("#lesson-layout-switch button").forEach((btn) => {
       btn.onclick = () => setLayoutMode(btn.dataset.layout);
     });
+    document.querySelectorAll("#sidekick-tabs-bar .sk-tab-btn").forEach((btn) => {
+      btn.onclick = () => showTab(btn.dataset.skTab);
+    });
+    $("btn-lesson-theme-toggle")?.addEventListener("click", () => {
+      const cur = document.documentElement.dataset.theme === "carta" ? "carta" : "dark";
+      const next = cur === "carta" ? "dark" : "carta";
+      if (typeof applyUiTheme === "function") applyUiTheme(next, { persistBackend: true });
+    });
+    $("btn-toggle-editor")?.addEventListener("click", () => {
+      if ($("theory-ai-drawer")) $("theory-ai-drawer").open = true;
+    });
     $("btn-open-obsidian")?.addEventListener("click", () => {
       const uri = state.currentLessonDetail?.lesson?.obsidian_uri || "";
       openInObsidianUri(uri);
@@ -725,6 +753,7 @@
     $("sk-q-quiz")?.addEventListener("click", () => showTab("quiz"));
     $("sk-q-improve")?.addEventListener("click", () => {
       showTab("theory");
+      if ($("theory-ai-drawer")) $("theory-ai-drawer").open = true;
       if ($("theory-mode-select")) $("theory-mode-select").value = "improve";
       generateTheory();
     });

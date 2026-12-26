@@ -414,36 +414,59 @@
       : gStat.last_error || gStat.auth_error_paused
         ? "is-error"
         : "is-connected";
+    const evCnt = Number(gStat?.linked_events_count || 0);
+    const taskCnt = Number(gStat?.linked_tasks_count || 0);
+    const evWord = evCnt === 1 ? "evento" : "eventi";
     const gBtnTitle = gStat?.connected
-      ? `Google connesso (${gStat.account_email || "account Google"}) · ${gStat.linked_events_count || 0} eventi, ${gStat.linked_tasks_count || 0} task`
+      ? `Account Google collegato · ${evCnt} ${evWord}, ${taskCnt} task`
       : "Collega Google Calendar e Google Tasks";
+    const gHeaderMeta = gStat?.connected
+      ? `<span class="badge badge-muted planner-g-meta"><span class="google-status-dot ${gDotClass}" aria-hidden="true"></span><span>Account Google collegato · ${evCnt} ${evWord}, ${taskCnt} task</span></span>`
+      : "";
+    const semOnboarding = !activeSem
+      ? `<div class="planner-onboarding-banner">
+           <span><strong>Nessun semestre attivo</strong> · Configura orario lezioni per bilanciare automaticamente il piano di studio.</span>
+           <button type="button" id="btn-pl-onboarding-sem" class="btn btn-secondary btn-xs">Configura</button>
+         </div>`
+      : "";
 
     root.innerHTML = `
       <header class="course-header planner-header">
         <div class="course-header-info">
           <div class="course-eyebrow">
-            ${semBadge}
+            ${gHeaderMeta || semBadge}
             <span class="badge badge-muted">Ritmo studio: ${escapeHtml(profSummary)}</span>
           </div>
           <h1>Calendario &amp; Piano Studio</h1>
           <p class="muted">Gestisci semestri, orario lezioni, esami (Scritto e Orale), obiettivi giornalieri/settimanali e pianificazione con l'AI.</p>
         </div>
-        <div class="course-header-actions">
+        <div class="course-header-actions planner-header-compact">
           <button type="button" id="btn-pl-new-exam" class="btn btn-primary btn-sm">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             <span>Nuovo esame</span>
           </button>
-          <button type="button" id="btn-pl-semesters" class="btn btn-secondary btn-sm">Semestre &amp; Orario</button>
-          <button type="button" id="btn-pl-profile" class="btn btn-secondary btn-sm">Preferenze studio</button>
-          <button type="button" id="btn-pl-google" class="btn btn-secondary btn-sm" title="${escapeHtml(gBtnTitle)}">
-            <span class="google-status-dot ${gDotClass}" aria-hidden="true"></span>
-            <span>Google Calendar</span>
-          </button>
-          ${gStat?.connected ? `<button type="button" id="btn-pl-google-sync-quick" class="btn btn-secondary btn-sm" title="Sincronizza ora con Google Calendar e Google Tasks">Sync Google</button>` : ""}
-          <button type="button" id="btn-pl-export-ics" class="btn btn-secondary btn-sm">Esporta .ics</button>
-          <button type="button" id="btn-pl-export-obs" class="btn btn-secondary btn-sm">Salva su Obsidian</button>
+          ${
+            gStat?.connected
+              ? `<button type="button" id="btn-pl-google-sync-quick" class="btn btn-secondary btn-sm" title="${escapeHtml(gBtnTitle)}">Sync Google</button>`
+              : `<button type="button" id="btn-pl-google-primary" class="btn btn-secondary btn-sm" title="${escapeHtml(gBtnTitle)}">Collega Google</button>`
+          }
+          <details class="planner-more-details">
+            <summary class="btn btn-secondary btn-sm">Impostazioni &amp; Export ▾</summary>
+            <div class="course-overflow-menu planner-more-menu" role="menu">
+              <button type="button" id="btn-pl-semesters" class="overflow-item">Semestre &amp; Orario</button>
+              <button type="button" id="btn-pl-profile" class="overflow-item">Preferenze studio</button>
+              <button type="button" id="btn-pl-google" class="overflow-item" title="${escapeHtml(gBtnTitle)}">
+                <span class="google-status-dot ${gDotClass}" aria-hidden="true"></span>
+                <span>Google Calendar</span>
+              </button>
+              <div class="overflow-sep"></div>
+              <button type="button" id="btn-pl-export-ics" class="overflow-item">Esporta .ics</button>
+              <button type="button" id="btn-pl-export-obs" class="overflow-item">Salva su Obsidian</button>
+            </div>
+          </details>
         </div>
       </header>
+      ${semOnboarding}
 
       <nav class="tabs-bar planner-tabs-bar">
         <button type="button" class="tab-btn ${plannerState.activeTab === "calendar" ? "active" : ""}" data-planner-tab="calendar">
@@ -469,8 +492,10 @@
     });
     $("btn-pl-new-exam").onclick = () => openExamModal(null, plannerState.selectedDate);
     $("btn-pl-semesters").onclick = () => openSemesterManagerModal();
+    $("btn-pl-onboarding-sem")?.addEventListener("click", () => openSemesterManagerModal());
     $("btn-pl-profile").onclick = () => openStudyProfileModal();
     $("btn-pl-google").onclick = () => openGoogleSyncModal();
+    $("btn-pl-google-primary")?.addEventListener("click", () => openGoogleSyncModal());
     const quickSyncBtn = $("btn-pl-google-sync-quick");
     if (quickSyncBtn) {
       quickSyncBtn.onclick = () => runGoogleSyncNow(quickSyncBtn);
@@ -678,7 +703,17 @@
           </div>`
         );
       }
-      const hiddenCount = dayExams.length + dayOccs.length - pills.length;
+      const goalSlots = Math.max(0, 3 - pills.length);
+      const shownGoals = dayGoals.slice(0, goalSlots);
+      for (const g of shownGoals) {
+        const prefix = g.status === "done" ? "✓ " : "";
+        pills.push(
+          `<div class="cal-pill cal-pill-goal ${g.status === "done" ? "is-done" : ""}" title="${escapeHtml(`${g.course_name ? g.course_name + " · " : ""}${g.title}`)}">
+            <span class="cal-pill-text">${escapeHtml(prefix + g.title)}</span>
+          </div>`
+        );
+      }
+      const hiddenCount = dayExams.length + dayOccs.length + dayGoals.length - pills.length;
       const goalsDot =
         dayGoals.length > 0
           ? `<span class="cal-day-goals-pill" title="${dayGoals.filter((g) => g.status === "done").length}/${dayGoals.length} obiettivi">✓ ${dayGoals.filter((g) => g.status === "done").length}/${dayGoals.length}</span>`
@@ -812,12 +847,17 @@
         if (dayGoals.length > 3) {
           chips.push(`<div class="cal-pill-more">+${dayGoals.length - 3} obiettivi</div>`);
         }
+        const dayMinutes = dayGoals.reduce((sum, g) => sum + (Number(g.estimated_minutes) || 0), 0);
+        const dayHours = dayMinutes > 0 ? Math.round((dayMinutes / 60) * 10) / 10 : 0;
+        const targetCap = Number(plannerState.profile?.free_day_hours || 6);
+        const loadPct = Math.min(100, Math.round((dayHours / Math.max(1, targetCap)) * 100));
         return `
           <div class="cal-week-day-head ${isToday ? "is-today" : ""} ${isSel ? "is-selected" : ""}" data-day="${iso}">
             <div class="cal-week-day-title">
               <span>${WEEKDAYS_SHORT[i]}</span>
               <span class="cal-day-num">${d.getDate()}</span>
             </div>
+            ${dayGoals.length ? `<div class="cal-week-load" title="Carico stimato ${dayHours}h / ${targetCap}h"><div class="cal-week-load-meta"><span>Carico</span><span>${dayHours}h / ${targetCap}h</span></div><div class="cal-week-load-bar"><div style="width:${loadPct}%"></div></div></div>` : ""}
             <div class="cal-week-allday">${chips.join("")}</div>
           </div>
         `;
@@ -900,7 +940,23 @@
       })
       .join("");
 
+    const todayIsoWeek = toIsoDate(new Date());
+    const nextExamWeek = (plannerState.allExams || [])
+      .filter((ex) => ex.status === "pianificato" && ex.exam_date >= todayIsoWeek)
+      .sort((a, b) => a.exam_date.localeCompare(b.exam_date))[0];
+    const weekExamStrip = nextExamWeek
+      ? `<div class="cal-week-exam-strip">
+           <span class="badge badge-warning mono">${Math.max(0, Number(nextExamWeek.days_left) || 0)}g</span>
+           <div class="cal-week-exam-copy">
+             <strong>${escapeHtml(nextExamWeek.title)} · ${escapeHtml(nextExamWeek.course_name || "")}</strong>
+             <span>${escapeHtml(nextExamWeek.exam_type_label || nextExamWeek.exam_type || "Esame")} · ${escapeHtml(formatDateShort(nextExamWeek.exam_date))}${nextExamWeek.start_time ? ` · Ore ${escapeHtml(nextExamWeek.start_time)}` : ""}</span>
+           </div>
+           <button type="button" class="btn btn-secondary btn-xs" id="btn-week-open-exam" data-exam-id="${escapeHtml(nextExamWeek.id)}">Dettagli</button>
+         </div>`
+      : "";
+
     el.innerHTML = `
+      ${weekExamStrip}
       <div class="cal-week-goals-bar">
         <div class="cal-week-goals-head">
           <span class="cal-week-goals-kicker">OBIETTIVI SETTIMANA (${escapeHtml(formatDateShort(weekStart))})</span>
@@ -923,6 +979,10 @@
 
     $("btn-week-add-goal").onclick = () =>
       openGoalModal(null, { granularity: "weekly", week_start: weekStart });
+    $("btn-week-open-exam")?.addEventListener("click", (e) => {
+      const ex = (plannerState.allExams || []).find((x) => x.id === e.currentTarget.dataset.examId);
+      if (ex) openExamModal(ex);
+    });
 
     el.querySelectorAll(".cal-week-day-head, .cal-week-col").forEach((node) => {
       node.addEventListener("click", (e) => {
@@ -1028,19 +1088,23 @@
       .join("");
 
     const dayGoalsHtml = dayGoals
-      .map(
-        (g) => `
+      .map((g) => {
+        const isGeneric = !g.prep_focus || g.prep_focus === "generale";
+        const badgeLabel = isGeneric && g.course_name
+          ? (g.course_name.length > 16 ? `${g.course_name.slice(0, 14)}…` : g.course_name)
+          : (PREP_FOCUS_LABELS[g.prep_focus] || g.prep_focus);
+        return `
         <div class="planner-agenda-goal ${g.status === "done" ? "is-done" : ""}">
           <label class="planner-goal-check-row">
             <input type="checkbox" class="agenda-goal-chk" data-goal-id="${escapeHtml(g.id)}" ${g.status === "done" ? "checked" : ""} />
             <span class="planner-agenda-goal-text">
-              <span class="prep-badge prep-${escapeHtml(g.prep_focus)}">${escapeHtml(PREP_FOCUS_LABELS[g.prep_focus] || g.prep_focus)}</span>
+              <span class="prep-badge prep-${escapeHtml(g.prep_focus)}">${escapeHtml(badgeLabel)}</span>
               <strong>${escapeHtml(g.title)}</strong>
               ${g.estimated_minutes ? `<span class="muted small"> · ${escapeHtml(formatDurationMinutes(g.estimated_minutes))}</span>` : ""}
             </span>
           </label>
-        </div>`
-      )
+        </div>`;
+      })
       .join("");
 
     const dayEmpty =
