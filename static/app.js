@@ -30,6 +30,7 @@ const state = {
   courseSearch: "",
   courseViewMode: "modules",
   resolvedVaultName: "",
+  wikilinkHistory: [],
 };
 window.state = state;
 
@@ -684,7 +685,13 @@ function _renderKatexCached(tex, displayMode) {
 }
 
 function renderMarkdownWithMath(rawMd, courseFolder = "") {
-  const text = String(rawMd || "");
+  let text = String(rawMd || "");
+  if (!text.trim()) {
+    return '<p class="muted">Nessun contenuto ancora presente. Usa "Genera Teoria" per iniziare.</p>';
+  }
+
+  // Strip leading YAML frontmatter so Obsidian metadata does not render as a setext heading
+  text = text.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
   if (!text.trim()) {
     return '<p class="muted">Nessun contenuto ancora presente. Usa "Genera Teoria" per iniziare.</p>';
   }
@@ -1472,6 +1479,13 @@ function renderCourseHome() {
     if (moreBadge) {
       moreBadge.textContent = String(issueCount);
       moreBadge.classList.toggle("hidden", !needed || issueCount <= 0);
+      const moreBtn = $("btn-course-more");
+      if (moreBtn) {
+        moreBtn.title = needed && issueCount > 0
+          ? `Altre azioni corso · Riallineamento consigliato (${issueCount})`
+          : "Altre azioni corso";
+        moreBtn.setAttribute("aria-label", moreBtn.title);
+      }
     }
   }
 
@@ -2434,8 +2448,69 @@ function renderTheoryLivePreview() {
   preview.innerHTML = renderMarkdownWithMath(editor.value, folder);
 }
 
-async function openLesson(lessonId, tab = null) {
+function renderWikilinkBackButton() {
+  const btn = $("btn-wikilink-back");
+  const label = $("btn-wikilink-back-label");
+  if (!btn || !label) return;
+  const hist = state.wikilinkHistory || [];
+  if (!hist.length) {
+    btn.classList.add("hidden");
+    return;
+  }
+  const prev = hist[hist.length - 1];
+  const shortRef = prev.numberPrefix
+    ? prev.numberPrefix
+    : String(prev.title || "nota").slice(0, 18) + (String(prev.title || "").length > 18 ? "…" : "");
+  label.textContent = `Torna a ${shortRef}`;
+  const fullDesc = prev.numberPrefix ? `${prev.numberPrefix} - ${prev.title}` : prev.title || "nota precedente";
+  btn.title = `Torna a ${fullDesc} (Alt+←)`;
+  btn.setAttribute("aria-label", btn.title);
+  btn.classList.remove("hidden");
+}
+
+function openLessonViaWikilink(targetLessonId, tab = null) {
+  if (!targetLessonId) return;
+  const cur = state.currentLessonDetail?.lesson;
+  if (cur && cur.id && cur.id !== targetLessonId) {
+    const hist = state.wikilinkHistory || [];
+    const entry = {
+      lessonId: cur.id,
+      numberPrefix: cur.number_prefix || "",
+      title: cur.title || "",
+      tab: state.currentTab || "chat",
+    };
+    const last = hist[hist.length - 1];
+    if (!last || last.lessonId !== entry.lessonId) {
+      hist.push(entry);
+      if (hist.length > 25) hist.shift();
+    }
+    state.wikilinkHistory = hist;
+  }
+  return openLesson(targetLessonId, tab || state.currentTab || "chat", { fromWikilink: true });
+}
+
+function goBackWikilink() {
+  const hist = state.wikilinkHistory || [];
+  if (!hist.length) return false;
+  const prev = hist.pop();
+  state.wikilinkHistory = hist;
+  renderWikilinkBackButton();
+  openLesson(prev.lessonId, prev.tab || state.currentTab || "chat", { fromWikilinkBack: true });
+  return true;
+}
+
+window.renderWikilinkBackButton = renderWikilinkBackButton;
+window.openLessonViaWikilink = openLessonViaWikilink;
+window.goBackWikilink = goBackWikilink;
+
+async function openLesson(lessonId, tab = null, opts = {}) {
   const seq = ++state.lessonLoadSeq;
+  if (!opts.fromWikilink && !opts.fromWikilinkBack && !opts.preserveHistory) {
+    const curId = state.currentLessonDetail?.lesson?.id;
+    if (curId !== lessonId) {
+      state.wikilinkHistory = [];
+    }
+  }
   try {
     const [detail, chatRes, quizRes] = await Promise.all([
       api(`/api/lessons/${lessonId}`),
@@ -2469,6 +2544,7 @@ async function openLesson(lessonId, tab = null) {
       }
     }
     showView("lesson");
+    renderWikilinkBackButton();
     if (window.TeoCompanion?.onLessonLoaded) {
       window.TeoCompanion.onLessonLoaded(detail);
     }
@@ -5813,7 +5889,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (info.obsidian_uri) openInObsidianUri(info.obsidian_uri);
         else toast(`Nota "${target}" non ancora collegata a Obsidian`, "err");
       } else if (info.lesson_id) {
-        openLesson(info.lesson_id, state.currentTab || "chat");
+        openLessonViaWikilink(info.lesson_id, state.currentTab || "chat");
       } else if (info.obsidian_uri) {
         openInObsidianUri(info.obsidian_uri);
       } else {
@@ -5904,7 +5980,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     openDeleteCourseModal(summary);
   };
 
-  $("btn-back-course").onclick = () => selectCourse(state.currentCourse.id);
+  $("btn-back-course").onclick = () => {
+    state.wikilinkHistory = [];
+    renderWikilinkBackButton();
+    selectCourse(state.currentCourse.id);
+  };
+  if ($("btn-wikilink-back")) {
+    $("btn-wikilink-back").onclick = () => goBackWikilink();
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowLeft") {
+      const tag = (e.target?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) return;
+      if ($("view-lesson")?.classList.contains("active") && (state.wikilinkHistory || []).length > 0) {
+        e.preventDefault();
+        goBackWikilink();
+      }
+    }
+  });
   document.querySelectorAll("#lesson-status-pills .status-pill").forEach((btn) => {
     btn.onclick = async () => {
       if (!state.currentLessonDetail) return;

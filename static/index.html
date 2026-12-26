@@ -301,10 +301,14 @@
       <section id="view-lesson" class="view mode-companion">
         <header class="lesson-topbar lesson-topbar-slim">
           <div class="lesson-topbar-left">
-            <button id="btn-back-course" class="btn btn-ghost btn-sm btn-back-course" title="Torna al corso">←</button>
+            <button id="btn-back-course" class="btn btn-ghost btn-sm btn-back-course" title="Torna al corso" aria-label="Torna al corso">←</button>
+            <button id="btn-wikilink-back" type="button" class="btn-wikilink-back hidden" title="Torna alla nota precedente (Alt+←)" aria-label="Torna alla nota precedente">
+              <span aria-hidden="true">↩</span>
+              <span id="btn-wikilink-back-label">Torna</span>
+            </button>
             <div class="lesson-crumb-group">
               <span id="lesson-course-crumb" class="lesson-course-crumb">Corso</span>
-              <span class="mc-crumb-sep">/</span>
+              <span class="mc-crumb-sep lesson-course-crumb-sep">/</span>
               <span id="lesson-prefix-badge" class="badge badge-accent mono">001</span>
               <h1 id="lesson-title-heading">Titolo Lezione</h1>
               <span id="lesson-obsidian-badge" class="badge badge-muted hidden">Non collegata</span>

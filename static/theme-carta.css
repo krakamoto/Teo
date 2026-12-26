@@ -403,3 +403,35 @@ html[data-theme="carta"] .reader-floating-bar .rfb-btn.active {
   background: #f6f2ea;
   color: #1e2024;
 }
+html[data-theme="carta"] .btn-wikilink-back {
+  background: rgba(109, 40, 217, 0.09);
+  border-color: rgba(109, 40, 217, 0.28);
+  color: #5b21b6;
+}
+html[data-theme="carta"] .btn-wikilink-back:hover {
+  background: rgba(109, 40, 217, 0.16);
+}
+html[data-theme="carta"] .comp-pane-toggle,
+html[data-theme="carta"] .comp-rail-expand,
+html[data-theme="carta"] .comp-stepper {
+  background: #f8f4ec;
+  border-color: var(--border);
+}
+html[data-theme="carta"] .diff-view-toggle {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .diff-view-toggle button.active {
+  background: var(--surface);
+  color: var(--text);
+}
+html[data-theme="carta"] .comp-doubt-card {
+  background: var(--warning-soft);
+  border-color: rgba(180, 83, 9, 0.3);
+}
+html[data-theme="carta"] .comp-doubt-topic {
+  color: var(--text);
+}
+html[data-theme="carta"] .comp-doubt-detail {
+  color: var(--text-soft);
+}

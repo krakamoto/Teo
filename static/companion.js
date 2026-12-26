@@ -4,6 +4,8 @@
 
 (() => {
   const LAYOUT_PREF_KEY = "teo_lesson_layout_mode";
+  const LEFT_COLLAPSED_KEY = "teo_comp_left_collapsed";
+  const RIGHT_COLLAPSED_KEY = "teo_comp_right_collapsed";
   const SIDEKICK_BREAKPOINT = 680;
 
   let _layoutMode = "companion"; // "companion" | "reader" | "sidekick"
@@ -11,6 +13,24 @@
   let _activePatch = null; // response from propose-patch
   let _patchBusy = false;
   let _patchEditing = false;
+  let _leftCollapsed = false;
+  let _rightCollapsed = false;
+
+  function _readBool(key) {
+    try {
+      return localStorage.getItem(key) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function _writeBool(key, val) {
+    try {
+      localStorage.setItem(key, val ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function _readStoredMode() {
     try {
@@ -39,6 +59,37 @@
     }
   }
 
+  function _doubtLabel(count) {
+    return `${count} ${count === 1 ? "dubbio" : "dubbi"}`;
+  }
+
+  function _renderInlineMathHtml(raw) {
+    const text = String(raw || "");
+    if (!text) return "";
+    if (!window.katex) return escapeHtml(text);
+    const parts = [];
+    const re = /\$([^\n$]+?)\$/g;
+    let lastIdx = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > lastIdx) parts.push(escapeHtml(text.slice(lastIdx, m.index)));
+      try {
+        parts.push(
+          window.katex.renderToString(m[1], {
+            displayMode: false,
+            throwOnError: false,
+            strict: false,
+          })
+        );
+      } catch {
+        parts.push(escapeHtml(m[0]));
+      }
+      lastIdx = re.lastIndex;
+    }
+    if (lastIdx < text.length) parts.push(escapeHtml(text.slice(lastIdx)));
+    return parts.join("");
+  }
+
   function applyLayoutClasses() {
     const viewLesson = $("view-lesson");
     const isNarrow = window.innerWidth <= SIDEKICK_BREAKPOINT;
@@ -50,11 +101,27 @@
       viewLesson.classList.toggle("mode-companion", effectiveMode === "companion");
       viewLesson.classList.toggle("mode-reader", effectiveMode === "reader");
       viewLesson.classList.toggle("mode-sidekick", effectiveMode === "sidekick");
+      viewLesson.classList.toggle("comp-left-collapsed", _leftCollapsed && effectiveMode !== "sidekick");
+      viewLesson.classList.toggle("comp-right-collapsed", _rightCollapsed && effectiveMode === "companion");
     }
 
     document.querySelectorAll("#lesson-layout-switch button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.layout === effectiveMode);
     });
+  }
+
+  function toggleLeftPane() {
+    _leftCollapsed = !_leftCollapsed;
+    _writeBool(LEFT_COLLAPSED_KEY, _leftCollapsed);
+    applyLayoutClasses();
+    renderLinksPanel();
+  }
+
+  function toggleRightPane() {
+    _rightCollapsed = !_rightCollapsed;
+    _writeBool(RIGHT_COLLAPSED_KEY, _rightCollapsed);
+    applyLayoutClasses();
+    renderPatchPanel();
   }
 
   function setLayoutMode(mode, { persist = true } = {}) {
@@ -91,11 +158,19 @@
     if (examChip) {
       const ex = window.TeoPlanner?.getNextExam?.();
       if (ex && typeof ex.days_left === "number") {
-        examChip.textContent = `${ex.days_left} gg esame`;
+        examChip.textContent = ex.days_left >= 0 ? `tra ${ex.days_left}g esame` : "Esame passato";
         examChip.classList.remove("hidden");
       } else {
         examChip.classList.add("hidden");
       }
+    }
+  }
+
+  function _jumpToLessonViaWikilink(lessonId, tab = null) {
+    if (typeof window.openLessonViaWikilink === "function") {
+      window.openLessonViaWikilink(lessonId, tab || state.currentTab || "chat");
+    } else {
+      openLesson(lessonId, tab || state.currentTab || "chat");
     }
   }
 
@@ -118,7 +193,7 @@
           </div>
           <div class="comp-link-sub">${escapeHtml(sub)}</div>
         </button>
-        ${hasObs ? `<button type="button" class="comp-link-obs" data-jump-obs="${escapeHtml(item.obsidian_uri)}" title="Apri direttamente in Obsidian">↗</button>` : ""}
+        ${hasObs ? `<button type="button" class="comp-link-obs" data-jump-obs="${escapeHtml(item.obsidian_uri)}" title="Apri direttamente in Obsidian" aria-label="Apri ${escapeHtml(title)} in Obsidian">↗</button>` : ""}
       </div>
     `;
   }
@@ -137,9 +212,9 @@
     const outCountEl = $("tab-links-count");
     if (outCountEl) outCountEl.textContent = String(outgoing.length + backlinks.length);
 
-    const html = `
+    const innerHtml = `
       <div class="comp-section">
-        <div class="comp-kicker"><span>Wikilink in questa nota</span><span>${outgoing.length}</span></div>
+        <div class="comp-kicker"><span>Wikilink nella nota</span><span class="comp-count-pill">${outgoing.length}</span></div>
         ${
           outgoing.length
             ? outgoing.map((it) => _renderLinkCard(it, false)).join("")
@@ -148,7 +223,7 @@
       </div>
 
       <div class="comp-section">
-        <div class="comp-kicker"><span>Backlink (chi cita ${escapeHtml(d.lesson.number_prefix || "questa")})</span><span>${backlinks.length}</span></div>
+        <div class="comp-kicker"><span>Backlink entranti</span><span class="comp-count-pill">${backlinks.length}</span></div>
         ${
           backlinks.length
             ? backlinks.map((it) => _renderLinkCard(it, true)).join("")
@@ -182,9 +257,8 @@
 
     const bindLinks = (container) => {
       if (!container) return;
-      container.innerHTML = html;
       container.querySelectorAll("[data-jump-lesson]").forEach((btn) => {
-        btn.onclick = () => openLesson(btn.dataset.jumpLesson, state.currentTab || "chat");
+        btn.onclick = () => _jumpToLessonViaWikilink(btn.dataset.jumpLesson, state.currentTab || "chat");
       });
       container.querySelectorAll("[data-jump-obs]").forEach((btn) => {
         btn.onclick = (e) => {
@@ -195,18 +269,37 @@
       container.querySelectorAll("[data-open-sources]").forEach((btn) => {
         btn.onclick = () => showTab("sources");
       });
+      container.querySelector("#comp-collapse-left")?.addEventListener("click", toggleLeftPane);
+      container.querySelector("#comp-expand-left")?.addEventListener("click", toggleLeftPane);
     };
 
-    bindLinks(wrap);
-    bindLinks(tabPane);
+    if (wrap) {
+      if (_leftCollapsed) {
+        wrap.innerHTML = `<button type="button" id="comp-expand-left" class="comp-rail-expand" title="Espandi pannello contesto Obsidian" aria-label="Espandi pannello contesto Obsidian">›</button>`;
+      } else {
+        wrap.innerHTML = `
+          <div class="comp-pane-head">
+            <span class="comp-pane-head-title">Contesto Obsidian</span>
+            <button type="button" id="comp-collapse-left" class="comp-pane-toggle" title="Comprimi pannello contesto" aria-label="Comprimi pannello contesto">‹</button>
+          </div>
+          ${innerHtml}
+        `;
+      }
+      bindLinks(wrap);
+    }
+    if (tabPane) {
+      tabPane.innerHTML = innerHtml;
+      bindLinks(tabPane);
+    }
   }
 
   function renderOutlineIntoReader() {
     const outWrap = $("reader-outline-list");
     if (!outWrap || !state.currentLessonDetail) return;
     const md = state.currentLessonDetail.lesson.content_md || "";
+    const stripped = md.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
     const headings = [];
-    for (const line of md.split(/\r?\n/)) {
+    for (const line of stripped.split(/\r?\n/)) {
       const m = line.match(/^(#{1,3})\s+(.+?)\s*$/);
       if (m) headings.push({ level: m[1].length, text: m[2].trim() });
     }
@@ -259,8 +352,8 @@
         pendingDoubts.length
           ? `<div class="tufte-block">
                <div class="tufte-doubt">
-                 <strong>? ${pendingDoubts.length} ${pendingDoubts.length === 1 ? "punto critico" : "punti critici"}</strong>
-                 <div>${escapeHtml(pendingDoubts[0].topic)}</div>
+                 <strong>? ${escapeHtml(_doubtLabel(pendingDoubts.length))}</strong>
+                 <div>${_renderInlineMathHtml(pendingDoubts[0].topic)}</div>
                  <button type="button" class="tufte-doubt-btn" id="tufte-propose-patch">Proponi patch →</button>
                </div>
              </div>`
@@ -268,7 +361,7 @@
       }
     `;
     col.querySelectorAll("[data-tufte-lesson]").forEach((b) => {
-      b.onclick = () => openLesson(b.dataset.tufteLesson, "theory");
+      b.onclick = () => _jumpToLessonViaWikilink(b.dataset.tufteLesson, "theory");
     });
     col.querySelectorAll("[data-tufte-obs]").forEach((b) => {
       b.onclick = () => openInObsidianUri(b.dataset.tufteObs);
@@ -278,15 +371,19 @@
     });
   }
 
-  function _renderDiffHunksHtml(hunks) {
+  function _renderDiffHunksHtml(hunks, startLine = 1) {
     if (!Array.isArray(hunks) || hunks.length === 0) {
-      return '<div class="diff-line ctx">Nessuna anteprima disponibile.</div>';
+      return '<div class="diff-line ctx"><span class="diff-ln">—</span><span>Nessuna anteprima disponibile.</span></div>';
     }
+    let lineNo = Number.isFinite(Number(startLine)) && Number(startLine) > 0 ? Number(startLine) : 1;
     return hunks
       .map((h) => {
-        const cls = h.type === "add" ? "add" : "ctx";
-        const prefix = h.type === "add" ? "+ " : "  ";
-        return `<div class="diff-line ${cls}">${escapeHtml(prefix + (h.text || ""))}</div>`;
+        const isAdd = h.type === "add";
+        const cls = isAdd ? "add" : "ctx";
+        const lnLabel = h.line != null ? (isAdd ? `+${h.line}` : String(h.line)) : isAdd ? `+${lineNo}` : String(lineNo);
+        lineNo += 1;
+        const prefix = isAdd ? "+ " : "";
+        return `<div class="diff-line ${cls}"><span class="diff-ln">${escapeHtml(lnLabel)}</span><span class="diff-code">${escapeHtml(prefix + (h.text || ""))}</span></div>`;
       })
       .join("");
   }
@@ -308,6 +405,41 @@
     `;
   }
 
+  function _renderStepperHtml(pendingCount, hasPatch) {
+    const s1Cls = pendingCount > 0 ? "active-warn" : "done";
+    const s2Cls = hasPatch ? "active-ok" : _patchBusy ? "active-ok" : "";
+    const s1Text = pendingCount > 0 ? `1. ${_doubtLabel(pendingCount)}` : "1. 0 dubbi";
+    const s2Text = _patchBusy ? "2. Analisi…" : hasPatch ? "2. Diff pronta" : "2. Diff";
+    return `
+      <div class="comp-stepper" aria-label="Avanzamento patch Obsidian">
+        <span class="comp-step ${s1Cls}">${escapeHtml(s1Text)}</span>
+        <span class="comp-step-arrow" aria-hidden="true">→</span>
+        <span class="comp-step ${s2Cls}">${escapeHtml(s2Text)}</span>
+        <span class="comp-step-arrow" aria-hidden="true">→</span>
+        <span class="comp-step">3. Vault</span>
+      </div>
+    `;
+  }
+
+  function _renderActiveDoubtCardHtml(pendingDoubts) {
+    if (!pendingDoubts.length) return "";
+    const d = pendingDoubts[0];
+    return `
+      <div class="comp-doubt-card">
+        <div class="comp-doubt-kicker">
+          <span>⚠ Dubbio aperto</span>
+          ${pendingDoubts.length > 1 ? `<span class="muted">1 di ${pendingDoubts.length}</span>` : '<span class="muted">collegato alla patch</span>'}
+        </div>
+        <div class="comp-doubt-topic">${_renderInlineMathHtml(d.topic)}</div>
+        ${d.detail ? `<div class="comp-doubt-detail">${_renderInlineMathHtml(d.detail)}</div>` : ""}
+        <div class="comp-doubt-actions">
+          <button type="button" class="btn btn-secondary btn-xs" id="comp-doubt-ask">Chiedi al Tutor</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="comp-doubt-remove" data-doubt-id="${escapeHtml(d.id)}">Rimuovi</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderPatchPanel() {
     const pane = $("companion-patch-pane");
     const inlineWrap = $("sidekick-patch-inline");
@@ -315,25 +447,22 @@
     if (!d) return;
 
     const pendingDoubts = (state.doubts || []).filter((x) => !x.integrated);
+    const stepperHtml = _renderStepperHtml(pendingDoubts.length, Boolean(_activePatch));
+    const doubtCardHtml = _renderActiveDoubtCardHtml(pendingDoubts);
     let bodyHtml = "";
 
     if (_patchBusy) {
       bodyHtml = `
-        <div class="comp-patch-head"><h3>Patch per Obsidian</h3><span class="badge badge-accent">Analisi…</span></div>
         <div class="quiz-pending" style="padding:18px 0"><span class="spinner"></span><span>Preparazione patch chirurgica…</span></div>
       `;
     } else if (!_activePatch) {
       bodyHtml = `
-        <div class="comp-patch-head">
-          <h3>Patch per Obsidian</h3>
-          <span class="badge badge-muted">In attesa</span>
-        </div>
         <p class="comp-patch-desc">
-          Premi <strong>⊕ Proponi patch</strong> su una risposta del Tutor o su un punto critico: Teo prepara un&#39;aggiunta mirata (backup automatico prima di scrivere).
+          Premi <strong>⊕ Proponi patch</strong> su una risposta del Tutor o sul dubbio aperto: Teo prepara un&#39;aggiunta mirata (backup automatico prima di scrivere).
         </p>
         <div class="comp-patch-actions">
           <button type="button" class="btn btn-secondary btn-full" id="comp-propose-from-doubts" ${pendingDoubts.length === 0 && (state.chatMessages || []).length === 0 ? "disabled" : ""}>
-            ${pendingDoubts.length > 0 ? `⊕ Genera patch da ${pendingDoubts.length} dubbi` : "⊕ Genera patch dalla chat"}
+            ${pendingDoubts.length > 0 ? `⊕ Genera patch da ${_doubtLabel(pendingDoubts.length)}` : "⊕ Genera patch dalla chat"}
           </button>
         </div>
       `;
@@ -341,51 +470,62 @@
       const p = _activePatch;
       const fname = p.obsidian_rel_path ? p.obsidian_rel_path.split("/").pop() : `${d.lesson.number_prefix || ""} ${d.lesson.title}.md`;
       bodyHtml = `
-        <div class="comp-patch-head">
-          <h3>Patch pronta</h3>
-          <span class="badge badge-success">+${p.added_lines || 1} righe</span>
+        <div class="diff-card">
+          <div class="diff-file">
+            <span class="diff-fname" title="${escapeHtml(fname)}">${escapeHtml(fname)}</span>
+            <div class="diff-view-toggle" role="group" aria-label="Modalità anteprima diff">
+              <button type="button" class="${_patchEditing ? "" : "active"}" id="comp-mode-preview" aria-pressed="${!_patchEditing}">Anteprima Diff</button>
+              <button type="button" class="${_patchEditing ? "active" : ""}" id="comp-mode-edit" aria-pressed="${_patchEditing}">Modifica testo</button>
+            </div>
+          </div>
+          ${
+            _patchEditing
+              ? `<textarea id="comp-patch-editor" class="raw-editor comp-patch-textarea" rows="8">${escapeHtml(p.patch_md)}</textarea>`
+              : `<div class="diff-body">${_renderDiffHunksHtml(p.diff_hunks, p.start_line || 1)}</div>`
+          }
         </div>
-        <p class="comp-patch-desc">
-          ${escapeHtml(p.summary || "Inserimento chiarimento nella nota")} — <strong>${escapeHtml(p.applied_location || "In fondo alla nota")}</strong>.
-        </p>
-        ${
-          _patchEditing
-            ? `<textarea id="comp-patch-editor" class="raw-editor comp-patch-textarea" rows="8">${escapeHtml(p.patch_md)}</textarea>`
-            : `<div class="diff-card">
-                 <div class="diff-file"><span>${escapeHtml(fname)}</span><span class="diff-tag">in-place</span></div>
-                 <div class="diff-body">${_renderDiffHunksHtml(p.diff_hunks)}</div>
-               </div>`
-        }
         <div class="comp-patch-actions">
           <button type="button" class="btn btn-success btn-full" id="comp-apply-patch">
             ✓ Applica patch${d.lesson.obsidian_uri ? " e apri in Obsidian" : ""}
           </button>
           <div class="comp-patch-sub-actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="comp-toggle-edit-patch">${_patchEditing ? "Vedi anteprima diff" : "Modifica testo"}</button>
+            <span class="comp-patch-meta">+${p.added_lines || 1} righe · ${escapeHtml(p.applied_location || "in-place")}</span>
             <button type="button" class="btn btn-ghost btn-sm" id="comp-discard-patch">Scarta</button>
           </div>
+          <div class="comp-backup-hint">Backup automatico prima di scrivere nel vault</div>
         </div>
       `;
     }
 
+    const syncEditedTextarea = (el) => {
+      const ed = el.querySelector("#comp-patch-editor");
+      if (ed && _activePatch) {
+        _activePatch.patch_md = ed.value;
+        _activePatch.added_lines = ed.value.trim() ? ed.value.trim().split(/\r?\n/).length : 0;
+        _activePatch.diff_hunks = ed.value
+          .trim()
+          .split(/\r?\n/)
+          .filter((t) => t.length > 0)
+          .map((t) => ({ type: "add", text: t }));
+      }
+    };
+
     const bindPatchEvents = (el) => {
       if (!el) return;
+      el.querySelector("#comp-collapse-right")?.addEventListener("click", toggleRightPane);
+      el.querySelector("#comp-expand-right")?.addEventListener("click", toggleRightPane);
       el.querySelector("#comp-propose-from-doubts")?.addEventListener("click", () => {
         proposePatch(pendingDoubts.length > 0 ? { doubt_ids: pendingDoubts.map((x) => x.id) } : {});
       });
-      el.querySelector("#comp-toggle-edit-patch")?.addEventListener("click", () => {
-        if (_patchEditing) {
-          const ed = el.querySelector("#comp-patch-editor");
-          if (ed && _activePatch) {
-            _activePatch.patch_md = ed.value;
-            _activePatch.added_lines = ed.value.trim().split(/\r?\n/).length;
-            _activePatch.diff_hunks = ed.value
-              .trim()
-              .split(/\r?\n/)
-              .map((t) => ({ type: "add", text: t }));
-          }
-        }
-        _patchEditing = !_patchEditing;
+      el.querySelector("#comp-mode-preview")?.addEventListener("click", () => {
+        if (!_patchEditing) return;
+        syncEditedTextarea(el);
+        _patchEditing = false;
+        renderPatchPanel();
+      });
+      el.querySelector("#comp-mode-edit")?.addEventListener("click", () => {
+        if (_patchEditing) return;
+        _patchEditing = true;
         renderPatchPanel();
       });
       el.querySelector("#comp-discard-patch")?.addEventListener("click", () => {
@@ -394,11 +534,32 @@
         renderPatchPanel();
       });
       el.querySelector("#comp-apply-patch")?.addEventListener("click", (e) => {
-        if (_patchEditing) {
-          const ed = el.querySelector("#comp-patch-editor");
-          if (ed && _activePatch) _activePatch.patch_md = ed.value;
-        }
+        if (_patchEditing) syncEditedTextarea(el);
         applyActivePatch(e.currentTarget, false);
+      });
+      el.querySelector("#comp-doubt-ask")?.addEventListener("click", () => {
+        const input = $("chat-input");
+        const first = pendingDoubts[0];
+        if (input && first) {
+          showTab("chat");
+          input.value = `Chiariscimi questo dubbio: ${first.topic}`;
+          input.focus();
+        }
+      });
+      el.querySelector("#comp-doubt-remove")?.addEventListener("click", async (e) => {
+        const id = e.currentTarget.dataset.doubtId;
+        if (!id) return;
+        try {
+          await api(`/api/doubts/${id}`, { method: "DELETE" });
+          state.doubts = (state.doubts || []).filter((x) => x.id !== id);
+          if (state.currentLessonDetail) state.currentLessonDetail.doubts = state.doubts;
+          if (typeof renderDoubtsList === "function") renderDoubtsList();
+          renderPatchPanel();
+          renderTufteMargin();
+          toast("Dubbio rimosso");
+        } catch (err) {
+          toast(err.message || "Errore rimozione dubbio", "err");
+        }
       });
       el.querySelector("#comp-btn-improve")?.addEventListener("click", () => {
         showTab("theory");
@@ -409,13 +570,35 @@
     };
 
     if (pane) {
-      pane.innerHTML = bodyHtml + '<div class="comp-divider"></div>' + _renderOrchCardHtml();
+      if (_rightCollapsed) {
+        pane.innerHTML = `<button type="button" id="comp-expand-right" class="comp-rail-expand" title="Espandi pannello Punti critici e Patch" aria-label="Espandi pannello Punti critici e Patch">‹</button>`;
+      } else {
+        const pillBadge = pendingDoubts.length
+          ? `<span class="badge badge-warning">${escapeHtml(_doubtLabel(pendingDoubts.length))}</span>`
+          : _activePatch
+          ? `<span class="badge badge-success">Pronta</span>`
+          : `<span class="badge badge-muted">In attesa</span>`;
+        pane.innerHTML = `
+          <div class="comp-pane-head">
+            <span class="comp-pane-head-title">Punti critici &amp; Patch</span>
+            <div class="comp-pane-head-right">
+              ${pillBadge}
+              <button type="button" id="comp-collapse-right" class="comp-pane-toggle" title="Comprimi pannello patch" aria-label="Comprimi pannello patch">›</button>
+            </div>
+          </div>
+          ${stepperHtml}
+          ${doubtCardHtml}
+          ${bodyHtml}
+          <div class="comp-divider"></div>
+          ${_renderOrchCardHtml()}
+        `;
+      }
       bindPatchEvents(pane);
     }
     if (inlineWrap) {
       if (_patchBusy || _activePatch) {
         inlineWrap.classList.remove("hidden");
-        inlineWrap.innerHTML = bodyHtml;
+        inlineWrap.innerHTML = stepperHtml + bodyHtml;
         bindPatchEvents(inlineWrap);
       } else {
         inlineWrap.classList.add("hidden");
@@ -427,6 +610,11 @@
   async function proposePatch(opts = {}) {
     const d = state.currentLessonDetail;
     if (!d || _patchBusy) return;
+    if (_rightCollapsed) {
+      _rightCollapsed = false;
+      _writeBool(RIGHT_COLLAPSED_KEY, false);
+      applyLayoutClasses();
+    }
     _patchBusy = true;
     _patchEditing = false;
     renderPatchPanel();
@@ -474,7 +662,7 @@
       state.obsidianFileState = res.file_state || state.obsidianFileState;
       const uri = res.obsidian_uri || res.lesson?.obsidian_uri || "";
       toast(`Patch applicata (${res.applied_location || "in-place"})`);
-      await openLesson(d.lesson.id, state.currentTab || "chat");
+      await openLesson(d.lesson.id, state.currentTab || "chat", { preserveHistory: true });
       if (uri) openInObsidianUri(uri);
     } catch (err) {
       if (err && /409|modificato su Obsidian/i.test(err.message || "")) {
@@ -521,6 +709,8 @@
   }
 
   function init() {
+    _leftCollapsed = _readBool(LEFT_COLLAPSED_KEY);
+    _rightCollapsed = _readBool(RIGHT_COLLAPSED_KEY);
     const stored = _readStoredMode();
     if (stored && stored !== "sidekick") _layoutMode = stored;
     if (stored === "sidekick" || _urlRequestsSidekick()) _manualSidekick = true;
@@ -563,6 +753,8 @@
     setLayoutMode,
     applyResponsiveSidekick,
     syncHeaderMeta,
+    toggleLeftPane,
+    toggleRightPane,
     getLayoutMode: () => (_manualSidekick || window.innerWidth <= SIDEKICK_BREAKPOINT ? "sidekick" : _layoutMode),
   };
 })();
