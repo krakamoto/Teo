@@ -807,43 +807,6 @@
           </div>
 
           <div class="card">
-            <h3>Rinomina simbolo LaTeX (per corso)</h3>
-            <p class="muted small">Corregge simboli letti male in OCR (es. <code>\mathbf{r}^t</code> → <code>\boldsymbol{\eta}^t</code>) preservando frontmatter, backup e DB.</p>
-            <div class="vt-symbol-form">
-              <div class="vt-symbol-row">
-                <label class="small">
-                  <span>Simbolo errato</span>
-                  <input id="vt-sym-old" type="text" class="input input-full mono" placeholder="es. \mathbf{r}^t" />
-                </label>
-                <label class="small">
-                  <span>Simbolo corretto</span>
-                  <input id="vt-sym-new" type="text" class="input input-full mono" placeholder="es. \boldsymbol{\eta}^t" />
-                </label>
-              </div>
-              <div class="vt-symbol-row">
-                <label class="small">
-                  <span>Stato lezioni</span>
-                  <select id="vt-sym-status" class="input input-full">
-                    <option value="all">Tutte le lezioni del corso</option>
-                    <option value="in_corso">Solo in corso</option>
-                    <option value="da_fare">Solo da fare</option>
-                    <option value="completata">Solo completate</option>
-                  </select>
-                </label>
-                <label class="small vt-symbol-check">
-                  <input id="vt-sym-notation" type="checkbox" checked />
-                  <span>Includi <code>_notazione.md</code></span>
-                </label>
-              </div>
-            </div>
-            <div class="vault-tools-actions">
-              <button id="btn-vt-sym-dry" class="btn btn-secondary btn-sm">Anteprima sostituzioni</button>
-              <button id="btn-vt-sym-apply" class="btn btn-primary btn-sm">Applica sostituzione</button>
-            </div>
-            <div id="vt-sym-output" class="vault-preview-box muted small">Seleziona un corso sopra, inserisci i due simboli e lancia l'anteprima.</div>
-          </div>
-
-          <div class="card">
             <h3>Server WebDAV (Remotely Save)</h3>
             <div id="vault-webdav-status" class="small muted">Caricamento stato WebDAV...</div>
           </div>

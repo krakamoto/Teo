@@ -349,6 +349,19 @@ class ApplyPatchRequest(BaseModel):
     force: bool = False
 
 
+class SymbolFixItem(BaseModel):
+    old: str
+    new: str
+    reason: str = ""
+
+
+class LessonSymbolFixesRequest(BaseModel):
+    replacements: list[SymbolFixItem]
+    scope: str = "lesson"
+    include_notation: bool = True
+    dry_run: bool = True
+
+
 class QuizGenerateRequest(BaseModel):
     model: str = ""
     num_questions: int = Field(default=5, ge=2, le=15)
@@ -2654,6 +2667,28 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
                     (lesson_id,),
                 ).fetchall()
             ]
+            notation_audit = prompts.is_notation_audit_request(user_msg, history)
+            fresh_lesson_md = lesson.get("content_md") or ""
+            rel = (lesson.get("obsidian_rel_path") or "").strip()
+            if rel and root.is_dir():
+                try:
+                    fpath = obsidian.safe_vault_path(root, rel)
+                    if fpath.is_file():
+                        _, fbody = obsidian.parse_frontmatter(fpath.read_text(encoding="utf-8", errors="replace"))
+                        if fbody.strip():
+                            fresh_lesson_md = fbody
+                except Exception:
+                    pass
+            recent_prior: list[dict[str, Any]] = []
+            if notation_audit:
+                recent_prior = _get_recent_prior_lessons_content(
+                    conn,
+                    lesson["course_id"],
+                    lesson["position"],
+                    vault_root=root,
+                    course_folder=course.get("obsidian_folder") or "",
+                    limit=3,
+                )
             model = (
                 payload.model.strip()
                 or get_setting(conn, "chat_model")
@@ -2665,19 +2700,45 @@ async def api_send_chat(lesson_id: str, payload: ChatSendRequest):
                 "VALUES (?, ?, 'user', ?, 0, ?, ?)",
                 (user_msg_id, lesson_id, user_msg, model, now_iso()),
             )
-        return lesson, course, prior, sources_text, course_notation, history, model, user_msg_id
+        return (
+            lesson,
+            course,
+            prior,
+            sources_text,
+            course_notation,
+            history,
+            model,
+            user_msg_id,
+            fresh_lesson_md,
+            recent_prior,
+            notation_audit,
+        )
 
-    lesson, course, prior, sources_text, course_notation, history, model, user_msg_id = await asyncio.to_thread(_prepare)
+    (
+        lesson,
+        course,
+        prior,
+        sources_text,
+        course_notation,
+        history,
+        model,
+        user_msg_id,
+        fresh_lesson_md,
+        recent_prior,
+        notation_audit,
+    ) = await asyncio.to_thread(_prepare)
 
     prompt = prompts.build_chat_prompt(
         course_name=course["name"],
         lesson_title=lesson["title"],
         prior_lessons=prior,
-        lesson_md=lesson.get("content_md") or "",
+        lesson_md=fresh_lesson_md,
         sources_text=sources_text,
         chat_history=history,
         user_message=user_msg,
         course_notation=course_notation,
+        recent_prior_lessons=recent_prior,
+        notation_audit_mode=notation_audit,
     )
 
     def _save_reply(reply: str, total_tokens: int) -> str:
@@ -3132,6 +3193,34 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
         "doubt_ids": [d["id"] for d in doubts_rows],
         "usage": usage_data or {},
     }
+
+
+@app.post("/api/lessons/{lesson_id}/symbol-fixes")
+def api_lesson_symbol_fixes(lesson_id: str, payload: LessonSymbolFixesRequest):
+    with get_db() as conn:
+        lesson = _get_lesson_or_404(conn, lesson_id)
+        course = _get_course_or_404(conn, lesson["course_id"])
+        root = _vault_root(conn)
+        folder = (course.get("obsidian_folder") or "").strip()
+        rel = (lesson.get("obsidian_rel_path") or "").strip()
+        if not folder and rel:
+            folder = str(Path(rel).parent)
+        try:
+            res = vault_maintenance.apply_symbol_fixes_batch(
+                root,
+                folder=folder,
+                replacements=[item.model_dump() for item in payload.replacements],
+                scope=payload.scope,
+                lesson_rel_path=rel,
+                include_notation=payload.include_notation,
+                dry_run=payload.dry_run,
+                conn=conn,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not payload.dry_run and (res.get("updated_db_lessons", 0) > 0 or res.get("updated_db_notation")):
+        sync_client.schedule_push()
+    return res
 
 
 @app.post("/api/lessons/{lesson_id}/apply-patch")

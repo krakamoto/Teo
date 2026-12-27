@@ -614,6 +614,52 @@ Compito: {mode_desc}
 {existing_block}{missing_svg_block}{extra_block}"""
 
 
+_NOTATION_AUDIT_RE = re.compile(
+    r"\b("
+    r"notazion\w*|simbol\w*|dissonanz\w*|incoerenz\w*|coerenz\w*|"
+    r"calligraf\w*|confus\w*|uniform\w*|rinomin\w*|sostitu\w*|notazione\.md"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_notation_audit_request(message: str, chat_history: list[dict[str, Any]] | None = None) -> bool:
+    """Detect whether the user is asking the Tutor AI to audit or fix notation discrepancies."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    if _NOTATION_AUDIT_RE.search(text):
+        return True
+    # Also activate on short follow-ups ("risolvi", "correggi", "applica") when previous turn discussed notation
+    if re.search(r"\b(risolv\w*|corregg\w*|sistem\w*|aggiorn\w*)\b", text, re.IGNORECASE):
+        for msg in (chat_history or [])[-4:]:
+            if _NOTATION_AUDIT_RE.search(msg.get("content") or ""):
+                return True
+    return False
+
+
+def _format_recent_prior_excerpts(recent_prior_lessons: list[dict[str, Any]] | None) -> str:
+    """Format compact excerpts of the most recent prior lessons for notation cross-checking."""
+    if not recent_prior_lessons:
+        return ""
+    blocks: list[str] = []
+    for item in recent_prior_lessons[-3:]:
+        pref = (item.get("number_prefix") or "").strip()
+        title = (item.get("title") or "").strip()
+        label = f"{pref} {title}".strip() or "Lezione precedente"
+        body = _strip_frontmatter_and_deltas(item.get("content_md") or "").strip()
+        if not body:
+            continue
+        blocks.append(f"#### {label}\n{body[:3800]}")
+    if not blocks:
+        return ""
+    return (
+        "\n### ESTRATTI DELLE LEZIONI PRECEDENTI RECENTI (riferimento per coerenza notazione)\n"
+        + "\n\n".join(blocks)
+        + "\n"
+    )
+
+
 def build_chat_prompt(
     course_name: str,
     lesson_title: str,
@@ -623,14 +669,41 @@ def build_chat_prompt(
     chat_history: list[dict[str, Any]],
     user_message: str,
     course_notation: str = "",
+    recent_prior_lessons: list[dict[str, Any]] | None = None,
+    notation_audit_mode: bool = False,
 ) -> str:
     prior_block = _format_prior_lessons(prior_lessons)
     notation_block = _format_notation_block(course_notation)
+    recent_prior_block = _format_recent_prior_excerpts(recent_prior_lessons) if notation_audit_mode else ""
     history_lines = []
     for msg in chat_history[-12:]:
         role_lbl = "Studente" if msg["role"] == "user" else "Docente"
         history_lines.append(f"{role_lbl}: {msg['content']}")
     history_block = "\n\n".join(history_lines) if history_lines else "(inizio conversazione)"
+
+    symbol_fix_instructions = ""
+    if notation_audit_mode:
+        symbol_fix_instructions = """
+### CONTROLLO E CORREZIONE NOTAZIONE (PROTOCOLLO CON CONFERMA UTENTE)
+Lo studente ti sta chiedendo di verificare o risolvere dissonanze di notazione rispetto a `_notazione.md` e alle lezioni precedenti:
+1. Confronta con attenzione i simboli nella **nota della lezione corrente** con la **notazione ufficiale del corso** (`_notazione.md`) e con gli **estratti delle lezioni precedenti recenti**.
+2. Elenca in modo chiaro e verificabile **ogni errore o dissonanza trovata**: indica esattamente quale simbolo errato compare, quale simbolo corretto è usato nelle lezioni precedenti / `_notazione.md`, e includi anche eventuali componenti o varianti correlate (es. `r_1^t` → `\\eta_1^t`, `r_2^t` → `\\eta_2^t`) facendo attenzione a NON confonderli con simboli legittimi diversi (es. raggi `r_i, r_e`).
+3. NON dire che hai già modificato i file: Teo mostrerà allo studente una card di conferma con anteprima delle righe prima di scrivere su Obsidian.
+4. Se hai trovato almeno una sostituzione reale e presente nella nota, aggiungi **in fondo alla risposta** (dopo la spiegazione) un solo blocco JSON valido racchiuso esattamente nei tag `<teo-symbol-fix>` e `</teo-symbol-fix>`:
+<teo-symbol-fix>
+{
+  "scope": "lesson",
+  "include_notation": true,
+  "summary": "Breve titolo della correzione proposta",
+  "replacements": [
+    {"old": "\\\\mathbf{r}^t", "new": "\\\\boldsymbol{\\\\eta}^t", "reason": "Spiegazione breve del perché era errato e qual è il riferimento"}
+  ]
+}
+</teo-symbol-fix>
+   - `scope`: usa `"lesson"` se la richiesta riguarda la lezione corrente, `"in_corso"` se lo studente chiede di controllare/sistemare le lezioni in corso, `"all"` se chiede tutto il corso.
+   - `old` deve essere la stringa LaTeX **esatta** presente nella nota (non inventare varianti assenti). Nel JSON ricorda di fare l'escape dei backslash (`\\\\`).
+   - Se NON ci sono dissonanze reali, dillo chiaramente e NON emettere il tag `<teo-symbol-fix>`.
+"""
 
     return f"""Sei il tutor personale dello studente di Ingegneria Spaziale per la lezione corrente.
 Corso: {course_name}
@@ -642,7 +715,7 @@ Lezione corrente: {lesson_title}
 {prior_block}
 - Non dare per scontato alcun concetto di lezioni future non ancora spiegate. Se fai un cenno al futuro, segnalalo esplicitamente come **Anticipazione** e definiscilo in 1-2 righe.
 - Quando lo studente mostra di non aver capito un passaggio, individua la radice del dubbio e spiegala con un esempio concreto o un'analogia geometrica/fisica.
-{notation_block}
+{notation_block}{recent_prior_block}{symbol_fix_instructions}
 ### NOTA DELLA LEZIONE CORRENTE
 {lesson_md[:24000] if lesson_md.strip() else "(Nota ancora vuota)"}
 

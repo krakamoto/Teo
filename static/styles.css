@@ -3713,46 +3713,161 @@ h1, h2, h3, h4 {
   max-height: 360px;
   overflow: auto;
 }
-.vt-symbol-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+
+/* Inline Tutor AI Notation Fix Confirmation Card */
+.chat-symbol-fix-card {
   margin-top: 10px;
-}
-.vt-symbol-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  align-items: end;
-}
-.vt-symbol-row label {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  background: var(--bg-elevated);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 10px;
 }
-.vt-symbol-check {
-  flex-direction: row !important;
+.chat-symbol-fix-card.is-applied {
+  border-color: rgba(52, 211, 153, 0.42);
+  background: var(--success-soft);
+  padding: 9px 12px;
+}
+.chat-symbol-fix-card.is-dismissed {
+  border-color: var(--border);
+  background: transparent;
+  padding: 7px 10px;
+}
+.csf-compact-row {
+  display: flex;
   align-items: center;
-  gap: 6px !important;
-  padding-bottom: 6px;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
 }
-.vt-sym-list {
+.csf-kicker {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--warning, #f59e0b);
+}
+.csf-summary {
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+.csf-pairs {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
+  gap: 6px;
 }
-.vt-sym-file {
+.csf-pair-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+}
+.csf-pair-row input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.csf-pair-main {
+  min-width: 0;
+  flex: 1;
+}
+.csf-pair-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.csf-tok-old {
+  color: var(--danger, #f87171);
+  background: rgba(248, 113, 113, 0.12);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+.csf-tok-new {
+  color: var(--success, #34d399);
+  background: rgba(52, 211, 153, 0.12);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+.csf-pair-reason {
+  font-size: 11.5px;
+  margin-top: 3px;
+  line-height: 1.4;
+}
+.csf-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+.csf-scope-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.csf-scope-select {
+  width: auto;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.csf-not-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.csf-preview-details {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: var(--bg);
+}
+.csf-preview-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+.csf-files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.csf-file-block {
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--surface);
 }
-.vt-sym-sample {
+.csf-file-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.csf-sample-line {
   margin-top: 4px;
   font-size: 11px;
-  line-height: 1.4;
+  line-height: 1.45;
   word-break: break-word;
+}
+.csf-error {
+  color: var(--danger, #f87171);
+}
+.csf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .row-between {
   display: flex;

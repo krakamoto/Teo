@@ -512,3 +512,15 @@ html[data-theme="carta"] .markdown-body .katex-display {
 html[data-theme="carta"] .theory-ai-summary-hint {
   color: var(--muted);
 }
+html[data-theme="carta"] .chat-symbol-fix-card {
+  background: var(--bg-elevated);
+  border-color: rgba(180, 83, 9, 0.35);
+}
+html[data-theme="carta"] .csf-tok-old {
+  color: #b91c1c;
+  background: rgba(185, 28, 28, 0.1);
+}
+html[data-theme="carta"] .csf-tok-new {
+  color: #047857;
+  background: rgba(4, 120, 87, 0.1);
+}

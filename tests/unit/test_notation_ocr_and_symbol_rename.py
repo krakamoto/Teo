@@ -214,6 +214,82 @@ class TestRenameSymbolInCourse(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_chat_notation_audit_detection_prompt_and_batch_dedupe(self):
+        self.assertTrue(
+            prompts.is_notation_audit_request(
+                "controlla la notazione, se ci sono dissonanze con lezioni precedenti o file notazione.md; risolvi"
+            )
+        )
+        self.assertFalse(prompts.is_notation_audit_request("Spiegami il teorema di Stokes"))
+        self.assertTrue(
+            prompts.is_notation_audit_request(
+                "ok risolvi",
+                chat_history=[{"role": "user", "content": "Ci sono dissonanze nella notazione?"}],
+            )
+        )
+
+        chat_prompt = prompts.build_chat_prompt(
+            course_name="scienza delle costruzioni",
+            lesson_title="Torsione semplice",
+            prior_lessons=[{"number_prefix": "041", "title": "Terzo caso di De Saint-Venant"}],
+            lesson_md="$$\\boldsymbol{\\tau}^t = \\mu \\alpha_3' \\mathbf{r}^t$$",
+            sources_text="",
+            chat_history=[],
+            user_message="controlla la notazione e risolvi eventuali dissonanze",
+            course_notation="| `$\\boldsymbol{\\eta}^t$` | Campo torsionale | ... | 041 |",
+            recent_prior_lessons=[
+                {
+                    "number_prefix": "041",
+                    "title": "Terzo caso di De Saint-Venant",
+                    "content_md": "Usiamo sempre $\\boldsymbol{\\eta}^t$.",
+                }
+            ],
+            notation_audit_mode=True,
+        )
+        self.assertIn("<teo-symbol-fix>", chat_prompt)
+        self.assertIn("ESTRATTI DELLE LEZIONI PRECEDENTI RECENTI", chat_prompt)
+        self.assertIn("Usiamo sempre $\\boldsymbol{\\eta}^t$.", chat_prompt)
+
+        # Test batch multi-pair fix with scope='lesson' + duplicate row removal in _notazione.md
+        with tempfile.TemporaryDirectory() as td:
+            vault, course_dir, n42, n45, not_file, conn = self._setup_course(Path(td))
+            try:
+                not_file.write_text(
+                    "---\ntitle: Notazione\n---\n\n"
+                    "| Simbolo | Significato | Note | Lezione |\n"
+                    "| --- | --- | --- | --- |\n"
+                    "| `$\\mathbf{r}^t$` | Campo torsionale errato | $\\mathbf{r}^t = -\\nabla^\\perp\\phi$ | 043 |\n"
+                    "| `$\\phi$` | Prandtl | $\\mathbf{r}^t = -\\nabla^\\perp\\phi$ | 043 |\n"
+                    "| `$\\boldsymbol{\\eta}^t$` | Campo geometrico torsione | $\\boldsymbol{\\tau}^t = \\mu \\alpha_3' \\boldsymbol{\\eta}^t$ | 041 |\n",
+                    encoding="utf-8",
+                )
+                res = vault_maintenance.apply_symbol_fixes_batch(
+                    vault,
+                    folder="Uni/sdc",
+                    replacements=[
+                        {"old": r"\mathbf{r}^t", "new": r"\boldsymbol{\eta}^t", "reason": "Coerenza 041"},
+                        {"old": "r_1^t", "new": r"\eta_1^t", "reason": "Comp 1"},
+                        {"old": "r_2^t", "new": r"\eta_2^t", "reason": "Comp 2"},
+                    ],
+                    scope="lesson",
+                    lesson_rel_path="Uni/sdc/042 Torsione.md",
+                    include_notation=True,
+                    dry_run=False,
+                    conn=conn,
+                )
+                self.assertEqual(res["updated_db_lessons"], 1)
+                self.assertTrue(res["updated_db_notation"])
+                self.assertEqual(res["notation_deduped_rows"], 1)
+                n42_after = n42.read_text(encoding="utf-8")
+                self.assertIn(r"\boldsymbol{\eta}^t", n42_after)
+                self.assertIn(r"\partial_1 \eta_2^t - \partial_2 \eta_1^t", n42_after)
+                self.assertIn(r"\mathbf{r}^t", n45.read_text(encoding="utf-8"))
+                not_after = not_file.read_text(encoding="utf-8")
+                self.assertEqual(not_after.count(r"| `$\boldsymbol{\eta}^t$` |"), 1)
+                self.assertNotIn(r"\mathbf{r}^t", not_after)
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

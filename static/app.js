@@ -3630,6 +3630,338 @@ function buildFlagActionButton(m) {
   return btn;
 }
 
+function _restoreControlCharsAsLatex(tok) {
+  return String(tok || "")
+    .replace(/\x08/g, "\\b")
+    .replace(/\x0c/g, "\\f")
+    .replace(/\t/g, "\\t")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+    .trim();
+}
+
+function parseSymbolFixFromMessage(rawText) {
+  const src = String(rawText || "");
+  if (!src.includes("<teo-symbol-fix")) {
+    return { cleanText: src, symbolFix: null };
+  }
+  const completeRe = /<teo-symbol-fix>([\s\S]*?)<\/teo-symbol-fix>/i;
+  const match = src.match(completeRe);
+  if (!match) {
+    // Strip incomplete tag while streaming so raw JSON never flickers in chat
+    const cleanStreaming = src.replace(/<teo-symbol-fix[\s\S]*$/i, "").trimEnd();
+    return { cleanText: cleanStreaming, symbolFix: null };
+  }
+  const cleanText = src.replace(completeRe, "").trimEnd();
+  let jsonRaw = (match[1] || "").trim();
+  jsonRaw = jsonRaw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(jsonRaw);
+  } catch {
+    try {
+      const repaired = jsonRaw.replace(/\\(?![\\"\/bfnrtu])/g, "\\\\");
+      parsed = JSON.parse(repaired);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.replacements)) {
+    return { cleanText, symbolFix: null };
+  }
+  const replacements = parsed.replacements
+    .map((item) => ({
+      old: _restoreControlCharsAsLatex(item?.old || item?.old_symbol || ""),
+      new: _restoreControlCharsAsLatex(item?.new || item?.new_symbol || ""),
+      reason: String(item?.reason || "").trim(),
+    }))
+    .filter((r) => r.old && r.new && r.old !== r.new);
+  if (!replacements.length) {
+    return { cleanText, symbolFix: null };
+  }
+  const rawScope = String(parsed.scope || "lesson").toLowerCase();
+  const scope = ["lesson", "in_corso", "all"].includes(rawScope) ? rawScope : "lesson";
+  return {
+    cleanText,
+    symbolFix: {
+      scope,
+      include_notation: parsed.include_notation !== false,
+      summary: String(parsed.summary || "Correzioni notazione proposte dal Tutor").trim(),
+      replacements,
+    },
+  };
+}
+
+const _symbolFixCardStates = new Map();
+
+function buildSymbolFixCard(msg, symbolFix, lessonId) {
+  const key = `${lessonId}:${msg.id || msg.tempId || symbolFix.summary}`;
+  let cardState = _symbolFixCardStates.get(key);
+  if (!cardState) {
+    cardState = {
+      status: "pending", // "pending" | "applied" | "dismissed"
+      scope: symbolFix.scope || "lesson",
+      includeNotation: symbolFix.include_notation !== false,
+      disabledIndexes: new Set(),
+      preview: null,
+      loading: false,
+      applying: false,
+      error: "",
+      appliedResult: null,
+    };
+    _symbolFixCardStates.set(key, cardState);
+  }
+
+  const card = document.createElement("div");
+  card.className = "chat-symbol-fix-card";
+
+  const activeReplacements = () =>
+    symbolFix.replacements.filter((_, idx) => !cardState.disabledIndexes.has(idx));
+
+  async function fetchPreview() {
+    const active = activeReplacements();
+    if (!active.length) {
+      cardState.preview = {
+        total_replacements: 0,
+        matched_files_count: 0,
+        scanned_files: 0,
+        pair_counts: [],
+        files: [],
+      };
+      cardState.loading = false;
+      cardState.error = "";
+      renderCard();
+      return;
+    }
+    cardState.loading = true;
+    cardState.error = "";
+    renderCard();
+    try {
+      const res = await api(`/api/lessons/${lessonId}/symbol-fixes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          replacements: active,
+          scope: cardState.scope,
+          include_notation: cardState.includeNotation,
+          dry_run: true,
+        }),
+      });
+      cardState.preview = res;
+    } catch (err) {
+      cardState.error = err.message || "Impossibile calcolare l'anteprima.";
+      cardState.preview = null;
+    } finally {
+      cardState.loading = false;
+      renderCard();
+    }
+  }
+
+  async function applyFixes() {
+    const active = activeReplacements();
+    if (!active.length || cardState.applying) return;
+    cardState.applying = true;
+    cardState.error = "";
+    renderCard();
+    try {
+      const res = await api(`/api/lessons/${lessonId}/symbol-fixes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          replacements: active,
+          scope: cardState.scope,
+          include_notation: cardState.includeNotation,
+          dry_run: false,
+        }),
+      });
+      cardState.status = "applied";
+      cardState.appliedResult = res;
+      cardState.applying = false;
+      renderCard();
+      toast(
+        `Applicate ${res.total_replacements} sostituzioni in ${res.matched_files_count} file (backup salvati)`
+      );
+      if (state.currentLessonDetail?.lesson?.id === lessonId) {
+        await openLesson(lessonId, state.currentTab, { preserveHistory: true });
+      }
+    } catch (err) {
+      cardState.error = err.message || "Errore durante l'applicazione delle correzioni.";
+      cardState.applying = false;
+      renderCard();
+      toast(cardState.error, "err");
+    }
+  }
+
+  function renderCard() {
+    if (cardState.status === "dismissed") {
+      card.className = "chat-symbol-fix-card is-dismissed";
+      card.innerHTML = `
+        <div class="csf-compact-row">
+          <span class="muted small">Proposta correzione notazione ignorata.</span>
+          <button type="button" class="btn btn-ghost btn-xs csf-restore-btn">Mostra</button>
+        </div>
+      `;
+      card.querySelector(".csf-restore-btn")?.addEventListener("click", () => {
+        cardState.status = "pending";
+        renderCard();
+        if (!cardState.preview) fetchPreview();
+      });
+      return;
+    }
+
+    if (cardState.status === "applied") {
+      const r = cardState.appliedResult || {};
+      const dedupeInfo = r.notation_deduped_rows
+        ? ` · ${r.notation_deduped_rows} riga/he duplicate rimosse da _notazione.md`
+        : "";
+      card.className = "chat-symbol-fix-card is-applied";
+      card.innerHTML = `
+        <div class="csf-compact-row">
+          <span><strong>✓ Notazione aggiornata su Obsidian</strong> — ${r.total_replacements || 0} sostituzioni in ${r.matched_files_count || 0} file${escapeHtml(dedupeInfo)} (backup creati).</span>
+        </div>
+      `;
+      return;
+    }
+
+    card.className = "chat-symbol-fix-card";
+    const countByOld = new Map();
+    for (const pc of cardState.preview?.pair_counts || []) {
+      countByOld.set(pc.old, pc.count);
+    }
+
+    const pairsHtml = symbolFix.replacements
+      .map((item, idx) => {
+        const checked = !cardState.disabledIndexes.has(idx);
+        const cnt = checked && cardState.preview ? countByOld.get(item.old) : null;
+        const cntBadge =
+          cnt !== null && cnt !== undefined
+            ? `<span class="badge ${cnt > 0 ? "badge-accent" : "badge-muted"}">${cnt}×</span>`
+            : "";
+        return `
+          <label class="csf-pair-row">
+            <input type="checkbox" data-pair-idx="${idx}" ${checked ? "checked" : ""} />
+            <div class="csf-pair-main">
+              <div class="csf-pair-tokens">
+                <code class="csf-tok-old">${escapeHtml(item.old)}</code>
+                <span class="muted">→</span>
+                <code class="csf-tok-new">${escapeHtml(item.new)}</code>
+                ${cntBadge}
+              </div>
+              ${item.reason ? `<div class="csf-pair-reason muted">${escapeHtml(item.reason)}</div>` : ""}
+            </div>
+          </label>
+        `;
+      })
+      .join("");
+
+    let previewHtml = "";
+    if (cardState.loading) {
+      previewHtml = `<div class="csf-preview-status muted small">Verifica occorrenze nei file...</div>`;
+    } else if (cardState.error) {
+      previewHtml = `<div class="csf-preview-status csf-error small">${escapeHtml(cardState.error)}</div>`;
+    } else if (cardState.preview) {
+      const files = cardState.preview.files || [];
+      if (!files.length) {
+        previewHtml = `<div class="csf-preview-status muted small">Nessuna occorrenza trovata nell'ambito selezionato (${cardState.preview.scanned_files || 0} file controllati).</div>`;
+      } else {
+        const filesHtml = files
+          .map((f) => {
+            const samplesHtml = (f.samples || [])
+              .map(
+                (s) =>
+                  `<div class="csf-sample-line"><span class="mono muted">L${s.line}</span> <code>${escapeHtml(s.before)}</code> → <code>${escapeHtml(s.after)}</code></div>`
+              )
+              .join("");
+            const dedupeNote = f.deduped_rows
+              ? ` <span class="badge badge-muted">-${f.deduped_rows} dup.</span>`
+              : "";
+            return `
+              <div class="csf-file-block">
+                <div class="csf-file-head">
+                  <strong>${escapeHtml(f.name)}</strong>
+                  <span class="badge badge-muted">${escapeHtml(f.status)}</span>
+                  <span class="badge badge-accent">${f.replacements}×</span>${dedupeNote}
+                </div>
+                ${samplesHtml}
+              </div>
+            `;
+          })
+          .join("");
+        previewHtml = `
+          <details class="csf-preview-details" open>
+            <summary class="small">
+              Anteprima modifiche: <strong>${cardState.preview.total_replacements}</strong> occorrenze in <strong>${cardState.preview.matched_files_count}</strong> file
+            </summary>
+            <div class="csf-files-list">${filesHtml}</div>
+          </details>
+        `;
+      }
+    }
+
+    const totalMatches = Number(cardState.preview?.total_replacements || 0);
+    const canApply = !cardState.loading && !cardState.applying && activeReplacements().length > 0 && totalMatches > 0;
+
+    card.innerHTML = `
+      <div class="csf-head">
+        <div>
+          <span class="csf-kicker">CONFERMA CORREZIONE NOTAZIONE</span>
+          <div class="csf-summary">${escapeHtml(symbolFix.summary)}</div>
+        </div>
+      </div>
+      <div class="csf-pairs">${pairsHtml}</div>
+      <div class="csf-controls">
+        <label class="small csf-scope-label">
+          <span>Ambito</span>
+          <select class="input csf-scope-select">
+            <option value="lesson" ${cardState.scope === "lesson" ? "selected" : ""}>Solo questa lezione</option>
+            <option value="in_corso" ${cardState.scope === "in_corso" ? "selected" : ""}>Lezioni in corso</option>
+            <option value="all" ${cardState.scope === "all" ? "selected" : ""}>Tutto il corso</option>
+          </select>
+        </label>
+        <label class="small csf-not-check">
+          <input type="checkbox" class="csf-notation-toggle" ${cardState.includeNotation ? "checked" : ""} />
+          <span>Includi <code>_notazione.md</code></span>
+        </label>
+      </div>
+      ${previewHtml}
+      <div class="csf-actions">
+        <button type="button" class="btn btn-success btn-sm csf-apply-btn" ${canApply ? "" : "disabled"}>
+          ${cardState.applying ? "Applicazione..." : `✓ Conferma e applica (${totalMatches})`}
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm csf-dismiss-btn" ${cardState.applying ? "disabled" : ""}>Ignora</button>
+      </div>
+    `;
+
+    card.querySelectorAll('input[data-pair-idx]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const idx = Number(cb.dataset.pairIdx);
+        if (cb.checked) cardState.disabledIndexes.delete(idx);
+        else cardState.disabledIndexes.add(idx);
+        fetchPreview();
+      });
+    });
+    card.querySelector(".csf-scope-select")?.addEventListener("change", (e) => {
+      cardState.scope = e.target.value;
+      fetchPreview();
+    });
+    card.querySelector(".csf-notation-toggle")?.addEventListener("change", (e) => {
+      cardState.includeNotation = Boolean(e.target.checked);
+      fetchPreview();
+    });
+    card.querySelector(".csf-apply-btn")?.addEventListener("click", () => applyFixes());
+    card.querySelector(".csf-dismiss-btn")?.addEventListener("click", () => {
+      cardState.status = "dismissed";
+      renderCard();
+    });
+  }
+
+  renderCard();
+  if (cardState.status === "pending" && !cardState.preview && !cardState.loading) {
+    fetchPreview();
+  }
+  return card;
+}
+
 function renderChatMessages(opts = { scrollToBottom: true }) {
   const wrap = $("chat-messages");
   if (!wrap) return;
@@ -3683,7 +4015,8 @@ function renderChatMessages(opts = { scrollToBottom: true }) {
         : m.thinkingSummary
         ? `<div class="chat-thinking-pill done-chip"><span>${escapeHtml(m.thinkingSummary)}</span></div>`
         : "";
-      const bodyHtml = m.pending ? "" : renderMarkdownWithMath(m.content, c?.obsidian_folder);
+      const parsedMsg = m.pending ? { cleanText: "", symbolFix: null } : parseSymbolFixFromMessage(m.content);
+      const bodyHtml = m.pending ? "" : renderMarkdownWithMath(parsedMsg.cleanText, c?.obsidian_folder);
       article.innerHTML = `
         <div class="chat-avatar" aria-hidden="true">
           <img src="/static/teo-icon.svg" alt="" width="28" height="28" />
@@ -3696,11 +4029,16 @@ function renderChatMessages(opts = { scrollToBottom: true }) {
           </div>
           ${thinkingHtml}
           <div class="chat-assistant-body markdown-body">${bodyHtml}</div>
+          <div class="chat-symbol-fix-slot"></div>
           <div class="chat-msg-actions ${isStreaming ? "hidden" : ""}"></div>
         </div>
       `;
+      const fixSlot = article.querySelector(".chat-symbol-fix-slot");
+      if (!isStreaming && parsedMsg.symbolFix && state.currentLessonDetail?.lesson?.id && fixSlot) {
+        fixSlot.appendChild(buildSymbolFixCard(m, parsedMsg.symbolFix, state.currentLessonDetail.lesson.id));
+      }
       const actions = article.querySelector(".chat-msg-actions");
-      actions.appendChild(buildCopyActionButton(m.content));
+      actions.appendChild(buildCopyActionButton(parsedMsg.cleanText || m.content));
       actions.appendChild(buildFlagActionButton(m));
       if (m.id && window.TeoCompanion?.proposePatch) {
         const patchBtn = document.createElement("button");
@@ -6344,12 +6682,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       await loadBootstrap();
     };
   }
-  if ($("btn-vt-sym-dry")) {
-    $("btn-vt-sym-dry").onclick = () => runRenameSymbolTool(true);
-  }
-  if ($("btn-vt-sym-apply")) {
-    $("btn-vt-sym-apply").onclick = () => runRenameSymbolTool(false);
-  }
 
   initQuickSearchAndShortcuts();
   window.addEventListener("hashchange", async () => {
@@ -6740,69 +7072,6 @@ async function runVaultTool(endpoint, payload, label) {
       out.innerHTML = `<strong>${escapeHtml(label)}</strong><pre style="white-space:pre-wrap;margin-top:.4rem">${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
     }
     toast(label);
-  } catch (err) {
-    if (out) out.textContent = `Errore: ${err.message}`;
-    toast(err.message, "err");
-  }
-}
-
-async function runRenameSymbolTool(dryRun) {
-  const folder = $("vault-tools-folder")?.value || "";
-  const oldSymbol = ($("vt-sym-old")?.value || "").trim();
-  const newSymbol = ($("vt-sym-new")?.value || "").trim();
-  const statusFilter = $("vt-sym-status")?.value || "all";
-  const includeNotation = Boolean($("vt-sym-notation")?.checked);
-  const out = $("vt-sym-output");
-
-  if (!folder) return toast("Seleziona una cartella materia specifica", "err");
-  if (!oldSymbol || !newSymbol) return toast("Inserisci sia il simbolo errato sia quello corretto", "err");
-  if (!dryRun) {
-    const ok = window.confirm(
-      `Sostituire "${oldSymbol}" con "${newSymbol}" nelle note (${statusFilter}) di ${folder}? Verranno creati backup automatici.`
-    );
-    if (!ok) return;
-  }
-
-  if (out) out.textContent = dryRun ? "Calcolo anteprima..." : "Applicazione sostituzioni...";
-  try {
-    const res = await api("/api/vault/rename-symbol", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        folder,
-        old_symbol: oldSymbol,
-        new_symbol: newSymbol,
-        status_filter: statusFilter,
-        include_notation: includeNotation,
-        dry_run: dryRun,
-      }),
-    });
-    const files = res.files || [];
-    const header = dryRun
-      ? `Anteprima: ${res.total_replacements} occorrenze in ${res.matched_files_count} file (su ${res.scanned_files} controllati)`
-      : `Applicate ${res.total_replacements} sostituzioni in ${res.matched_files_count} file (DB lezioni: ${res.updated_db_lessons}${res.updated_db_notation ? ", notazione aggiornata" : ""})`;
-    if (out) {
-      if (!files.length) {
-        out.innerHTML = `<strong>${escapeHtml(header)}</strong><div class="muted" style="margin-top:.35rem">Nessuna occorrenza trovata.</div>`;
-      } else {
-        const listHtml = files
-          .map((f) => {
-            const samplesHtml = (f.samples || [])
-              .map(
-                (s) =>
-                  `<div class="vt-sym-sample"><span class="mono muted">L${s.line}</span> <code>${escapeHtml(s.before)}</code> → <code>${escapeHtml(s.after)}</code></div>`
-              )
-              .join("");
-            return `<div class="vt-sym-file"><div><strong>${escapeHtml(f.name)}</strong> <span class="badge badge-muted">${escapeHtml(f.status)}</span> <span class="badge badge-accent">${f.replacements}×</span></div>${samplesHtml}</div>`;
-          })
-          .join("");
-        out.innerHTML = `<strong>${escapeHtml(header)}</strong><div class="vt-sym-list">${listHtml}</div>`;
-      }
-    }
-    toast(dryRun ? `Anteprima: ${res.total_replacements} occorrenze` : `Sostituite ${res.total_replacements} occorrenze`);
-    if (!dryRun && res.total_replacements > 0) {
-      await loadBootstrap();
-    }
   } catch (err) {
     if (out) out.textContent = `Errore: ${err.message}`;
     toast(err.message, "err");

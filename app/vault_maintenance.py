@@ -885,45 +885,95 @@ def build_symbol_pattern(symbol: str) -> re.Pattern[str]:
     return re.compile(f"{prefix}{escaped}{suffix}")
 
 
-def rename_symbol_in_course(
+def _dedupe_replaced_notation_rows(
+    original_body: str,
+    replaced_body: str,
+    pairs: list[tuple[str, str, re.Pattern[str], str]],
+) -> tuple[str, int]:
+    """Drop duplicate symbol table rows in _notazione.md when old->new collides with an existing new row."""
+    orig_lines = original_body.splitlines()
+    new_lines = replaced_body.splitlines()
+    if len(orig_lines) != len(new_lines):
+        return replaced_body, 0
+
+    def _norm_first_col(line: str) -> str:
+        s = line.strip()
+        if not (s.startswith("|") and s.endswith("|")):
+            return ""
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2:
+            return ""
+        return cells[0].strip("`").strip("$").strip()
+
+    # Symbols that ALREADY existed verbatim as first-column rows before replacement
+    preexisting_targets: set[str] = set()
+    for line in orig_lines:
+        col0 = _norm_first_col(line)
+        if col0:
+            preexisting_targets.add(col0)
+
+    out_lines: list[str] = []
+    dropped = 0
+    for o_line, n_line in zip(orig_lines, new_lines):
+        if o_line != n_line:
+            o_col0 = _norm_first_col(o_line)
+            n_col0 = _norm_first_col(n_line)
+            if o_col0 and n_col0 and o_col0 != n_col0 and n_col0 in preexisting_targets:
+                dropped += 1
+                continue
+        out_lines.append(n_line)
+
+    if not dropped:
+        return replaced_body, 0
+    trailing = "\n" if replaced_body.endswith("\n") else ""
+    return "\n".join(out_lines) + trailing, dropped
+
+
+def apply_symbol_fixes_batch(
     vault_root: Path,
     folder: str,
-    old_symbol: str,
-    new_symbol: str,
+    replacements: list[dict[str, Any]],
     *,
-    status_filter: str = "all",
+    scope: str = "lesson",
+    lesson_rel_path: str = "",
     include_notation: bool = True,
     dry_run: bool = True,
     conn=None,
 ) -> dict[str, Any]:
-    """Safely preview or replace a LaTeX symbol across notes (and _notazione.md) of a course."""
+    """Preview or apply one or more LaTeX symbol replacements across a lesson, in_corso notes, or course."""
     root = vault_root.expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
 
     folder_rel = (folder or "").strip().strip("/")
     if not folder_rel:
-        raise ValueError("Specifica la cartella del corso su cui rinominare il simbolo.")
+        raise ValueError("Specifica la cartella del corso su cui applicare le correzioni.")
 
-    old_tok = (old_symbol or "").strip()
-    new_tok = (new_symbol or "").strip()
-    if not old_tok:
-        raise ValueError("Specifica il simbolo errato da cercare.")
-    if not new_tok:
-        raise ValueError("Specifica il simbolo corretto sostitutivo.")
-    if old_tok == new_tok:
-        raise ValueError("Il simbolo errato e quello corretto coincidono.")
+    valid_scopes = {"lesson", "all", "in_corso", "da_fare", "completata"}
+    eff_scope = (scope or "lesson").strip().lower()
+    if eff_scope not in valid_scopes:
+        raise ValueError(f"Ambito non valido: {scope}")
 
-    valid_statuses = {"all", "in_corso", "da_fare", "completata"}
-    eff_status = (status_filter or "all").strip().lower()
-    if eff_status not in valid_statuses:
-        raise ValueError(f"Filtro stato non valido: {status_filter}")
+    parsed_pairs: list[tuple[str, str, re.Pattern[str], str]] = []
+    seen_old: set[str] = set()
+    for item in replacements or []:
+        old_tok = str(item.get("old") or item.get("old_symbol") or "").strip()
+        new_tok = str(item.get("new") or item.get("new_symbol") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        if not old_tok or not new_tok or old_tok == new_tok:
+            continue
+        if old_tok in seen_old:
+            continue
+        seen_old.add(old_tok)
+        parsed_pairs.append((old_tok, new_tok, build_symbol_pattern(old_tok), reason))
+
+    if not parsed_pairs:
+        raise ValueError("Nessuna sostituzione valida specificata.")
 
     target_dir = obsidian.safe_vault_path(root, folder_rel)
     if not target_dir.is_dir():
         raise FileNotFoundError(f"Cartella corso non trovata nel vault: {folder_rel}")
 
-    pattern = build_symbol_pattern(old_tok)
     ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     course_row: dict[str, Any] | None = None
@@ -944,23 +994,42 @@ def rename_symbol_in_course(
                 if rel:
                     lessons_by_rel[rel] = d
 
-    note_files = sorted(
-        p for p in target_dir.iterdir()
-        if p.is_file() and p.suffix == ".md" and p.name.lower() not in obsidian.IGNORED_NOTE_NAMES
-    )
+    norm_lesson_rel = (lesson_rel_path or "").strip().strip("/")
+    if eff_scope == "lesson":
+        if not norm_lesson_rel:
+            raise ValueError("Percorso della lezione corrente non disponibile nel vault Obsidian.")
+        single_path = obsidian.safe_vault_path(root, norm_lesson_rel)
+        note_files = [single_path] if single_path.is_file() else []
+    else:
+        note_files = sorted(
+            p for p in target_dir.iterdir()
+            if p.is_file() and p.suffix == ".md" and p.name.lower() not in obsidian.IGNORED_NOTE_NAMES
+        )
 
     scanned_files = 0
     matched_files: list[dict[str, Any]] = []
     total_replacements = 0
     updated_db_lessons = 0
     notation_replacements = 0
+    notation_deduped_rows = 0
     updated_db_notation = False
+    pair_totals = [0] * len(parsed_pairs)
 
-    def _collect_samples(body: str, limit: int = 5) -> list[dict[str, Any]]:
+    def _apply_pairs(text: str) -> tuple[str, int, list[int]]:
+        cur = text
+        file_total = 0
+        per_pair: list[int] = []
+        for _, new_tok, pat, _ in parsed_pairs:
+            cur, n = pat.subn(lambda _, repl=new_tok: repl, cur)
+            per_pair.append(n)
+            file_total += n
+        return cur, file_total, per_pair
+
+    def _collect_samples(orig_body: str, limit: int = 5) -> list[dict[str, Any]]:
         samples: list[dict[str, Any]] = []
-        for lineno, line in enumerate(body.splitlines(), start=1):
-            if pattern.search(line):
-                replaced_line = pattern.sub(lambda _: new_tok, line)
+        for lineno, line in enumerate(orig_body.splitlines(), start=1):
+            replaced_line, hits, _ = _apply_pairs(line)
+            if hits > 0 and replaced_line != line:
                 samples.append(
                     {
                         "line": lineno,
@@ -983,15 +1052,16 @@ def rename_symbol_in_course(
             or "da_fare"
         ).lower()
 
-        if eff_status != "all" and note_status != eff_status:
+        if eff_scope not in ("lesson", "all") and note_status != eff_scope:
             continue
 
         scanned_files += 1
-        new_body, count = pattern.subn(lambda _: new_tok, body)
+        new_body, count, per_pair = _apply_pairs(body)
         if count <= 0:
             continue
 
-        samples = _collect_samples(body)
+        for i, n in enumerate(per_pair):
+            pair_totals[i] += n
         total_replacements += count
         matched_files.append(
             {
@@ -1000,7 +1070,7 @@ def rename_symbol_in_course(
                 "status": note_status,
                 "is_notation": False,
                 "replacements": count,
-                "samples": samples,
+                "samples": _collect_samples(body),
             }
         )
 
@@ -1026,8 +1096,12 @@ def rename_symbol_in_course(
             scanned_files += 1
             raw_not = not_path.read_text(encoding="utf-8", errors="replace")
             not_meta, not_body = obsidian.parse_frontmatter(raw_not)
-            new_not_body, not_count = pattern.subn(lambda _: new_tok, not_body)
+            new_not_body, not_count, not_per_pair = _apply_pairs(not_body)
             if not_count > 0:
+                new_not_body, dropped = _dedupe_replaced_notation_rows(not_body, new_not_body, parsed_pairs)
+                notation_deduped_rows = dropped
+                for i, n in enumerate(not_per_pair):
+                    pair_totals[i] += n
                 notation_replacements = not_count
                 total_replacements += not_count
                 rel_not = str(not_path.relative_to(root))
@@ -1038,6 +1112,7 @@ def rename_symbol_in_course(
                         "status": "notazione",
                         "is_notation": True,
                         "replacements": not_count,
+                        "deduped_rows": dropped,
                         "samples": _collect_samples(not_body),
                     }
                 )
@@ -1061,15 +1136,62 @@ def rename_symbol_in_course(
         "ok": True,
         "dry_run": dry_run,
         "folder": folder_rel,
-        "status_filter": eff_status,
+        "scope": eff_scope,
+        "status_filter": eff_scope,
         "include_notation": include_notation,
-        "old_symbol": old_tok,
-        "new_symbol": new_tok,
         "scanned_files": scanned_files,
         "matched_files_count": len(matched_files),
         "total_replacements": total_replacements,
         "notation_replacements": notation_replacements,
+        "notation_deduped_rows": notation_deduped_rows,
         "updated_db_lessons": updated_db_lessons,
         "updated_db_notation": updated_db_notation,
+        "pair_counts": [
+            {
+                "old": old_tok,
+                "new": new_tok,
+                "reason": reason,
+                "count": pair_totals[i],
+            }
+            for i, (old_tok, new_tok, _, reason) in enumerate(parsed_pairs)
+        ],
         "files": matched_files,
     }
+
+
+def rename_symbol_in_course(
+    vault_root: Path,
+    folder: str,
+    old_symbol: str,
+    new_symbol: str,
+    *,
+    status_filter: str = "all",
+    include_notation: bool = True,
+    dry_run: bool = True,
+    conn=None,
+) -> dict[str, Any]:
+    """Safely preview or replace a single LaTeX symbol across notes (and _notazione.md) of a course."""
+    valid_statuses = {"all", "in_corso", "da_fare", "completata"}
+    eff_status = (status_filter or "all").strip().lower()
+    if eff_status not in valid_statuses:
+        raise ValueError(f"Filtro stato non valido: {status_filter}")
+    old_tok = (old_symbol or "").strip()
+    new_tok = (new_symbol or "").strip()
+    if not old_tok:
+        raise ValueError("Specifica il simbolo errato da cercare.")
+    if not new_tok:
+        raise ValueError("Specifica il simbolo corretto sostitutivo.")
+    if old_tok == new_tok:
+        raise ValueError("Il simbolo errato e quello corretto coincidono.")
+    res = apply_symbol_fixes_batch(
+        vault_root,
+        folder,
+        [{"old": old_tok, "new": new_tok}],
+        scope=eff_status,
+        include_notation=include_notation,
+        dry_run=dry_run,
+        conn=conn,
+    )
+    res["old_symbol"] = old_tok
+    res["new_symbol"] = new_tok
+    return res

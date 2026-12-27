@@ -27,15 +27,6 @@ class RenumberRequest(BaseModel):
     dry_run: bool = True
 
 
-class RenameSymbolRequest(BaseModel):
-    folder: str
-    old_symbol: str
-    new_symbol: str
-    status_filter: str = "all"
-    include_notation: bool = True
-    dry_run: bool = True
-
-
 def _get_vault_root(conn) -> Path:
     raw = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
     root = Path(raw).expanduser().resolve()
@@ -103,30 +94,6 @@ def api_vault_renumber(payload: RenumberRequest):
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not payload.dry_run and res.get("updated_db_lessons", 0) > 0:
-        sync_client.schedule_push()
-    return res
-
-
-@router.post("/api/vault/rename-symbol")
-def api_vault_rename_symbol(payload: RenameSymbolRequest):
-    if not payload.folder.strip():
-        raise HTTPException(status_code=400, detail="Specifica la cartella del corso su cui rinominare il simbolo.")
-    with get_db() as conn:
-        root = _get_vault_root(conn)
-        try:
-            res = vault_maintenance.rename_symbol_in_course(
-                root,
-                folder=payload.folder.strip(),
-                old_symbol=payload.old_symbol,
-                new_symbol=payload.new_symbol,
-                status_filter=payload.status_filter,
-                include_notation=payload.include_notation,
-                dry_run=payload.dry_run,
-                conn=conn,
-            )
-        except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not payload.dry_run and (res.get("updated_db_lessons", 0) > 0 or res.get("updated_db_notation")):
         sync_client.schedule_push()
     return res
 
