@@ -320,6 +320,73 @@ def filter_notation_for_lesson(
     return rendered[:max_chars].rstrip() + "\n"
 
 
+def select_notation_for_capture(
+    notation_md: str,
+    max_chars: int = 9000,
+    focus_text: str = "",
+) -> str:
+    """Select course notation for Vision OCR / Patch prompts without blind head-truncation.
+
+    Preserves global conventions, extra sections, global symbols, focus-matched symbols,
+    and symbols from the most recent lessons instead of slicing from the start of the file.
+    """
+    if not (notation_md or "").strip():
+        return ""
+
+    parsed = parse_notation(notation_md)
+    conventions = parsed["conventions"]
+    symbols = parsed["symbols"]
+    extra_sections = parsed["extra_sections"]
+
+    if not conventions and not symbols and not extra_sections:
+        raw = notation_md.strip()
+        if len(raw) <= max_chars:
+            return raw + "\n"
+        return raw[-max_chars:].lstrip() + "\n"
+
+    rendered = render_notation(parsed)
+    if len(rendered) <= max_chars:
+        return rendered
+
+    focus = focus_text or ""
+    ranked_indices = sorted(
+        range(len(symbols)),
+        key=lambda i: (
+            1
+            if (
+                _normalize_lesson_tag(symbols[i].get("lesson", "globale")) == "globale"
+                or _symbol_matches_focus(symbols[i].get("symbol", ""), focus)
+            )
+            else 0,
+            int(t) if (t := _normalize_lesson_tag(symbols[i].get("lesson", "globale"))).isdigit() else -1,
+            i,
+        ),
+    )
+
+    lo, hi = 1, len(symbols)
+    best_rendered = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        drop_set = set(ranked_indices[:mid])
+        candidate_symbols = [row for idx, row in enumerate(symbols) if idx not in drop_set]
+        cand_parsed = {
+            "header": parsed["header"],
+            "conventions": conventions,
+            "symbols": candidate_symbols,
+            "extra_sections": extra_sections,
+        }
+        cand = render_notation(cand_parsed)
+        if len(cand) <= max_chars:
+            best_rendered = cand
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    if best_rendered:
+        return best_rendered
+    return rendered[:max_chars].rstrip() + "\n"
+
+
 def extract_notation_delta(markdown_text: str) -> tuple[str, str]:
     """Extract and strip all <teo-notation-delta>...</teo-notation-delta> blocks from lesson Markdown."""
     if not markdown_text or "<teo-notation-delta" not in markdown_text.lower():

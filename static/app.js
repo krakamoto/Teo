@@ -821,6 +821,9 @@ function showView(name) {
   }
   document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
   $(`view-${name}`)?.classList.add("active");
+  if (window.TeoCompanion?.applyLayoutClasses) {
+    window.TeoCompanion.applyLayoutClasses();
+  }
 
   // Update active icon rail button
   const railMap = {
@@ -6341,6 +6344,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       await loadBootstrap();
     };
   }
+  if ($("btn-vt-sym-dry")) {
+    $("btn-vt-sym-dry").onclick = () => runRenameSymbolTool(true);
+  }
+  if ($("btn-vt-sym-apply")) {
+    $("btn-vt-sym-apply").onclick = () => runRenameSymbolTool(false);
+  }
 
   initQuickSearchAndShortcuts();
   window.addEventListener("hashchange", async () => {
@@ -6731,6 +6740,69 @@ async function runVaultTool(endpoint, payload, label) {
       out.innerHTML = `<strong>${escapeHtml(label)}</strong><pre style="white-space:pre-wrap;margin-top:.4rem">${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
     }
     toast(label);
+  } catch (err) {
+    if (out) out.textContent = `Errore: ${err.message}`;
+    toast(err.message, "err");
+  }
+}
+
+async function runRenameSymbolTool(dryRun) {
+  const folder = $("vault-tools-folder")?.value || "";
+  const oldSymbol = ($("vt-sym-old")?.value || "").trim();
+  const newSymbol = ($("vt-sym-new")?.value || "").trim();
+  const statusFilter = $("vt-sym-status")?.value || "all";
+  const includeNotation = Boolean($("vt-sym-notation")?.checked);
+  const out = $("vt-sym-output");
+
+  if (!folder) return toast("Seleziona una cartella materia specifica", "err");
+  if (!oldSymbol || !newSymbol) return toast("Inserisci sia il simbolo errato sia quello corretto", "err");
+  if (!dryRun) {
+    const ok = window.confirm(
+      `Sostituire "${oldSymbol}" con "${newSymbol}" nelle note (${statusFilter}) di ${folder}? Verranno creati backup automatici.`
+    );
+    if (!ok) return;
+  }
+
+  if (out) out.textContent = dryRun ? "Calcolo anteprima..." : "Applicazione sostituzioni...";
+  try {
+    const res = await api("/api/vault/rename-symbol", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        folder,
+        old_symbol: oldSymbol,
+        new_symbol: newSymbol,
+        status_filter: statusFilter,
+        include_notation: includeNotation,
+        dry_run: dryRun,
+      }),
+    });
+    const files = res.files || [];
+    const header = dryRun
+      ? `Anteprima: ${res.total_replacements} occorrenze in ${res.matched_files_count} file (su ${res.scanned_files} controllati)`
+      : `Applicate ${res.total_replacements} sostituzioni in ${res.matched_files_count} file (DB lezioni: ${res.updated_db_lessons}${res.updated_db_notation ? ", notazione aggiornata" : ""})`;
+    if (out) {
+      if (!files.length) {
+        out.innerHTML = `<strong>${escapeHtml(header)}</strong><div class="muted" style="margin-top:.35rem">Nessuna occorrenza trovata.</div>`;
+      } else {
+        const listHtml = files
+          .map((f) => {
+            const samplesHtml = (f.samples || [])
+              .map(
+                (s) =>
+                  `<div class="vt-sym-sample"><span class="mono muted">L${s.line}</span> <code>${escapeHtml(s.before)}</code> → <code>${escapeHtml(s.after)}</code></div>`
+              )
+              .join("");
+            return `<div class="vt-sym-file"><div><strong>${escapeHtml(f.name)}</strong> <span class="badge badge-muted">${escapeHtml(f.status)}</span> <span class="badge badge-accent">${f.replacements}×</span></div>${samplesHtml}</div>`;
+          })
+          .join("");
+        out.innerHTML = `<strong>${escapeHtml(header)}</strong><div class="vt-sym-list">${listHtml}</div>`;
+      }
+    }
+    toast(dryRun ? `Anteprima: ${res.total_replacements} occorrenze` : `Sostituite ${res.total_replacements} occorrenze`);
+    if (!dryRun && res.total_replacements > 0) {
+      await loadBootstrap();
+    }
   } catch (err) {
     if (out) out.textContent = `Errore: ${err.message}`;
     toast(err.message, "err");

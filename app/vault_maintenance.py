@@ -872,3 +872,204 @@ def realign_course_lessons(
         "updated_link_files": [{"rel_path": lu["rel_path"], "count": lu["count"]} for lu in link_updates],
         "updated_links_total": sum(lu["count"] for lu in link_updates),
     }
+
+
+def build_symbol_pattern(symbol: str) -> re.Pattern[str]:
+    """Build a LaTeX-aware regex for an exact symbol without touching longer identifiers/commands."""
+    tok = (symbol or "").strip()
+    if not tok:
+        raise ValueError("Specifica il simbolo da cercare.")
+    escaped = re.escape(tok)
+    prefix = r"(?<![A-Za-z\\])" if tok[0].isascii() and tok[0].isalnum() else ""
+    suffix = r"(?![A-Za-z])" if tok[-1].isascii() and tok[-1].isalpha() else ""
+    return re.compile(f"{prefix}{escaped}{suffix}")
+
+
+def rename_symbol_in_course(
+    vault_root: Path,
+    folder: str,
+    old_symbol: str,
+    new_symbol: str,
+    *,
+    status_filter: str = "all",
+    include_notation: bool = True,
+    dry_run: bool = True,
+    conn=None,
+) -> dict[str, Any]:
+    """Safely preview or replace a LaTeX symbol across notes (and _notazione.md) of a course."""
+    root = vault_root.expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
+
+    folder_rel = (folder or "").strip().strip("/")
+    if not folder_rel:
+        raise ValueError("Specifica la cartella del corso su cui rinominare il simbolo.")
+
+    old_tok = (old_symbol or "").strip()
+    new_tok = (new_symbol or "").strip()
+    if not old_tok:
+        raise ValueError("Specifica il simbolo errato da cercare.")
+    if not new_tok:
+        raise ValueError("Specifica il simbolo corretto sostitutivo.")
+    if old_tok == new_tok:
+        raise ValueError("Il simbolo errato e quello corretto coincidono.")
+
+    valid_statuses = {"all", "in_corso", "da_fare", "completata"}
+    eff_status = (status_filter or "all").strip().lower()
+    if eff_status not in valid_statuses:
+        raise ValueError(f"Filtro stato non valido: {status_filter}")
+
+    target_dir = obsidian.safe_vault_path(root, folder_rel)
+    if not target_dir.is_dir():
+        raise FileNotFoundError(f"Cartella corso non trovata nel vault: {folder_rel}")
+
+    pattern = build_symbol_pattern(old_tok)
+    ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    course_row: dict[str, Any] | None = None
+    lessons_by_rel: dict[str, dict[str, Any]] = {}
+    if conn is not None:
+        crow = conn.execute(
+            "SELECT id, name, obsidian_folder, notation_md FROM courses WHERE trim(obsidian_folder, '/') = ?",
+            (folder_rel,),
+        ).fetchone()
+        if crow:
+            course_row = dict(crow)
+            for lr in conn.execute(
+                "SELECT id, number_prefix, title, status, obsidian_rel_path, content_md FROM lessons WHERE course_id = ?",
+                (course_row["id"],),
+            ).fetchall():
+                d = dict(lr)
+                rel = (d.get("obsidian_rel_path") or "").strip().strip("/")
+                if rel:
+                    lessons_by_rel[rel] = d
+
+    note_files = sorted(
+        p for p in target_dir.iterdir()
+        if p.is_file() and p.suffix == ".md" and p.name.lower() not in obsidian.IGNORED_NOTE_NAMES
+    )
+
+    scanned_files = 0
+    matched_files: list[dict[str, Any]] = []
+    total_replacements = 0
+    updated_db_lessons = 0
+    notation_replacements = 0
+    updated_db_notation = False
+
+    def _collect_samples(body: str, limit: int = 5) -> list[dict[str, Any]]:
+        samples: list[dict[str, Any]] = []
+        for lineno, line in enumerate(body.splitlines(), start=1):
+            if pattern.search(line):
+                replaced_line = pattern.sub(lambda _: new_tok, line)
+                samples.append(
+                    {
+                        "line": lineno,
+                        "before": line.strip()[:180],
+                        "after": replaced_line.strip()[:180],
+                    }
+                )
+                if len(samples) >= limit:
+                    break
+        return samples
+
+    for fpath in note_files:
+        rel = str(fpath.relative_to(root))
+        raw = fpath.read_text(encoding="utf-8", errors="replace")
+        meta, body = obsidian.parse_frontmatter(raw)
+        lesson_rec = lessons_by_rel.get(rel)
+        note_status = (
+            (lesson_rec.get("status") if lesson_rec else None)
+            or str(meta.get("status") or "").strip()
+            or "da_fare"
+        ).lower()
+
+        if eff_status != "all" and note_status != eff_status:
+            continue
+
+        scanned_files += 1
+        new_body, count = pattern.subn(lambda _: new_tok, body)
+        if count <= 0:
+            continue
+
+        samples = _collect_samples(body)
+        total_replacements += count
+        matched_files.append(
+            {
+                "rel_path": rel,
+                "name": fpath.name,
+                "status": note_status,
+                "is_notation": False,
+                "replacements": count,
+                "samples": samples,
+            }
+        )
+
+        if not dry_run:
+            obsidian.backup_vault_file(root, fpath)
+            updated_meta = dict(meta)
+            if updated_meta:
+                updated_meta["updated"] = ts
+                final_raw = obsidian.serialize_frontmatter(updated_meta, new_body)
+            else:
+                final_raw = new_body
+            _atomic_write(fpath, final_raw)
+            if conn is not None and lesson_rec is not None:
+                conn.execute(
+                    "UPDATE lessons SET content_md = ?, updated_at = ? WHERE id = ?",
+                    (new_body.rstrip("\n"), ts, lesson_rec["id"]),
+                )
+                updated_db_lessons += 1
+
+    if include_notation:
+        not_path = target_dir / obsidian.NOTATION_FILENAME
+        if not_path.is_file():
+            scanned_files += 1
+            raw_not = not_path.read_text(encoding="utf-8", errors="replace")
+            not_meta, not_body = obsidian.parse_frontmatter(raw_not)
+            new_not_body, not_count = pattern.subn(lambda _: new_tok, not_body)
+            if not_count > 0:
+                notation_replacements = not_count
+                total_replacements += not_count
+                rel_not = str(not_path.relative_to(root))
+                matched_files.append(
+                    {
+                        "rel_path": rel_not,
+                        "name": not_path.name,
+                        "status": "notazione",
+                        "is_notation": True,
+                        "replacements": not_count,
+                        "samples": _collect_samples(not_body),
+                    }
+                )
+                if not dry_run:
+                    obsidian.backup_vault_file(root, not_path)
+                    updated_meta = dict(not_meta)
+                    if updated_meta:
+                        updated_meta["updated"] = ts
+                        final_not_raw = obsidian.serialize_frontmatter(updated_meta, new_not_body)
+                    else:
+                        final_not_raw = new_not_body
+                    _atomic_write(not_path, final_not_raw)
+                    if conn is not None and course_row is not None:
+                        conn.execute(
+                            "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                            (new_not_body.strip(), ts, course_row["id"]),
+                        )
+                        updated_db_notation = True
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "folder": folder_rel,
+        "status_filter": eff_status,
+        "include_notation": include_notation,
+        "old_symbol": old_tok,
+        "new_symbol": new_tok,
+        "scanned_files": scanned_files,
+        "matched_files_count": len(matched_files),
+        "total_replacements": total_replacements,
+        "notation_replacements": notation_replacements,
+        "updated_db_lessons": updated_db_lessons,
+        "updated_db_notation": updated_db_notation,
+        "files": matched_files,
+    }

@@ -3713,6 +3713,47 @@ h1, h2, h3, h4 {
   max-height: 360px;
   overflow: auto;
 }
+.vt-symbol-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.vt-symbol-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  align-items: end;
+}
+.vt-symbol-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.vt-symbol-check {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 6px !important;
+  padding-bottom: 6px;
+}
+.vt-sym-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.vt-sym-file {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.vt-sym-sample {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+}
 .row-between {
   display: flex;
   align-items: center;
@@ -7612,9 +7653,12 @@ body.sidekick-mode .lesson-topbar-slim {
   gap: 6px;
 }
 body.sidekick-mode .lesson-course-crumb,
+body.sidekick-mode .lesson-course-crumb-sep,
 body.sidekick-mode .lesson-nav-group,
-body.sidekick-mode #lesson-status-pills {
-  display: none;
+body.sidekick-mode #lesson-status-pills,
+body.sidekick-mode #lesson-obsidian-live-pill,
+body.sidekick-mode #sidekick-exam-chip {
+  display: none !important;
 }
 body.sidekick-mode .lesson-workspace-grid {
   grid-template-columns: 1fr;
@@ -8015,6 +8059,27 @@ html[data-theme="carta"] .quick-search-obs {
   flex-direction: column;
   gap: 4px;
   z-index: 12;
+}
+.btn-exit-sidekick,
+.sidekick-menu-only {
+  display: none;
+}
+body.sidekick-mode .btn-exit-sidekick {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+body.sidekick-mode .sidekick-menu-only {
+  display: flex;
+}
+body.sidekick-mode .overflow-sep.sidekick-menu-only {
+  display: block;
 }
 body.sidekick-mode #lesson-tabs-bar,
 body.sidekick-mode #lesson-layout-switch,

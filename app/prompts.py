@@ -1,7 +1,7 @@
 import re
 from typing import Any
 
-from .notation import filter_notation_for_lesson
+from .notation import filter_notation_for_lesson, select_notation_for_capture
 
 DEFAULT_THEORY_EXPANSION = "bilanciato"
 
@@ -975,9 +975,14 @@ def build_propose_patch_prompt(
         if (chat_excerpt or "").strip()
         else ""
     )
+    selected_notation = select_notation_for_capture(
+        course_notation,
+        max_chars=9000,
+        focus_text=f"{lesson_title}\n{focus_text}\n{(lesson_md or '')[:2000]}",
+    )
     notation_block = (
-        f"\n### NOTAZIONE DEL CORSO (rispetta questi simboli)\n{course_notation.strip()[:6000]}\n"
-        if (course_notation or "").strip()
+        f"\n### NOTAZIONE DEL CORSO (rispetta questi simboli)\n{selected_notation.strip()}\n"
+        if selected_notation.strip()
         else ""
     )
 

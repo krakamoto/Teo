@@ -10,6 +10,7 @@
 
   let _layoutMode = "companion"; // "companion" | "reader" | "sidekick"
   let _manualSidekick = false;
+  let _sidekickDismissed = false;
   let _activePatch = null; // response from propose-patch
   let _patchBusy = false;
   let _patchEditing = false;
@@ -59,6 +60,24 @@
     }
   }
 
+  function _clearUrlSidekickParam() {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("mode") === "sidekick") {
+        url.searchParams.delete("mode");
+        const nextSearch = url.searchParams.toString();
+        history.replaceState(null, "", url.pathname + (nextSearch ? `?${nextSearch}` : "") + url.hash);
+      }
+    } catch {
+      // ignore URL errors
+    }
+  }
+
+  function _isSidekickActive() {
+    const isNarrow = window.innerWidth <= SIDEKICK_BREAKPOINT;
+    return _manualSidekick || (!_sidekickDismissed && (_urlRequestsSidekick() || isNarrow));
+  }
+
   function _doubtLabel(count) {
     return `${count} ${count === 1 ? "dubbio" : "dubbi"}`;
   }
@@ -92,8 +111,8 @@
 
   function applyLayoutClasses() {
     const viewLesson = $("view-lesson");
-    const isNarrow = window.innerWidth <= SIDEKICK_BREAKPOINT;
-    const useSidekick = _manualSidekick || _urlRequestsSidekick() || isNarrow;
+    const inLessonView = Boolean(viewLesson?.classList.contains("active"));
+    const useSidekick = inLessonView && _isSidekickActive();
     document.body.classList.toggle("sidekick-mode", useSidekick);
 
     const effectiveMode = useSidekick ? "sidekick" : _layoutMode;
@@ -108,6 +127,13 @@
     document.querySelectorAll("#lesson-layout-switch button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.layout === effectiveMode);
     });
+
+    const exitBtn = $("btn-exit-sidekick");
+    if (exitBtn) {
+      const targetLabel = _layoutMode === "reader" ? "Lettura" : "Companion";
+      exitBtn.title = `Torna a ${targetLabel}`;
+      exitBtn.setAttribute("aria-label", `Esci da Sidekick e torna a ${targetLabel}`);
+    }
   }
 
   function toggleLeftPane() {
@@ -128,14 +154,19 @@
     if (!["companion", "reader", "sidekick"].includes(mode)) return;
     if (mode === "sidekick") {
       _manualSidekick = true;
+      _sidekickDismissed = false;
     } else {
       _manualSidekick = false;
+      _sidekickDismissed = true;
       _layoutMode = mode;
+      _clearUrlSidekickParam();
       if (persist) _storeMode(mode);
     }
     applyLayoutClasses();
-    if (mode === "companion" && state.currentTab === "theory") {
+    if (mode === "companion" && ["theory", "patch", "links"].includes(state.currentTab)) {
       showTab("chat");
+    } else if (mode === "reader" && ["patch", "links"].includes(state.currentTab)) {
+      showTab("theory");
     }
   }
 
@@ -735,6 +766,17 @@
     document.querySelectorAll("#lesson-layout-switch button").forEach((btn) => {
       btn.onclick = () => setLayoutMode(btn.dataset.layout);
     });
+    $("btn-exit-sidekick")?.addEventListener("click", () => {
+      setLayoutMode(_layoutMode === "reader" ? "reader" : "companion");
+    });
+    $("btn-menu-mode-companion")?.addEventListener("click", () => {
+      if (typeof _openLessonOverflowMenu === "function") _openLessonOverflowMenu(false);
+      setLayoutMode("companion");
+    });
+    $("btn-menu-mode-reader")?.addEventListener("click", () => {
+      if (typeof _openLessonOverflowMenu === "function") _openLessonOverflowMenu(false);
+      setLayoutMode("reader");
+    });
     document.querySelectorAll("#sidekick-tabs-bar .sk-tab-btn").forEach((btn) => {
       btn.onclick = () => showTab(btn.dataset.skTab);
     });
@@ -780,10 +822,11 @@
     renderOutlineIntoReader,
     renderTufteMargin,
     setLayoutMode,
+    applyLayoutClasses,
     applyResponsiveSidekick,
     syncHeaderMeta,
     toggleLeftPane,
     toggleRightPane,
-    getLayoutMode: () => (_manualSidekick || window.innerWidth <= SIDEKICK_BREAKPOINT ? "sidekick" : _layoutMode),
+    getLayoutMode: () => (_isSidekickActive() ? "sidekick" : _layoutMode),
   };
 })();

@@ -71,6 +71,7 @@ CAPTURE_VISION_SCHEMA: dict[str, Any] = {
                 "required": ["title", "markdown"],
             },
         },
+        "notationDelta": {"type": "string"},
     },
     "required": ["title", "notes", "analyzedImageIndexes"],
 }
@@ -271,9 +272,24 @@ def build_capture_vision_prompt(
             lines.append(f"- {t}")
 
     if notation_md.strip():
-        lines.append("")
-        lines.append("NOTAZIONE DEL CORSO (_notazione.md) — RISPETTA RIGOROSAMENTE QUESTI SIMBOLI E CONVENZIONI:")
-        lines.append(notation_md.strip()[:8000])
+        focus_hint = "\n".join(
+            part
+            for part in (
+                requested_title,
+                user_notes,
+                *(digital_text_blocks[:2]),
+            )
+            if part
+        )
+        selected_notation = notation.select_notation_for_capture(
+            notation_md,
+            max_chars=9000,
+            focus_text=focus_hint,
+        )
+        if selected_notation.strip():
+            lines.append("")
+            lines.append("NOTAZIONE DEL CORSO (_notazione.md) — RISPETTA RIGOROSAMENTE QUESTI SIMBOLI E CONVENZIONI:")
+            lines.append(selected_notation.strip())
 
     if image_entries:
         lines.append("")
@@ -309,6 +325,8 @@ def build_capture_vision_prompt(
             "5. Inserisci in `analyzedImageIndexes` tutti gli `imageIndex` delle immagini effettivamente lette.",
             "6. Rispondi SOLO con JSON valido conforme allo schema richiesto.",
             "7. Titoli puliti: assegna a ogni nota un titolo descrittivo dell'argomento trattato, SENZA prefissi numerici (es. '001'), SENZA diciture o suffissi di suddivisione del caricamento come 'Parte 1', 'Parte 1/2', '(Parte 1)', '(Lezione N - Parte 1)', 'Part 1/2' o 'Blocco 1/2', e SENZA caratteri non ammessi da Obsidian nei nomi file (\\ / : * ? \" < > | # ^ [ ]); usa ' - ' oppure una virgola al posto di ':'.",
+            "8. Disambiguazione calligrafica senza sovra-correzione: SOLO quando un simbolo manoscritto è graficamente ambiguo tra lettere simili (es. greche vs latine come η/r, ν/v, ω/w, ρ/p, ϑ/θ, ξ/ζ), risolvi l'ambiguità confrontando `_notazione.md`, le dimensioni fisiche e la coerenza delle equazioni; se il tratto è chiaro e il contesto conferma l'altro simbolo (es. raggio r vs campo vettoriale), NON forzare sostituzioni. Se l'incertezza permane, segnala il simbolo in `warnings`.",
+            "9. Coerenza simboli intra-batch e aggiornamento notazione: se la stessa grandezza fisica compare su più pagine o in più note dello stesso caricamento, usa un solo simbolo LaTeX coerente (privilegiando quello già definito in `_notazione.md`); se due pagine sembrano usare grafie simili per lo stesso simbolo, unifica sulla forma coerente col corso e segnalalo in `warnings`. Se compaiono simboli nuovi non presenti in `_notazione.md`, puoi elencarli nel campo opzionale `notationDelta` come righe Markdown `| `$simbolo$` | significato | note |` (senza ripetere simboli esistenti).",
         ]
     )
     return "\n".join(lines)
@@ -333,6 +351,7 @@ def _merge_chunk_results(results: list[dict[str, Any]], default_subject: str) ->
 
     all_notes: list[dict[str, Any]] = []
     all_warnings: list[str] = []
+    all_notation_deltas: list[str] = []
     analyzed_indexes: set[int] = set()
     confidences: list[float] = []
 
@@ -345,6 +364,9 @@ def _merge_chunk_results(results: list[dict[str, Any]], default_subject: str) ->
         for w in part.get("warnings") or []:
             if w and w not in all_warnings:
                 all_warnings.append(str(w))
+        part_delta = str(part.get("notationDelta") or "").strip()
+        if part_delta:
+            all_notation_deltas.append(part_delta)
         for idx in part.get("analyzedImageIndexes") or []:
             try:
                 analyzed_indexes.add(int(idx))
@@ -373,6 +395,7 @@ def _merge_chunk_results(results: list[dict[str, Any]], default_subject: str) ->
         "subject": results[0].get("subject") or default_subject,
         "confidence": round(avg_conf, 3),
         "warnings": all_warnings,
+        "notationDelta": "\n".join(all_notation_deltas).strip(),
         "analyzedImageIndexes": sorted(analyzed_indexes),
         "notes": all_notes,
     }
@@ -766,6 +789,34 @@ def save_capture_job_to_vault(
                 next_pos += 1
                 saved_lesson_ids.append(lid)
 
+        notation_delta = str(result_obj.get("notationDelta") or "").strip()
+        if notation_delta and saved_lesson_ids:
+            try:
+                first_row = conn.execute(
+                    "SELECT number_prefix FROM lessons WHERE id = ?",
+                    (saved_lesson_ids[0],),
+                ).fetchone()
+                lesson_tag = (first_row["number_prefix"] if first_row else "") or "globale"
+                merged_not, added_sym, added_conv = notation.merge_notation_delta(
+                    ctx["notation_md"],
+                    notation_delta,
+                    lesson_tag=lesson_tag,
+                    course_name=course_name,
+                )
+                if added_sym > 0 or added_conv > 0:
+                    obsidian.save_course_notation(
+                        vault_root=vault_root,
+                        course_name=course_name,
+                        course_folder=folder_rel,
+                        content_md=merged_not,
+                    )
+                    conn.execute(
+                        "UPDATE courses SET notation_md = ?, notation_updated_at = ? WHERE id = ?",
+                        (merged_not.strip(), now_str, eff_course_id),
+                    )
+            except Exception as exc:
+                logger.warning("Aggiornamento notazione da OCR saltato per job %s: %s", job_id, exc)
+
         conn.execute(
             "UPDATE capture_jobs SET status = 'saved', course_id = ?, course_name = ?, "
             "saved_lesson_ids_json = ?, vault_paths_json = ?, updated_at = ? WHERE id = ?",
@@ -936,6 +987,7 @@ class CaptureWorker:
                         chunks.append((sub_imgs, sub_txt))
 
             prep_dir = work_dir / "prepared"
+            running_notation_md = ctx["notation_md"]
             for idx, (sub_imgs, sub_txt) in enumerate(chunks, start=1):
                 part_lbl = f"{idx}/{len(chunks)}" if len(chunks) > 1 else ""
                 txt_blocks = [
@@ -946,7 +998,7 @@ class CaptureWorker:
                     image_entries=sub_imgs,
                     digital_text_blocks=txt_blocks,
                     existing_titles=ctx["existing_titles"],
-                    notation_md=ctx["notation_md"],
+                    notation_md=running_notation_md,
                     requested_title=job.get("requested_title") or "",
                     lesson_date=job.get("lesson_date") or "",
                     user_tags=user_tags,
@@ -962,6 +1014,17 @@ class CaptureWorker:
                     add_dirs=[prep_dir] if prep_dir.is_dir() else None,
                 )
                 parts_results.append(payload)
+                part_delta = str((payload or {}).get("notationDelta") or "").strip()
+                if part_delta:
+                    try:
+                        running_notation_md, _, _ = notation.merge_notation_delta(
+                            running_notation_md,
+                            part_delta,
+                            lesson_tag="ocr",
+                            course_name=ctx["course_name"],
+                        )
+                    except Exception:
+                        pass
                 total_usage["inputTokens"] += int(usage.get("input_tokens") or usage.get("inputTokens") or 0)
                 total_usage["outputTokens"] += int(usage.get("output_tokens") or usage.get("outputTokens") or 0)
                 total_usage["cachedInputTokens"] += int(
