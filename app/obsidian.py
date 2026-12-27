@@ -364,6 +364,143 @@ def trash_vault_file(vault_root: Path, rel_path: str) -> dict[str, Any]:
     }
 
 
+_TABLE_SEP_LINE_RE = re.compile(r"^[\s|:-]+$")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"^(\s*(?:>\s*)+)(.*)$")
+_FENCE_OPEN_RE = re.compile(r"^\s*(?:>\s*)*(`{3,}|~{3,})")
+
+
+def _count_unescaped_math_delims_outside_code(line: str) -> int:
+    """Count unescaped `$` / `$$` math delimiters outside inline backtick code spans."""
+    count = 0
+    in_code = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "`":
+            in_code = not in_code
+            i += 1
+            continue
+        if in_code:
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$":
+            count += 1
+            if i + 1 < n and line[i + 1] == "$":
+                i += 2
+            else:
+                i += 1
+            continue
+        i += 1
+    return count
+
+
+def _sanitize_math_pipes_in_table_line(line: str) -> str:
+    """Replace bare `|` (and LaTeX `\\|`) inside `$...$` math spans on a table row with `\\vert` / `\\Vert`."""
+    if "|" not in line or "$" not in line:
+        return line
+    delim_count = _count_unescaped_math_delims_outside_code(line)
+    if delim_count < 2 or delim_count % 2 != 0:
+        return line
+
+    out: list[str] = []
+    in_math = False
+    in_code = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if not in_math and ch == "`":
+            in_code = not in_code
+            out.append(ch)
+            i += 1
+            continue
+        if in_code:
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\":
+            if in_math and i + 1 < n and line[i + 1] == "|":
+                nxt = line[i + 2] if i + 2 < n else ""
+                out.append(r"\Vert " if nxt.isascii() and nxt.isalpha() else r"\Vert")
+                i += 2
+                continue
+            out.append(ch)
+            if i + 1 < n:
+                out.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "$":
+            in_math = not in_math
+            out.append(ch)
+            if i + 1 < n and line[i + 1] == "$":
+                out.append("$")
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "|" and in_math:
+            nxt = line[i + 1] if i + 1 < n else ""
+            out.append(r"\vert " if nxt.isascii() and nxt.isalpha() else r"\vert")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def sanitize_markdown_table_pipes(markdown_text: str) -> str:
+    """Protect Markdown/Obsidian table rows by converting bare math pipes (`|`, `\\|`) to `\\vert` / `\\Vert`."""
+    if not markdown_text or "|" not in markdown_text or "$" not in markdown_text:
+        return markdown_text
+
+    lines = markdown_text.splitlines(keepends=True)
+    result: list[str] = []
+    fence_char = ""
+    fence_len = 0
+
+    for raw_line in lines:
+        line_ending = ""
+        if raw_line.endswith("\r\n"):
+            core, line_ending = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            core, line_ending = raw_line[:-1], "\n"
+        else:
+            core = raw_line
+
+        fence_m = _FENCE_OPEN_RE.match(core)
+        if fence_m:
+            marker = fence_m.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = "", 0
+            result.append(raw_line)
+            continue
+
+        if fence_char:
+            result.append(raw_line)
+            continue
+
+        prefix = ""
+        body = core
+        bq_m = _BLOCKQUOTE_PREFIX_RE.match(core)
+        if bq_m:
+            prefix, body = bq_m.group(1), bq_m.group(2)
+
+        stripped = body.strip()
+        if stripped.startswith("|") and stripped.count("|") >= 2 and not _TABLE_SEP_LINE_RE.match(stripped):
+            sanitized = _sanitize_math_pipes_in_table_line(body)
+            result.append(f"{prefix}{sanitized}{line_ending}")
+        else:
+            result.append(raw_line)
+
+    return "".join(result)
+
+
 def save_lesson_to_vault(
     vault_root: Path,
     course_name: str,
@@ -380,6 +517,7 @@ def save_lesson_to_vault(
         raise FileNotFoundError(f"Vault Obsidian non trovato: {root}")
 
     _, body_clean = parse_frontmatter(content_md or "")
+    body_clean = sanitize_markdown_table_pipes(body_clean)
     clean_title = sanitize_obsidian_title(title)
     now_str = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 

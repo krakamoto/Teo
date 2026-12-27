@@ -587,6 +587,7 @@ Compito: {mode_desc}
    - Restituisci SOLO il corpo Markdown della nota (SENZA frontmatter YAML `---`, perché lo gestisce l'app).
    - Inizia con `# {lesson_title}` e organizza in sezioni chiare (`## ...`).
    - Usa LaTeX standard (`$...$` inline e `$$...$$` in blocco su riga separata).
+   - **Tabelle Markdown/Obsidian**: dentro le celle di una tabella NON usare MAI la barra verticale nuda `|` né `\\|` dentro `$...$` (il parser Markdown/Obsidian la interpreta come separatore di colonna e rompe la tabella). Per moduli, norme o barre verticali dentro le tabelle usa sempre `\\lvert ... \\rvert`, `\\lVert ... \\rVert`, `\\vert` o `\\Vert` (es. `$\\lvert\\boldsymbol{{\\tau}}^t\\rvert$`, `$\\lVert\\nabla w\\rVert$`), e per gli alias nei wikilink dentro tabella usa `[[nome\\|alias]]`.
    - Se inserisci `[[wikilink]]` a lezioni precedenti, usa ESATTAMENTE il nome file indicato tra `[[...]]` nell'elenco dei prerequisiti (con eventuale alias dopo `|`, es. `[[nome esatto|testo]]`), senza inventare varianti o usare `:` nel target.
    - Se nella nota esistente è presente la sezione `## Chiarimenti e punti critici` o link `![[...]]` ad allegati già esistenti, PRESERVALI fedelmente.
    - **GRAFICI, FIGURE E ALLEGATI NEL VAULT**:

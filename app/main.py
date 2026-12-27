@@ -2477,6 +2477,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             root,
             course_folder=course.get("obsidian_folder") or "",
         )
+        body_clean = obsidian.sanitize_markdown_table_pipes(body_clean)
         obs_res = None
         notation_update: dict[str, Any] = {
             "updated": False,
@@ -2973,6 +2974,7 @@ async def api_integrate_doubts(lesson_id: str, payload: IntegrateDoubtsRequest):
             root,
             course_folder=course.get("obsidian_folder") or "",
         )
+        body_clean = obsidian.sanitize_markdown_table_pipes(body_clean)
         obs_res = None
         ts = now_iso()
         with get_db() as conn:
