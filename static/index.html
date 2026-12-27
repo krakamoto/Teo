@@ -575,8 +575,8 @@
                         <span>Integra completa</span>
                       </button>
 
-                      <button id="btn-clear-chat" type="button" class="btn btn-ghost btn-sm chat-clear-btn" title="Pulisci cronologia chat">
-                        <span class="chat-clear-label">Pulisci</span>
+                      <button id="btn-clear-chat" type="button" class="btn btn-ghost btn-sm chat-clear-btn" title="Dubbio risolto: pulisci la chat e passa a un nuovo dubbio">
+                        <span class="chat-clear-label">✓ Dubbio risolto</span>
                       </button>
                     </div>
                   </div>
@@ -604,6 +604,14 @@
                     <button type="button" class="sk-chip" id="sk-q-quiz">? Quiz rapido</button>
                     <button type="button" class="sk-chip" id="sk-q-improve">⚡ Migliora nota</button>
                     <button type="button" class="sk-chip" id="sk-q-notation">∑ Notazione</button>
+                  </div>
+
+                  <!-- Conversation-level doubt resolution bar -->
+                  <div id="chat-doubt-bar" class="chat-doubt-bar hidden">
+                    <span id="chat-doubt-bar-meta" class="chat-doubt-bar-meta"></span>
+                    <button id="btn-propose-patch-conversation" type="button" class="btn btn-primary btn-sm chat-propose-conv-btn" title="Analizza l'intera conversazione su questo dubbio e proponi una patch chiara per Obsidian">
+                      <span>⊕ Proponi patch da questa conversazione</span>
+                    </button>
                   </div>
 
                   <div class="chat-composer-dock">

@@ -1002,6 +1002,58 @@ PATCH_JSON_SCHEMA: dict[str, Any] = {
 }
 
 
+def format_conversation_for_patch(
+    messages: list[dict[str, Any]],
+    *,
+    max_chars: int = 16000,
+) -> str:
+    """Format a full multi-turn doubt conversation cleanly for patch synthesis.
+
+    Preserves all student turns verbatim and keeps full detail on the most recent
+    exchanges while compacting very long earlier tutor turns only if needed to fit
+    within `max_chars`.
+    """
+    clean_msgs = [
+        m for m in (messages or []) if (m.get("content") or "").strip()
+    ]
+    if not clean_msgs:
+        return ""
+
+    def _render_entries(older_assistant_cap: int | None) -> str:
+        lines: list[str] = []
+        n = len(clean_msgs)
+        recent_start = max(0, n - 4)
+        turn = 0
+        for idx, m in enumerate(clean_msgs):
+            role = (m.get("role") or "").strip().lower()
+            content = (m.get("content") or "").strip()
+            if role == "user":
+                turn += 1
+                label = f"[Turno {turn} · Studente]"
+            else:
+                label = f"[Turno {max(turn, 1)} · Tutor]"
+                if (
+                    older_assistant_cap is not None
+                    and idx < recent_start
+                    and len(content) > older_assistant_cap
+                ):
+                    head = content[: older_assistant_cap // 2].rstrip()
+                    tail = content[-(older_assistant_cap // 2) :].lstrip()
+                    content = f"{head}\n[... parte centrale omessa per brevità ...]\n{tail}"
+            lines.append(f"{label}\n{content}")
+        return "\n\n---\n\n".join(lines)
+
+    full_text = _render_entries(None)
+    if len(full_text) <= max_chars:
+        return full_text
+
+    for cap in (2200, 1400, 900, 500):
+        compact = _render_entries(cap)
+        if len(compact) <= max_chars:
+            return compact
+    return _render_entries(400)[-max_chars:]
+
+
 def build_propose_patch_prompt(
     course_name: str,
     lesson_title: str,
@@ -1012,8 +1064,10 @@ def build_propose_patch_prompt(
     chat_excerpt: str = "",
     prior_lessons: list[dict[str, Any]] | None = None,
     course_notation: str = "",
+    is_full_conversation: bool = False,
+    previous_patch_md: str = "",
 ) -> str:
-    """Build prompt to generate a small surgical Markdown/LaTeX patch for an Obsidian note."""
+    """Build prompt to generate a clear, breathable surgical Markdown/LaTeX patch for an Obsidian note."""
     prior_list = prior_lessons or []
     prior_lines = []
     for p in prior_list[-12:]:
@@ -1040,19 +1094,30 @@ def build_propose_patch_prompt(
         doubts_block = "\n### PUNTI CRITICI DA CHIARIRE\n" + "\n".join(lines) + "\n"
 
     focus_block = (
-        f"\n### CONTENUTO / RISPOSTA DA INTEGRARE\n{focus_text.strip()[:6000]}\n"
+        f"\n### CONTENUTO / ISTRUZIONE DA INTEGRARE\n{focus_text.strip()[:7000]}\n"
         if (focus_text or "").strip()
         else ""
     )
-    chat_block = (
-        f"\n### ESTRATTO CHAT RECENTE\n{chat_excerpt.strip()[:5000]}\n"
-        if (chat_excerpt or "").strip()
+    if (chat_excerpt or "").strip():
+        chat_title = (
+            "INTERA CONVERSAZIONE SUL DUBBIO (analizza tutto il percorso fino al chiarimento finale)"
+            if is_full_conversation
+            else "ESTRATTO CHAT RECENTE"
+        )
+        chat_block = f"\n### {chat_title}\n{chat_excerpt.strip()[:16500]}\n"
+    else:
+        chat_block = ""
+
+    prev_patch_block = (
+        f"\n### BOZZA PATCH PRECEDENTE DA AFFINARE\n{previous_patch_md.strip()[:8000]}\n"
+        if (previous_patch_md or "").strip()
         else ""
     )
+
     selected_notation = select_notation_for_capture(
         course_notation,
         max_chars=9000,
-        focus_text=f"{lesson_title}\n{focus_text}\n{(lesson_md or '')[:2000]}",
+        focus_text=f"{lesson_title}\n{focus_text}\n{chat_excerpt[:3000]}\n{(lesson_md or '')[:2000]}",
     )
     notation_block = (
         f"\n### NOTAZIONE DEL CORSO (rispetta questi simboli)\n{selected_notation.strip()}\n"
@@ -1070,6 +1135,20 @@ def build_propose_patch_prompt(
 
     note_excerpt = _strip_frontmatter_and_deltas(lesson_md)[:14000]
 
+    conversation_synthesis_rule = (
+        "\n- **Sintesi dell'intera conversazione**: lo studente ha chiarito il dubbio attraverso più domande e risposte. "
+        "Parti dal **punto d'arrivo finale** raggiunto negli ultimi turni (includendo l'intuizione chiave o l'analogia "
+        "che ha sbloccato il dubbio) invece di riassumere solo la prima risposta o ripetere gli equivoci intermedi.\n"
+        if is_full_conversation
+        else ""
+    )
+    refine_rule = (
+        "\n- **Affinamento mirato**: rielabora la *bozza patch precedente* applicando fedelmente la richiesta di "
+        "affinamento dello studente (es. più breve, più visiva, aggiunta di tabella/analogia, meno conti).\n"
+        if (previous_patch_md or "").strip()
+        else ""
+    )
+
     return f"""Sei un tutor universitario rigoroso. Lo studente studia e modifica questa nota direttamente su Obsidian e vuole **inserire una patch chirurgica** (NON riscrivere la nota).
 
 Corso: **{course_name}**
@@ -1078,19 +1157,29 @@ Lezione: **{lesson_title}**
 ### ISOLAMENTO CRONOLOGICO (OBBLIGATORIO)
 Puoi citare tramite `[[wikilink]]` **solo** le seguenti lezioni precedenti (MAI lezioni future):
 {prior_block}
-{notation_block}{doubts_block}{focus_block}{chat_block}
+{notation_block}{doubts_block}{focus_block}{chat_block}{prev_patch_block}
 ### HEADING ESISTENTI NELLA NOTA
 {headings_block}
 
 ### ESTRATTO NOTA ATTUALE (da Obsidian)
 {note_excerpt or "(Nota ancora vuota.)"}
 
+### REGOLE DI STILE E CHIAREZZA PER `patch_md` (FONDAMENTALI)
+Lo studente legge la nota su Obsidian durante il ripasso: la patch deve essere **ariosa, leggibile a colpo d'occhio e facile da digerire** (mai un muro di testo denso).{conversation_synthesis_rule}{refine_rule}
+- **Contenitore**: usa un callout Obsidian **aperto** (`> [!tip] <Titolo sintetico>` oppure `> [!info] <Titolo sintetico>`). NON usare callout richiudibili (`+`/`-`), NON includere frontmatter YAML e NON riscrivere paragrafi già presenti nella nota.
+- **Intuizione subito in apertura**: inizia con 1–2 frasi chiarissime che rispondono direttamente al dubbio prima di qualsiasi dettaglio.
+- **Respiro visivo**: separa SEMPRE introduzione, elenchi, tabelle, formule display e conclusione con una riga vuota prefissata da `>` (es. una riga con solo `>`).
+- **Punti brevi, niente muri di testo**: ogni punto elenco o paragrafo deve essere breve e scansionabile (**massimo 1–2 righe** per punto). Evita parentesi annidate e frasi sovraccariche.
+- **Formule ben separate**: qualsiasi formula non banale (rapporti, espressioni di confronto, definizioni importanti) va su riga dedicata in blocco display (`> $$...$$`), MAI incastrata in mezzo a una frase lunga.
+- **Niente conti intermedi pesanti**: evita derivazioni o integrali lunghi se non sono strettamente il cuore del dubbio; privilegia significato fisico, analogia intuitiva (se emersa in chat) e risultato finale leggibile.
+- **Mini-tabelle per i confronti**: quando il chiarimento confronta due casi o grandezze (es. caso A vs caso B, $\\alpha_3'$ fissato vs $M_t$ fissato), usa una mini-tabella Markdown pulita (2–3 colonne, celle brevi) dentro il callout (`> | ... | ... |`).
+- **Sicurezza tabelle Markdown/Obsidian**: dentro le celle di una tabella NON usare MAI `|` o `\\|` nudi dentro `$...$`; usa sempre `\\lvert ... \\rvert`, `\\lVert ... \\rVert`, `\\vert` o `\\Vert` (e `[[nome\\|alias]]` per i wikilink con alias).
+
 ### REGOLE DI OUTPUT (SOLO JSON conforme allo schema)
-1. `patch_md`: scrivi **SOLO il breve blocco Markdown/LaTeX da aggiungere** (tipicamente 3–12 righe, ad esempio un callout Obsidian `> [!tip] ...`, `> [!info] ...` oppure un breve chiarimento mirato). NON includere frontmatter YAML e NON riscrivere paragrafi già presenti.
+1. `patch_md`: il blocco callout Markdown/LaTeX completo e ben spaziato da aggiungere alla nota.
 2. `target_heading`: copia **esattamente** uno degli heading elencati sopra in cui inserire la patch (senza `#` iniziali). Se la nota è vuota o va in fondo, lascia stringa vuota `""`.
 3. `insert_mode`:
    - `"end_of_section"` (preferito): inserisce in fondo alla sezione `target_heading`.
    - `"after_anchor"`: solo se fornisci in `anchor_text` una singola riga/frase **esatta e univoca** presa dalla nota sopra.
    - `"end_of_note"`: in fondo alla nota.
-4. `summary`: una singola frase breve in italiano che spiega cosa aggiunge la patch.
-5. Usa LaTeX pulito (`$...$` inline, `$$...$$` display)."""
+4. `summary`: una singola frase breve in italiano che spiega cosa aggiunge la patch."""

@@ -356,6 +356,165 @@ class TestObsidianCompanionEndpoints(unittest.TestCase):
             integ = conn.execute("SELECT integrated FROM lesson_doubts WHERE id = ?", (self.d1,)).fetchone()[0]
             self.assertEqual(integ, 1)
 
+    def test_propose_patch_full_conversation_analyzes_all_turns_and_sanitizes_table(self) -> None:
+        with app_db.get_db() as conn:
+            for idx in range(1, 5):
+                ts_u = f"2026-12-27T11:0{idx}:00Z"
+                ts_a = f"2026-12-27T11:0{idx}:30Z"
+                conn.execute(
+                    "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                    "VALUES (?, ?, 'user', ?, 0, '', 0, ?)",
+                    (app_db.new_id(), self.l1, f"Domanda turno {idx} sul tubo aperto/chiuso", ts_u),
+                )
+                conn.execute(
+                    "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                    "VALUES (?, ?, 'assistant', ?, 0, 'test', 50, ?)",
+                    (app_db.new_id(), self.l1, f"Risposta turno {idx} con rigidezza k_t", ts_a),
+                )
+
+        captured_prompts: list[str] = []
+
+        async def _fake_run(prompt: str, **kwargs):
+            captured_prompts.append(prompt)
+            return (
+                {
+                    "target_heading": "1. Teoria",
+                    "insert_mode": "end_of_section",
+                    "anchor_text": "",
+                    "patch_md": (
+                        "> [!tip] Tubo chiuso vs aperto\n"
+                        "> Risposta chiave immediata.\n"
+                        ">\n"
+                        "> | Caso | Modulo |\n"
+                        "> | :--- | :--- |\n"
+                        r"> | Aperto | $|\nabla w|$ |"
+                    ),
+                    "summary": "Confronto chiaro tra tubo chiuso e aperto.",
+                },
+                {"total_tokens": 90},
+            )
+
+        with mock.patch.object(agy_client, "run_prompt_json", side_effect=_fake_run):
+            prop = asyncio.run(
+                app_main.api_propose_lesson_patch(
+                    self.l1,
+                    app_main.ProposePatchRequest(scope="conversation"),
+                )
+            )
+
+        self.assertEqual(prop["source_scope"], "conversation")
+        self.assertEqual(len(captured_prompts), 1)
+        prompt_text = captured_prompts[0]
+        self.assertIn("INTERA CONVERSAZIONE SUL DUBBIO", prompt_text)
+        self.assertIn("Domanda turno 1 sul tubo aperto/chiuso", prompt_text)
+        self.assertIn("Domanda turno 4 sul tubo aperto/chiuso", prompt_text)
+        self.assertIn("punto d'arrivo finale", prompt_text)
+        # Table pipes inside callout math must be sanitized
+        self.assertIn(r"> | Aperto | $\vert\nabla w\vert$ |", prop["patch_md"])
+        self.assertNotIn(r"$|\nabla w|$", prop["patch_md"])
+
+    def test_propose_patch_refine_passes_previous_patch_and_instruction(self) -> None:
+        with app_db.get_db() as conn:
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, ?, 'user', 'Perché il tubo chiuso è più rigido?', 0, '', 0, '2026-12-27T12:00:00Z')",
+                (app_db.new_id(), self.l1),
+            )
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, ?, 'assistant', 'Pensa a due molle diverse.', 0, 'test', 20, '2026-12-27T12:00:10Z')",
+                (app_db.new_id(), self.l1),
+            )
+
+        captured_prompts: list[str] = []
+
+        async def _fake_run(prompt: str, **kwargs):
+            captured_prompts.append(prompt)
+            return (
+                {
+                    "target_heading": "1. Teoria",
+                    "insert_mode": "end_of_section",
+                    "anchor_text": "",
+                    "patch_md": "> [!tip] Due molle\n> Versione più breve e chiara.",
+                    "summary": "Versione affinata.",
+                },
+                {"total_tokens": 50},
+            )
+
+        with mock.patch.object(agy_client, "run_prompt_json", side_effect=_fake_run):
+            prop = asyncio.run(
+                app_main.api_propose_lesson_patch(
+                    self.l1,
+                    app_main.ProposePatchRequest(
+                        scope="conversation",
+                        previous_patch_md="> [!tip] Bozza lunga\n> Molto testo denso.",
+                        instruction="rendila più breve con analogia delle molle",
+                    ),
+                )
+            )
+
+        self.assertEqual(prop["source_scope"], "conversation")
+        prompt_text = captured_prompts[0]
+        self.assertIn("BOZZA PATCH PRECEDENTE DA AFFINARE", prompt_text)
+        self.assertIn("Bozza lunga", prompt_text)
+        self.assertIn("rendila più breve con analogia delle molle", prompt_text)
+        self.assertIn("Pensa a due molle diverse.", prompt_text)
+
+    def test_apply_patch_clear_chat_deletes_messages_and_records_tombstones(self) -> None:
+        m1 = app_db.new_id()
+        m2 = app_db.new_id()
+        with app_db.get_db() as conn:
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, ?, 'user', 'Dubbio 1', 0, '', 0, '2026-12-27T12:00:00Z')",
+                (m1, self.l1),
+            )
+            conn.execute(
+                "INSERT INTO chat_messages (id, lesson_id, role, content, is_doubt, model, tokens, created_at) "
+                "VALUES (?, ?, 'assistant', 'Risposta 1', 0, 'test', 10, '2026-12-27T12:00:05Z')",
+                (m2, self.l1),
+            )
+
+        # First apply with clear_chat=False -> messages remain
+        r_keep = app_main.api_apply_lesson_patch(
+            self.l1,
+            app_main.ApplyPatchRequest(
+                target_heading="1. Teoria",
+                insert_mode="end_of_section",
+                patch_md="> [!tip] Chiarimento 1\n> Breve.",
+                clear_chat=False,
+                force=True,
+            ),
+        )
+        self.assertFalse(r_keep["chat_cleared"])
+        with app_db.get_db() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE lesson_id = ?", (self.l1,)).fetchone()[0]
+            self.assertEqual(cnt, 2)
+
+        # Then apply with clear_chat=True -> messages deleted & tombstoned
+        r_clear = app_main.api_apply_lesson_patch(
+            self.l1,
+            app_main.ApplyPatchRequest(
+                target_heading="1. Teoria",
+                insert_mode="end_of_section",
+                patch_md="> [!tip] Chiarimento 2\n> Breve.",
+                clear_chat=True,
+                force=True,
+            ),
+        )
+        self.assertTrue(r_clear["chat_cleared"])
+        with app_db.get_db() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE lesson_id = ?", (self.l1,)).fetchone()[0]
+            self.assertEqual(cnt, 0)
+            tombstones = {
+                r["record_id"]
+                for r in conn.execute(
+                    "SELECT record_id FROM sync_deletions WHERE table_name = 'chat_messages'"
+                ).fetchall()
+            }
+            self.assertIn(m1, tombstones)
+            self.assertIn(m2, tombstones)
+
 
 if __name__ == "__main__":
     unittest.main()

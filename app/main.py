@@ -338,6 +338,8 @@ class ProposePatchRequest(BaseModel):
     doubt_ids: list[str] | None = None
     instruction: str = ""
     model: str = ""
+    scope: str = "auto"  # "auto" | "conversation" | "message" | "doubts"
+    previous_patch_md: str = ""
 
 
 class ApplyPatchRequest(BaseModel):
@@ -348,6 +350,7 @@ class ApplyPatchRequest(BaseModel):
     patch_md: str
     doubt_ids: list[str] | None = None
     force: bool = False
+    clear_chat: bool = False
 
 
 class SymbolFixItem(BaseModel):
@@ -3087,6 +3090,11 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
                 except Exception:
                     pass
 
+            req_scope = (payload.scope or "auto").strip().lower()
+            if req_scope not in ("auto", "conversation", "message", "doubts"):
+                req_scope = "auto"
+            previous_patch_md = (payload.previous_patch_md or "").strip()
+
             doubts_rows = []
             if payload.doubt_ids:
                 placeholders = ",".join("?" for _ in payload.doubt_ids)
@@ -3097,7 +3105,7 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
                         (lesson_id, *payload.doubt_ids),
                     ).fetchall()
                 ]
-            elif not payload.message_id:
+            elif req_scope in ("auto", "doubts") and not payload.message_id:
                 doubts_rows = [
                     dict(r)
                     for r in conn.execute(
@@ -3108,7 +3116,22 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
 
             focus_text = (payload.instruction or "").strip()
             chat_excerpt = ""
-            if payload.message_id:
+            is_full_conversation = False
+            resolved_scope = "doubts" if doubts_rows else "conversation"
+
+            if req_scope == "conversation":
+                all_chat = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT role, content FROM chat_messages WHERE lesson_id = ? ORDER BY created_at ASC, id ASC",
+                        (lesson_id,),
+                    ).fetchall()
+                ]
+                if all_chat:
+                    chat_excerpt = prompts.format_conversation_for_patch(all_chat)
+                    is_full_conversation = True
+                resolved_scope = "conversation"
+            elif payload.message_id:
                 msg_row = conn.execute(
                     "SELECT * FROM chat_messages WHERE id = ? AND lesson_id = ?",
                     (payload.message_id, lesson_id),
@@ -3131,21 +3154,24 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
                     if focus_text:
                         focus_parts.append(f"Istruzione aggiuntiva: {focus_text}")
                     focus_text = "\n\n".join(focus_parts)
-            elif not doubts_rows and not focus_text:
-                recent_chat = conn.execute(
-                    "SELECT role, content FROM chat_messages WHERE lesson_id = ? ORDER BY created_at DESC LIMIT 6",
-                    (lesson_id,),
-                ).fetchall()
-                if recent_chat:
-                    chat_excerpt = "\n".join(
-                        f"{'Studente' if r['role'] == 'user' else 'Tutor'}: {r['content']}"
-                        for r in reversed(recent_chat)
-                    )
+                resolved_scope = "message"
+            elif not doubts_rows:
+                all_chat = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT role, content FROM chat_messages WHERE lesson_id = ? ORDER BY created_at ASC, id ASC",
+                        (lesson_id,),
+                    ).fetchall()
+                ]
+                if all_chat:
+                    chat_excerpt = prompts.format_conversation_for_patch(all_chat)
+                    is_full_conversation = True
+                resolved_scope = "conversation"
 
-            if not doubts_rows and not focus_text and not chat_excerpt:
+            if not doubts_rows and not focus_text and not chat_excerpt and not previous_patch_md:
                 raise HTTPException(
                     status_code=400,
-                    detail="Seleziona un messaggio, almeno un dubbio o inserisci un'istruzione per proporre la patch.",
+                    detail="Avvia una conversazione in chat, seleziona un dubbio o inserisci un'istruzione per proporre la patch.",
                 )
 
             model = (
@@ -3174,6 +3200,9 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
             doubts_rows,
             focus_text,
             chat_excerpt,
+            is_full_conversation,
+            resolved_scope,
+            previous_patch_md,
             prior,
             course_notation,
             model,
@@ -3190,6 +3219,9 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
         doubts_rows,
         focus_text,
         chat_excerpt,
+        is_full_conversation,
+        resolved_scope,
+        previous_patch_md,
         prior,
         course_notation,
         model,
@@ -3204,6 +3236,8 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
         chat_excerpt=chat_excerpt,
         prior_lessons=prior,
         course_notation=course_notation,
+        is_full_conversation=is_full_conversation,
+        previous_patch_md=previous_patch_md,
     )
 
     data, usage_data = await agy_client.run_prompt_json(
@@ -3224,6 +3258,7 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
         root,
         course_folder=course.get("obsidian_folder") or "",
     )
+    patch_md = obsidian.sanitize_markdown_table_pipes(patch_md)
     target_heading = str(data.get("target_heading") or "").strip()
     insert_mode = str(data.get("insert_mode") or "end_of_section").strip().lower()
     if insert_mode not in ("end_of_section", "after_anchor", "end_of_note"):
@@ -3251,6 +3286,7 @@ async def api_propose_lesson_patch(lesson_id: str, payload: ProposePatchRequest)
         "added_lines": preview["added_lines"],
         "diff_hunks": preview["diff_hunks"],
         "doubt_ids": [d["id"] for d in doubts_rows],
+        "source_scope": resolved_scope,
         "usage": usage_data or {},
     }
 
@@ -3323,6 +3359,7 @@ def api_apply_lesson_patch(lesson_id: str, payload: ApplyPatchRequest):
             root,
             course_folder=course.get("obsidian_folder") or "",
         )
+        patch_clean = obsidian.sanitize_markdown_table_pipes(patch_clean)
         try:
             res_patch = obsidian.apply_markdown_patch(
                 raw_md,
@@ -3365,6 +3402,16 @@ def api_apply_lesson_patch(lesson_id: str, payload: ApplyPatchRequest):
                 f"UPDATE lesson_doubts SET integrated = 1, updated_at = ? WHERE lesson_id = ? AND id IN ({placeholders})",
                 (ts, lesson_id, *payload.doubt_ids),
             )
+        chat_cleared = False
+        if payload.clear_chat:
+            chat_rows = conn.execute(
+                "SELECT id FROM chat_messages WHERE lesson_id = ?", (lesson_id,)
+            ).fetchall()
+            if chat_rows:
+                for r in chat_rows:
+                    record_deletion(conn, "chat_messages", r["id"], ts)
+                conn.execute("DELETE FROM chat_messages WHERE lesson_id = ?", (lesson_id,))
+                chat_cleared = True
         updated = _format_lesson_summary(conn, _get_lesson_or_404(conn, lesson_id))
         updated["content_length"] = len(body_to_store)
         new_file_state = obsidian.get_vault_file_state(root, new_rel)
@@ -3384,6 +3431,7 @@ def api_apply_lesson_patch(lesson_id: str, payload: ApplyPatchRequest):
         "file_state": new_file_state,
         "applied_location": res_patch["applied_location"],
         "added_lines": res_patch["added_lines"],
+        "chat_cleared": chat_cleared,
     }
 
 

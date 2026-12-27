@@ -13,7 +13,9 @@
   let _sidekickDismissed = false;
   let _activePatch = null; // response from propose-patch
   let _patchBusy = false;
-  let _patchEditing = false;
+  let _patchViewMode = "rendered"; // "rendered" | "diff" | "edit"
+  let _clearChatAfterApply = true;
+  let _lastPatchRequestOpts = null;
   let _leftCollapsed = false;
   let _rightCollapsed = false;
 
@@ -487,6 +489,7 @@
     const doubtCardHtml = _renderActiveDoubtCardHtml(pendingDoubts);
     let bodyHtml = "";
 
+    const hasChatMessages = (state.chatMessages || []).some((m) => !m.pending && !m.streaming && (m.content || "").trim());
     if (_patchBusy) {
       bodyHtml = `
         <div class="quiz-pending" style="padding:18px 0"><span class="spinner"></span><span>Preparazione patch chirurgica…</span></div>
@@ -494,33 +497,66 @@
     } else if (!_activePatch) {
       bodyHtml = `
         <p class="comp-patch-desc">
-          Premi <strong>⊕ Proponi patch</strong> su una risposta del Tutor o sul dubbio aperto: Teo prepara un&#39;aggiunta mirata (backup automatico prima di scrivere).
+          Discuti il tuo dubbio in chat e poi genera una <strong>patch chiara e sintetica</strong> dall&#39;intera conversazione (backup automatico prima di scrivere).
         </p>
         <div class="comp-patch-actions">
-          <button type="button" class="btn btn-secondary btn-full" id="comp-propose-from-doubts" ${pendingDoubts.length === 0 && (state.chatMessages || []).length === 0 ? "disabled" : ""}>
-            ${pendingDoubts.length > 0 ? `⊕ Genera patch da ${_doubtLabel(pendingDoubts.length)}` : "⊕ Genera patch dalla chat"}
+          <button type="button" class="btn btn-secondary btn-full" id="comp-propose-from-doubts" ${pendingDoubts.length === 0 && !hasChatMessages ? "disabled" : ""}>
+            ${hasChatMessages ? "⊕ Genera patch dalla conversazione" : pendingDoubts.length > 0 ? `⊕ Genera patch da ${_doubtLabel(pendingDoubts.length)}` : "⊕ Genera patch dalla conversazione"}
           </button>
         </div>
       `;
     } else {
       const p = _activePatch;
       const fname = p.obsidian_rel_path ? p.obsidian_rel_path.split("/").pop() : `${d.lesson.number_prefix || ""} ${d.lesson.title}.md`;
+      const courseFolder = d.course?.obsidian_folder || "";
+      const renderedPatchHtml =
+        typeof renderMarkdownWithMath === "function"
+          ? renderMarkdownWithMath(p.patch_md || "", courseFolder)
+          : `<pre>${escapeHtml(p.patch_md || "")}</pre>`;
+      const scopeBadge =
+        p.source_scope === "conversation"
+          ? `<span class="comp-patch-scope-pill">Intera conversazione</span>`
+          : p.source_scope === "message"
+          ? `<span class="comp-patch-scope-pill">Singola risposta</span>`
+          : "";
+      const clearChatOptHtml = hasChatMessages
+        ? `<label class="comp-clear-chat-opt">
+             <input type="checkbox" id="comp-clear-chat-after" ${_clearChatAfterApply ? "checked" : ""} />
+             <span>Pulisci chat dopo aver applicato la patch</span>
+           </label>`
+        : "";
       bodyHtml = `
         <div class="diff-card">
           <div class="diff-file">
             <span class="diff-fname" title="${escapeHtml(fname)}">${escapeHtml(fname)}</span>
-            <div class="diff-view-toggle" role="group" aria-label="Modalità anteprima diff">
-              <button type="button" class="${_patchEditing ? "" : "active"}" id="comp-mode-preview" aria-pressed="${!_patchEditing}">Anteprima Diff</button>
-              <button type="button" class="${_patchEditing ? "active" : ""}" id="comp-mode-edit" aria-pressed="${_patchEditing}">Modifica testo</button>
+            <div class="diff-view-toggle" role="group" aria-label="Modalità anteprima patch">
+              <button type="button" class="${_patchViewMode === "rendered" ? "active" : ""}" id="comp-mode-rendered" aria-pressed="${_patchViewMode === "rendered"}">Anteprima</button>
+              <button type="button" class="${_patchViewMode === "diff" ? "active" : ""}" id="comp-mode-preview" aria-pressed="${_patchViewMode === "diff"}">Diff</button>
+              <button type="button" class="${_patchViewMode === "edit" ? "active" : ""}" id="comp-mode-edit" aria-pressed="${_patchViewMode === "edit"}">Modifica</button>
             </div>
           </div>
           ${
-            _patchEditing
-              ? `<textarea id="comp-patch-editor" class="raw-editor comp-patch-textarea" rows="8">${escapeHtml(p.patch_md)}</textarea>`
-              : `<div class="diff-body">${_renderDiffHunksHtml(p.diff_hunks, p.start_line || 1)}</div>`
+            p.applied_location || scopeBadge
+              ? `<div class="comp-patch-loc-bar">
+                   <span class="comp-patch-loc-text" title="${escapeHtml(p.applied_location || "")}">📍 ${escapeHtml(p.applied_location || "in-place")}</span>
+                   ${scopeBadge}
+                 </div>`
+              : ""
+          }
+          ${
+            _patchViewMode === "edit"
+              ? `<textarea id="comp-patch-editor" class="raw-editor comp-patch-textarea" rows="10">${escapeHtml(p.patch_md)}</textarea>`
+              : _patchViewMode === "diff"
+              ? `<div class="diff-body">${_renderDiffHunksHtml(p.diff_hunks, p.start_line || 1)}</div>`
+              : `<div class="comp-patch-rendered markdown-body">${renderedPatchHtml}</div>`
           }
         </div>
+        <div class="comp-patch-refine-row">
+          <input type="text" id="comp-patch-refine-input" class="comp-patch-refine-input" placeholder="Affina patch (es. più breve, aggiungi tabella, meno conti)…" />
+          <button type="button" class="btn btn-secondary btn-xs" id="comp-patch-refine-btn">Affina</button>
+        </div>
         <div class="comp-patch-actions">
+          ${clearChatOptHtml}
           <button type="button" class="btn btn-success btn-full" id="comp-apply-patch">
             ✓ Applica patch${d.lesson.obsidian_uri ? " e apri in Obsidian" : ""}
           </button>
@@ -551,26 +587,66 @@
       el.querySelector("#comp-collapse-right")?.addEventListener("click", toggleRightPane);
       el.querySelector("#comp-expand-right")?.addEventListener("click", toggleRightPane);
       el.querySelector("#comp-propose-from-doubts")?.addEventListener("click", () => {
-        proposePatch(pendingDoubts.length > 0 ? { doubt_ids: pendingDoubts.map((x) => x.id) } : {});
+        if (hasChatMessages) {
+          proposePatch({ scope: "conversation" });
+        } else {
+          proposePatch(pendingDoubts.length > 0 ? { doubt_ids: pendingDoubts.map((x) => x.id), scope: "doubts" } : { scope: "conversation" });
+        }
+      });
+      el.querySelector("#comp-mode-rendered")?.addEventListener("click", () => {
+        if (_patchViewMode === "rendered") return;
+        if (_patchViewMode === "edit") syncEditedTextarea(el);
+        _patchViewMode = "rendered";
+        renderPatchPanel();
       });
       el.querySelector("#comp-mode-preview")?.addEventListener("click", () => {
-        if (!_patchEditing) return;
-        syncEditedTextarea(el);
-        _patchEditing = false;
+        if (_patchViewMode === "diff") return;
+        if (_patchViewMode === "edit") syncEditedTextarea(el);
+        _patchViewMode = "diff";
         renderPatchPanel();
       });
       el.querySelector("#comp-mode-edit")?.addEventListener("click", () => {
-        if (_patchEditing) return;
-        _patchEditing = true;
+        if (_patchViewMode === "edit") return;
+        _patchViewMode = "edit";
         renderPatchPanel();
+      });
+      el.querySelector("#comp-clear-chat-after")?.addEventListener("change", (e) => {
+        _clearChatAfterApply = Boolean(e.currentTarget.checked);
+      });
+      const triggerRefine = () => {
+        const inp = el.querySelector("#comp-patch-refine-input");
+        const instruction = (inp?.value || "").trim();
+        if (!instruction) {
+          inp?.focus();
+          return toast("Scrivi come vuoi affinare la patch", "err");
+        }
+        if (_patchViewMode === "edit") syncEditedTextarea(el);
+        const baseOpts = _lastPatchRequestOpts || {};
+        proposePatch({
+          scope: _activePatch?.source_scope || baseOpts.scope || "conversation",
+          message_id: baseOpts.message_id || null,
+          doubt_ids: _activePatch?.doubt_ids?.length ? _activePatch.doubt_ids : baseOpts.doubt_ids || null,
+          previous_patch_md: _activePatch?.patch_md || "",
+          instruction,
+        });
+      };
+      el.querySelector("#comp-patch-refine-btn")?.addEventListener("click", triggerRefine);
+      el.querySelector("#comp-patch-refine-input")?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          triggerRefine();
+        }
       });
       el.querySelector("#comp-discard-patch")?.addEventListener("click", () => {
         _activePatch = null;
-        _patchEditing = false;
+        _patchViewMode = "rendered";
+        _lastPatchRequestOpts = null;
         renderPatchPanel();
       });
       el.querySelector("#comp-apply-patch")?.addEventListener("click", (e) => {
-        if (_patchEditing) syncEditedTextarea(el);
+        if (_patchViewMode === "edit") syncEditedTextarea(el);
+        const chk = el.querySelector("#comp-clear-chat-after");
+        if (chk) _clearChatAfterApply = Boolean(chk.checked);
         applyActivePatch(e.currentTarget, false);
       });
       el.querySelector("#comp-doubt-ask")?.addEventListener("click", () => {
@@ -661,7 +737,15 @@
       applyLayoutClasses();
     }
     _patchBusy = true;
-    _patchEditing = false;
+    _patchViewMode = "rendered";
+    if (!opts.previous_patch_md) {
+      _clearChatAfterApply = true;
+      _lastPatchRequestOpts = {
+        scope: opts.scope || "auto",
+        message_id: opts.message_id || null,
+        doubt_ids: opts.doubt_ids || null,
+      };
+    }
     if (document.body.classList.contains("sidekick-mode")) {
       showTab("patch");
     }
@@ -674,11 +758,13 @@
           message_id: opts.message_id || null,
           doubt_ids: opts.doubt_ids || null,
           instruction: opts.instruction || "",
+          scope: opts.scope || "auto",
+          previous_patch_md: opts.previous_patch_md || "",
           model: opts.model || getSavedModel("chat_model"),
         }),
       });
       _activePatch = res;
-      toast("Patch pronta per la revisione");
+      toast(opts.previous_patch_md ? "Patch affinata e pronta" : "Patch pronta per la revisione");
     } catch (err) {
       toast(err.message || "Errore proposta patch", "err");
     } finally {
@@ -690,6 +776,9 @@
   async function applyActivePatch(btn, force = false) {
     const d = state.currentLessonDetail;
     if (!d || !_activePatch) return;
+    const shouldClearChat = Boolean(
+      _clearChatAfterApply && (state.chatMessages || []).length > 0
+    );
     if (btn) setButtonLoading(btn, true, "Applicazione…");
     try {
       const res = await api(`/api/lessons/${d.lesson.id}/apply-patch`, {
@@ -703,13 +792,19 @@
           patch_md: _activePatch.patch_md,
           doubt_ids: _activePatch.doubt_ids || [],
           force,
+          clear_chat: shouldClearChat,
         }),
       });
       _activePatch = null;
-      _patchEditing = false;
+      _patchViewMode = "rendered";
+      _lastPatchRequestOpts = null;
       state.obsidianFileState = res.file_state || state.obsidianFileState;
       const uri = res.obsidian_uri || res.lesson?.obsidian_uri || "";
-      toast(`Patch applicata (${res.applied_location || "in-place"})`);
+      toast(
+        res.chat_cleared
+          ? `Patch applicata e chat ripulita (${res.applied_location || "in-place"})`
+          : `Patch applicata (${res.applied_location || "in-place"})`
+      );
       await openLesson(d.lesson.id, state.currentTab || "chat", { preserveHistory: true });
       if (uri) openInObsidianUri(uri);
     } catch (err) {
@@ -747,7 +842,9 @@
       _layoutMode = detail?.lesson?.obsidian_rel_path ? "companion" : "reader";
     }
     _activePatch = null;
-    _patchEditing = false;
+    _patchViewMode = "rendered";
+    _clearChatAfterApply = true;
+    _lastPatchRequestOpts = null;
     syncHeaderMeta();
     renderLinksPanel();
     renderOutlineIntoReader();

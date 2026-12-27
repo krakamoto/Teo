@@ -4056,11 +4056,33 @@ function renderChatMessages(opts = { scrollToBottom: true }) {
   const clearBtn = $("btn-clear-chat");
   if (clearBtn) clearBtn.disabled = state.chatMessages.length === 0;
 
+  const doubtBar = $("chat-doubt-bar");
+  const doubtBarMeta = $("chat-doubt-bar-meta");
+  const proposeConvBtn = $("btn-propose-patch-conversation");
+  const hasStreamingMsg = state.chatMessages.some((m) => m.pending || m.streaming);
+  const completedAssistantCount = state.chatMessages.filter(
+    (m) => m.role === "assistant" && !m.pending && !m.streaming && (m.content || "").trim()
+  ).length;
+  const userTurnCount = state.chatMessages.filter((m) => m.role === "user").length;
+  if (doubtBar) {
+    doubtBar.classList.toggle("hidden", completedAssistantCount === 0);
+  }
+  if (doubtBarMeta && completedAssistantCount > 0) {
+    doubtBarMeta.textContent =
+      userTurnCount === 1
+        ? "Dubbio attivo · 1 scambio"
+        : `Dubbio attivo · ${userTurnCount} domande`;
+  }
+  if (proposeConvBtn) {
+    proposeConvBtn.disabled = completedAssistantCount === 0 || hasStreamingMsg;
+  }
+
   if (state.chatMessages.length === 0) {
     renderChatEmptyState(wrap);
     renderChatQuestionsIndex();
     updateChatScrollBottomBtn();
     syncChatComposerState();
+    window.TeoCompanion?.renderPatchPanel?.();
     return;
   }
 
@@ -4128,9 +4150,9 @@ function renderChatMessages(opts = { scrollToBottom: true }) {
         const patchBtn = document.createElement("button");
         patchBtn.type = "button";
         patchBtn.className = "chat-patch-btn";
-        patchBtn.textContent = "⊕ Proponi patch";
-        patchBtn.title = "Genera una patch chirurgica per Obsidian da questa risposta";
-        patchBtn.onclick = () => window.TeoCompanion.proposePatch({ message_id: m.id });
+        patchBtn.textContent = "⊕ Patch solo da qui";
+        patchBtn.title = "Genera una patch solo da questa singola risposta (ignora il resto della chat)";
+        patchBtn.onclick = () => window.TeoCompanion.proposePatch({ message_id: m.id, scope: "message" });
         actions.appendChild(patchBtn);
       }
       if (Number(m.tokens) > 0) {
@@ -4152,6 +4174,7 @@ function renderChatMessages(opts = { scrollToBottom: true }) {
   updateChatScrollBottomBtn();
   updateActiveChatQuestion();
   syncChatComposerState();
+  window.TeoCompanion?.renderPatchPanel?.();
 }
 
 function renderDoubtsList() {
@@ -4245,14 +4268,14 @@ function openClearChatModal() {
   const wrap = document.createElement("div");
   wrap.innerHTML = `
     <p style="margin:0;">
-      Vuoi eliminare la cronologia chat di questa lezione? I <strong>punti critici</strong> già salvati resteranno intatti.
+      Dubbio chiarito? Svuotando la chat liberi lo spazio per iniziare una nuova conversazione su un altro dubbio. I <strong>punti critici</strong> salvati restano intatti.
     </p>
     <div class="row-gap" style="justify-content:flex-end; margin-top:14px;">
       <button type="button" id="btn-cancel-clear-chat" class="btn btn-ghost btn-sm">Annulla</button>
-      <button type="button" id="btn-confirm-clear-chat" class="btn btn-danger btn-sm">Pulisci chat</button>
+      <button type="button" id="btn-confirm-clear-chat" class="btn btn-primary btn-sm">✓ Pulisci e inizia nuovo dubbio</button>
     </div>
   `;
-  openModal("Pulisci cronologia chat", wrap);
+  openModal("Dubbio risolto · Nuova chat", wrap);
   wrap.querySelector("#btn-cancel-clear-chat").onclick = closeModal;
   wrap.querySelector("#btn-confirm-clear-chat").onclick = async () => {
     const confirmBtn = wrap.querySelector("#btn-confirm-clear-chat");
@@ -4265,7 +4288,7 @@ function openClearChatModal() {
       }
       closeModal();
       renderChatMessages();
-      toast("Chat pulita");
+      toast("Chat pulita: pronto per un nuovo dubbio");
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -6679,6 +6702,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (e.key === "Escape") closeChatQuestionsPopover();
   });
   $("btn-clear-chat").onclick = openClearChatModal;
+  $("btn-propose-patch-conversation")?.addEventListener("click", () => {
+    window.TeoCompanion?.proposePatch({ scope: "conversation" });
+  });
   $("btn-add-manual-doubt").onclick = async () => {
     if (!state.currentLessonDetail) return;
     const lid = state.currentLessonDetail.lesson.id;
