@@ -3604,7 +3604,7 @@
           <div class="google-checks-grid">
             <label class="checkbox-label"><input id="gcal-sync-lessons" type="checkbox" ${s.gcal_sync_lessons !== false ? "checked" : ""} /> Lezioni del semestre (ricorrenti con pause ed eccezioni)</label>
             <label class="checkbox-label"><input id="gcal-sync-exams" type="checkbox" ${s.gcal_sync_exams !== false ? "checked" : ""} /> Esami (Scritto / Orale con promemoria 24h e 2h)</label>
-            <label class="checkbox-label"><input id="gcal-sync-tasks" type="checkbox" ${s.gcal_sync_goals_tasks !== false ? "checked" : ""} /> Obiettivi giornalieri e settimanali su <strong>Google Tasks</strong> (visibili in Google Calendar con spunta)</label>
+            <label class="checkbox-label"><input id="gcal-sync-tasks" type="checkbox" ${s.gcal_sync_goals_tasks !== false ? "checked" : ""} /> Obiettivi giornalieri su <strong>Google Tasks</strong> (visibili in Google Calendar con spunta)</label>
             <label class="checkbox-label"><input id="gcal-bidir-tasks" type="checkbox" ${s.gcal_bidir_tasks !== false ? "checked" : ""} /> Sync <strong>bidirezionale</strong> task (spunta, titolo e scadenza da Google → Teo)</label>
             <label class="checkbox-label"><input id="gcal-import-tasks" type="checkbox" ${s.gcal_import_new_tasks !== false ? "checked" : ""} /> Importa nuovi task creati direttamente nella lista Google Tasks</label>
             <label class="checkbox-label"><input id="gcal-bidir-exams" type="checkbox" ${s.gcal_bidir_exams ? "checked" : ""} /> Aggiorna data/orario/luogo esami se spostati su Google Calendar</label>

@@ -428,8 +428,8 @@ class GoogleCalendarSyncTests(unittest.TestCase):
         self.assertTrue(res1["ok"], res1)
         # Expected calendar events: 1 recurring rule + 1 extra exception + 1 exam + 1 timed goal (default mode='timed') = 4
         self.assertEqual(res1["stats"]["events_created"], 4)
-        # Expected Google tasks: 3 goals (timed daily + untimed daily + weekly)
-        self.assertEqual(res1["stats"]["tasks_created"], 3)
+        # Expected Google tasks: 2 daily goals only (weekly goals stay inside Teo)
+        self.assertEqual(res1["stats"]["tasks_created"], 2)
 
         # Verify RRULE + EXDATE on the recurring lesson event (Mar 1 & Mar 15 valid, Mar 8 break excluded)
         with app_db.get_db() as conn:
@@ -444,11 +444,40 @@ class GoogleCalendarSyncTests(unittest.TestCase):
         self.assertIn("RRULE:FREQ=WEEKLY;COUNT=3", rule_ev["recurrence"])
         self.assertTrue(any(r.startswith("EXDATE;TZID=Europe/Rome:20270308T090000") for r in rule_ev["recurrence"]))
 
-        # Verify weekly goal due date is Sunday of its week (2027-03-07) and has [Settimana]
+        # Verify weekly goals are NOT pushed to Google Tasks (so Sundays stay clean on Google Calendar)
         tl_tasks = list(self.fake_google.tasks[tl_id].values())
-        wk_task = next(t for t in tl_tasks if "[Settimana]" in t["title"])
-        self.assertEqual(wk_task["due"], "2027-03-07T00:00:00.000Z")
-        self.assertIn(f"[teo-goal:{ids['goal_weekly_id']}]", wk_task["notes"])
+        self.assertFalse(any("[Settimana]" in t.get("title", "") for t in tl_tasks))
+        self.assertFalse(any(f"[teo-goal:{ids['goal_weekly_id']}]" in t.get("notes", "") for t in tl_tasks))
+
+        # Verify legacy previously-synced weekly goal tasks are cleaned up remotely without deleting the local weekly goal
+        self.fake_google.tasks[tl_id]["tk_legacy_weekly"] = {
+            "id": "tk_legacy_weekly",
+            "title": "[Settimana] Completare dimostrazioni De Saint-Venant",
+            "notes": f"Focus: Orale\n[teo-goal:{ids['goal_weekly_id']}]",
+            "due": "2027-03-07T00:00:00.000Z",
+            "status": "needsAction",
+            "updated": "2027-03-01T10:00:00Z",
+        }
+        with app_db.get_db() as conn:
+            gsync._upsert_link(
+                conn,
+                link_id=f"goal:{ids['goal_weekly_id']}:task",
+                entity_type="goal",
+                entity_id=ids["goal_weekly_id"],
+                target_kind="task",
+                google_container_id=tl_id,
+                google_item_id="tk_legacy_weekly",
+                last_pushed_hash="legacy",
+                last_remote_updated="2027-03-01T10:00:00Z",
+                status="active",
+            )
+        res_clean = gsync.sync_with_google(direction="both")
+        self.assertTrue(res_clean["ok"], res_clean)
+        self.assertEqual(res_clean["stats"]["tasks_deleted"], 1)
+        self.assertTrue(self.fake_google.tasks[tl_id]["tk_legacy_weekly"].get("deleted"))
+        with app_db.get_db() as conn:
+            wk_row = conn.execute("SELECT id FROM study_goals WHERE id = ?", (ids["goal_weekly_id"],)).fetchone()
+            self.assertIsNotNone(wk_row)
 
         # Second sync must be 100% idempotent (0 writes!)
         self.fake_google.reset_call_log()
@@ -549,7 +578,7 @@ class GoogleCalendarSyncTests(unittest.TestCase):
         res_pc = gsync.sync_with_google(direction="both")
         self.assertTrue(res_pc["ok"])
         self.assertEqual(res_pc["stats"]["events_created"], 4)
-        self.assertEqual(res_pc["stats"]["tasks_created"], 3)
+        self.assertEqual(res_pc["stats"]["tasks_created"], 2)
 
         # Dump PC DB (what goes to teo-srv / rclone fallback)
         with app_db.get_db() as conn:
@@ -566,7 +595,7 @@ class GoogleCalendarSyncTests(unittest.TestCase):
         # Verify shared target IDs & google_sync_links ARE present in dump
         self.assertTrue(dump["settings"]["gcal_calendar_id"].startswith("cal_"))
         self.assertTrue(dump["settings"]["gcal_tasklist_id"].startswith("tl_"))
-        self.assertEqual(len(dump["google_sync_links"]), 7)
+        self.assertEqual(len(dump["google_sync_links"]), 6)
 
         # Switch to a brand-new Portatile DB & separate local OAuth file
         laptop_db = self.tmp_dir / "laptop.db"
@@ -612,7 +641,7 @@ class GoogleCalendarSyncTests(unittest.TestCase):
         active_evs = [e for e in self.fake_google.events[cal_id].values() if e.get("status") != "cancelled"]
         active_tks = [t for t in self.fake_google.tasks[tl_id].values() if not t.get("deleted")]
         self.assertEqual(len(active_evs), 4)
-        self.assertEqual(len(active_tks), 3)
+        self.assertEqual(len(active_tks), 2)
 
         # Enable bidirectional exam move and move exam date/time/location on Google Calendar
         with app_db.get_db() as conn:

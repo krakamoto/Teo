@@ -1546,10 +1546,12 @@ def sync_with_google(
         # -------------------------------------------------------------------
         if direction in ("pull", "both"):
             with get_db() as conn:
-                # 1a. Pull Google Tasks updates into `study_goals`
+                # 1a. Pull Google Tasks updates into `study_goals` (daily goals only)
                 if sync_goals_tasks and bidir_tasks and tasklist_id:
                     linked_remote_task_ids: set[str] = set()
                     for gid, goal in list(goals_rows.items()):
+                        if goal.get("granularity") != "daily":
+                            continue
                         link_id = f"goal:{gid}:task"
                         link = links_by_id.get(link_id)
                         remote_task = None
@@ -2000,9 +2002,9 @@ def sync_with_google(
                         lid = f"exam:{eid}:calendar_event"
                         desired_events[lid] = ("exam", eid, _build_exam_calendar_event(ex, tz_name))
 
-                # 2c. Desired Goals -> Google Calendar time-blocks & Google Tasks
+                # 2c. Desired Goals -> Google Calendar time-blocks & Google Tasks (daily goals only)
                 for gid, goal in goals_rows.items():
-                    if sync_goals_tasks and tasklist_id:
+                    if sync_goals_tasks and tasklist_id and goal.get("granularity") == "daily":
                         tlid = f"goal:{gid}:task"
                         desired_tasks[tlid] = ("goal", gid, _build_goal_google_task(goal))
                     if calendar_id and goals_cal_mode != "off":
