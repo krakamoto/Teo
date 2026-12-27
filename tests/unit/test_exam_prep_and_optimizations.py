@@ -2383,6 +2383,147 @@ class ExamAsyncGenerationAndTimeoutTests(unittest.TestCase):
         self.assertIsNotNone(ov["exam_profile"]["cheatsheet"])
         self.assertEqual(ov["exam_profile"]["cheatsheet"]["obsidian_rel_path"], exp_res["rel_path"])
 
+    def test_cheatsheet_full_course_includes_uncompleted_lessons(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from app import db, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        vault_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(vault_tmp.cleanup)
+        vault_path = Path(vault_tmp.name)
+
+        with db.get_db() as conn:
+            db.set_setting(conn, "vault_path", str(vault_path))
+            db.set_setting(conn, "auto_save_obsidian", "true")
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, notation_md, created_at) "
+                "VALUES ('c-full', 'Scienza delle Costruzioni', 'Uni/SdC', '', '$$\\sigma = N/A$$', '2026-01-01T00:00:00Z')"
+            )
+            # 60 lessons: 1..20 completata, 21..25 in_corso, 26..60 da_fare (with #59 empty)
+            for i in range(1, 61):
+                st = "completata" if i <= 20 else ("in_corso" if i <= 25 else "da_fare")
+                pref = f"{i:03d}"
+                title = f"Argomento {pref}"
+                content = "" if i == 59 else f"## Sezione {pref}\nFormula chiave: $$F_{{{i}}} = {i} x$$"
+                conn.execute(
+                    "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, content_md, created_at, updated_at) "
+                    "VALUES (?, 'c-full', ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    (f"l-{i}", i, pref, title, st, content),
+                )
+
+            # Verify build_cheatsheet_context_digest covers #1, #30, #59 (empty), and #60
+            course = dict(conn.execute("SELECT * FROM courses WHERE id = 'c-full'").fetchone())
+            lessons = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM lessons WHERE course_id = 'c-full' ORDER BY position ASC"
+                ).fetchall()
+            ]
+            digest_res = exam_service.build_cheatsheet_context_digest(
+                conn, course, lessons, full_course=True
+            )
+            self.assertIn("[001] Argomento 001", digest_res["digest"])
+            self.assertIn("[030] Argomento 030", digest_res["digest"])
+            self.assertIn("[060] Argomento 060", digest_res["digest"])
+            self.assertEqual(digest_res["empty_lessons_count"], 1)
+            self.assertIn("appunti non ancora redatti", digest_res["digest"])
+            self.assertIn("l-1", digest_res["catalog"])
+            self.assertIn("l-60", digest_res["catalog"])
+
+        captured: list[str] = []
+
+        async def _fake_structured_json(prompt, schema, model, **kwargs):
+            captured.append(prompt)
+            return (
+                {
+                    "title": "Formulario SdC",
+                    "sections": [
+                        {
+                            "id": "sez-1",
+                            "title": "Fondamenti",
+                            "rows": [{"label": "Base", "formula_md": "$F = kx$", "note_md": "", "warning_highlight": False}],
+                            "formulas_md": "",
+                            "rule_md": "",
+                            "svg_diagram": "",
+                            "svg_caption": "",
+                            "lesson_ids": ["l-1", "l-60"],
+                        }
+                    ],
+                    "margin_notes": [
+                        {
+                            "id": "bb-1",
+                            "section_id": "sez-1",
+                            "kind": "unit",
+                            "title": "Unità",
+                            "body_md": "$(10^3)$",
+                            "source": "barebones",
+                            "source_label": "Essenziale",
+                        }
+                    ],
+                },
+                {"total_tokens": 100},
+            )
+
+        async def _run():
+            with patch.object(exam_service, "call_structured_json", side_effect=_fake_structured_json):
+                # 1. Perimeter-only generation (completed -> 20 lessons)
+                res_per = await exam_routes.api_generate_exam_cheatsheet(
+                    "c-full",
+                    exam_routes.ExamCheatsheetGenerateRequest(scope_mode="completed"),
+                )
+                self.assertFalse(res_per["cheatsheet"]["meta"]["full_course"])
+                self.assertEqual(res_per["cheatsheet"]["meta"]["allowed_count"], 20)
+                self.assertEqual(res_per["cheatsheet"]["meta"]["total_count"], 60)
+                per_prompt = captured[-1]
+                self.assertIn("ISOLAMENTO CRONOLOGICO INDEROGABILE", per_prompt)
+                self.assertIn("LEZIONI ESCLUSE", per_prompt)
+                self.assertIn("060 Argomento 060", per_prompt)
+                # l-60 is out of completed scope so must be stripped from lesson_ids
+                self.assertEqual(res_per["cheatsheet"]["sections"][0]["lesson_ids"], ["l-1"])
+
+                # 2. Add a manual margin note to confirm it is preserved across regeneration
+                exam_routes.api_add_exam_cheatsheet_note(
+                    "c-full",
+                    exam_routes.ExamCheatsheetNoteCreate(
+                        section_id="sez-1",
+                        kind="warning",
+                        title="ATTENZIONE!!!",
+                        body_md="Controlla segno $M_t$",
+                    ),
+                )
+
+                # 3. Full-course generation (include_uncompleted=True -> all 60 lessons)
+                res_full = await exam_routes.api_generate_exam_cheatsheet(
+                    "c-full",
+                    exam_routes.ExamCheatsheetGenerateRequest(
+                        scope_mode="completed",
+                        include_uncompleted=True,
+                        preserve_user_notes=True,
+                    ),
+                )
+                self.assertTrue(res_full["cheatsheet"]["meta"]["full_course"])
+                self.assertEqual(res_full["cheatsheet"]["meta"]["scope_mode"], "all")
+                self.assertEqual(res_full["cheatsheet"]["meta"]["allowed_count"], 60)
+                self.assertEqual(res_full["cheatsheet"]["meta"]["total_count"], 60)
+                full_prompt = captured[-1]
+                self.assertIn("COPERTURA COMPLETA DEL CORSO", full_prompt)
+                self.assertIn("6–12 sezioni", full_prompt)
+                self.assertNotIn("ISOLAMENTO CRONOLOGICO INDEROGABILE", full_prompt)
+                self.assertIn("[001] Argomento 001", full_prompt)
+                self.assertIn("[025] Argomento 025", full_prompt)
+                self.assertIn("[060] Argomento 060", full_prompt)
+                self.assertEqual(res_full["cheatsheet"]["sections"][0]["lesson_ids"], ["l-1", "l-60"])
+                note_titles = [n["title"] for n in res_full["cheatsheet"]["margin_notes"]]
+                self.assertIn("ATTENZIONE!!!", note_titles)
+
+                # 4. Obsidian export includes full-course coverage line
+                exp = exam_routes.api_export_exam_cheatsheet_obsidian("c-full")
+                md_text = (vault_path / exp["rel_path"]).read_text(encoding="utf-8")
+                self.assertIn("Corso completo (60/60 lezioni, incluse non completate)", md_text)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

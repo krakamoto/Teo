@@ -332,6 +332,22 @@ function updateActiveJobMetaDom(key, job) {
   if (!bar) return;
   for (const item of bar.querySelectorAll(".active-job-item")) {
     if (item.dataset.job === key) {
+      item.classList.toggle("is-queued", Boolean(job.queued));
+      const lead = item.querySelector(".active-job-lead");
+      if (lead) {
+        const wantQueued = Boolean(job.queued);
+        if (wantQueued && !lead.classList.contains("active-job-queue-icon")) {
+          const ic = document.createElement("span");
+          ic.className = "active-job-lead active-job-queue-icon";
+          ic.setAttribute("aria-hidden", "true");
+          ic.textContent = "⏳";
+          lead.replaceWith(ic);
+        } else if (!wantQueued && !lead.classList.contains("spinner")) {
+          const sp = document.createElement("span");
+          sp.className = "active-job-lead spinner";
+          lead.replaceWith(sp);
+        }
+      }
       const metaEl = item.querySelector(".active-job-meta");
       if (metaEl) metaEl.textContent = formatJobMetaText(job);
       break;
@@ -365,11 +381,12 @@ function ensureActiveJobsTicker() {
   }, 1000);
 }
 
-function setJobProgress(key, { detail, statusHtml } = {}) {
+function setJobProgress(key, { detail, statusHtml, queued } = {}) {
   const job = state.activeJobs.get(key);
   if (!job) return;
   if (detail !== undefined) job.detail = detail;
   if (statusHtml !== undefined) job.statusHtml = statusHtml;
+  if (queued !== undefined) job.queued = Boolean(queued);
   updateActiveJobMetaDom(key, job);
 }
 
@@ -381,6 +398,9 @@ function startJob(key, label, options = {}) {
     startedAt: Date.now(),
     detail: "",
     statusHtml: "",
+    courseId: options.courseId || "",
+    lessonPosition: options.lessonPosition ?? null,
+    queued: Boolean(options.queued),
     onTick: typeof options.onTick === "function" ? options.onTick : null,
     onCancel: typeof options.onCancel === "function" ? options.onCancel : null,
   });
@@ -424,8 +444,8 @@ function renderActiveJobsPill() {
   }
   const items = Array.from(state.activeJobs.entries()).map(
     ([key, job]) => `
-      <div class="active-job-item" data-job="${escapeHtml(key)}">
-        <span class="spinner"></span>
+      <div class="active-job-item${job.queued ? " is-queued" : ""}" data-job="${escapeHtml(key)}">
+        ${job.queued ? '<span class="active-job-lead active-job-queue-icon" aria-hidden="true">⏳</span>' : '<span class="active-job-lead spinner"></span>'}
         <div class="active-job-text">
           <div class="active-job-label">${escapeHtml(job.label)}</div>
           <div class="active-job-meta">${escapeHtml(formatJobMetaText(job))}</div>
@@ -2169,7 +2189,11 @@ async function runSequentialQueue(cfg) {
                 }
                 if (!gotDelta) {
                   queueState.phaseLabel =
-                    ev.phase === "queued"
+                    ev.phase === "course_queued"
+                      ? ev.queue_position
+                        ? `In coda corso (#${ev.queue_position})`
+                        : "In coda corso"
+                      : ev.phase === "queued"
                       ? "In coda"
                       : ev.phase === "thinking"
                       ? "Ragionamento"
@@ -2874,8 +2898,15 @@ async function generateTheory() {
     state.lastTheoryBackup = { lessonId: lid, contentMd: prevContent };
   }
 
+  const hasSameCourseJob = Array.from(state.activeJobs.entries()).some(
+    ([k, j]) => (k.startsWith("theory:") && j.courseId === c.id) || k === `seq-queue:${c.id}`
+  );
+  const pref = l.number_prefix || String(l.position || "").padStart(3, "0");
+
   const startedAt = Date.now();
-  let phase = "starting";
+  let phase = hasSameCourseJob ? "course_queued" : "starting";
+  let queuePosition = 0;
+  let queueActiveLesson = "";
   let customStatus = "";
   let thinkingTokens = 0;
   let acc = "";
@@ -2888,10 +2919,22 @@ async function generateTheory() {
     let labelHtml = `Avvio generazione con <strong>${escapeHtml(model)}</strong>...`;
     let detailParts = [];
     const metaParts = [];
+    let isQueued = false;
 
-    if (phase === "queued") {
-      labelHtml = "In coda (altre generazioni AI attive)...";
-      detailParts.push("In coda");
+    if (phase === "course_queued") {
+      isQueued = true;
+      const posHtml = queuePosition > 0 ? ` (<strong>#${queuePosition}</strong>)` : "";
+      if (queueActiveLesson) {
+        labelHtml = `In coda nel corso${posHtml} — in attesa di <strong>${escapeHtml(queueActiveLesson)}</strong>...`;
+      } else {
+        labelHtml = `In coda nel corso${posHtml} — in attesa della lezione precedente...`;
+      }
+      detailParts.push(`In coda corso${queuePosition > 0 ? ` #${queuePosition}` : ""}`);
+    } else if (phase === "queued") {
+      isQueued = true;
+      const posTxt = queuePosition > 0 ? ` #${queuePosition}` : "";
+      labelHtml = `In coda (altre generazioni AI attive${posTxt})...`;
+      detailParts.push(`In coda${posTxt}`);
     } else if (phase === "starting") {
       if (customStatus) {
         labelHtml = escapeHtml(customStatus);
@@ -2935,8 +2978,11 @@ async function generateTheory() {
 
     metaParts.push(elapsed);
     const metaText = metaParts.join(" · ");
-    const statusHtml = `<span class="spinner"></span> <span>${labelHtml}</span><span class="progress-meta">${escapeHtml(metaText)}</span>`;
-    return { statusHtml, detail: detailParts.join(" · ") };
+    const leadHtml = isQueued
+      ? '<span class="active-job-queue-icon" aria-hidden="true">⏳</span>'
+      : '<span class="spinner"></span>';
+    const statusHtml = `${leadHtml} <span>${labelHtml}</span><span class="progress-meta">${escapeHtml(metaText)}</span>`;
+    return { statusHtml, detail: detailParts.join(" · "), queued: isQueued };
   };
 
   const renderTheoryProgress = () => {
@@ -2951,14 +2997,21 @@ async function generateTheory() {
     }
   };
 
-  const controller = startJob(jobKey, `Teoria: ${l.title.slice(0, 28)}`, {
+  const controller = startJob(jobKey, `Teoria ${pref}: ${l.title.slice(0, 24)}`, {
     onTick: renderTheoryProgress,
+    courseId: c.id,
+    lessonPosition: l.position,
+    queued: hasSameCourseJob,
   });
   const genBtn = $("btn-generate-theory");
   setButtonLoading(genBtn, true, "Generazione...");
   const banner = $("theory-status-banner");
   renderTheoryProgress();
-  toast("Generazione teoria avviata — puoi continuare a usare l'app");
+  toast(
+    hasSameCourseJob
+      ? `In coda nel corso: "${l.title}" partirà in ordine cronologico al termine delle lezioni precedenti`
+      : "Generazione teoria avviata — puoi continuare a usare l'app"
+  );
 
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid)) return;
@@ -2977,7 +3030,12 @@ async function generateTheory() {
         onEvent(ev) {
           if (ev.type === "status") {
             const msg = String(ev.message || "");
-            if (gotDelta || msg.toLowerCase().includes("svg")) {
+            if (phase === "course_queued" || phase === "queued") {
+              phase = "starting";
+              queuePosition = 0;
+              queueActiveLesson = "";
+              customStatus = msg;
+            } else if (gotDelta || msg.toLowerCase().includes("svg")) {
               phase = "repair_svg";
               customStatus = msg;
             } else if (phase === "starting") {
@@ -2989,7 +3047,19 @@ async function generateTheory() {
               thinkingTokens = Number(ev.thinking_tokens);
             }
             if (!gotDelta && phase !== "repair_svg") {
-              phase = ev.phase || phase;
+              if (ev.phase === "course_queued") {
+                phase = "course_queued";
+                queuePosition = Number(ev.queue_position || 0);
+                queueActiveLesson = String(ev.active_lesson_label || "");
+              } else if (ev.phase === "queued") {
+                phase = "queued";
+                queuePosition = Number(ev.queue_position || 0);
+                queueActiveLesson = "";
+              } else {
+                queuePosition = 0;
+                queueActiveLesson = "";
+                phase = ev.phase || phase;
+              }
             }
             renderTheoryProgress();
           } else if (ev.type === "delta") {
@@ -3010,6 +3080,20 @@ async function generateTheory() {
             throw new Error(ev.message);
           } else if (ev.type === "done") {
             renderer.cancel();
+            if (ev.lesson) {
+              const cached = state.lessonsByCourseCache.get(c.id);
+              if (Array.isArray(cached)) {
+                const pos = cached.findIndex((x) => x.id === lid);
+                if (pos !== -1) cached[pos] = ev.lesson;
+              }
+              if (state.currentCourse?.id === c.id && Array.isArray(state.lessons)) {
+                const pos = state.lessons.findIndex((x) => x.id === lid);
+                if (pos !== -1) state.lessons[pos] = ev.lesson;
+                if ($("view-course")?.classList.contains("active")) {
+                  renderCourseHome();
+                }
+              }
+            }
             if (isCurrentLesson(lid)) {
               state.currentLessonDetail.lesson = ev.lesson;
               state.currentLessonDetail.missing_attachments = Array.isArray(ev.missing_attachments)

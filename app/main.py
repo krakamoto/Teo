@@ -37,6 +37,7 @@ from . import (
     sync_client,
     sync_fallback,
     sync_routes,
+    theory_queue,
     usage,
     vault_maintenance,
     vault_routes,
@@ -399,15 +400,17 @@ def _sse(payload: dict[str, Any]) -> str:
 
 
 def _sse_progress(ev: dict[str, Any]) -> str:
-    return _sse(
-        {
-            "type": "progress",
-            "phase": ev.get("phase") or "thinking",
-            "elapsed_seconds": float(ev.get("elapsed_seconds") or 0.0),
-            "chars": int(ev.get("chars") or 0),
-            "thinking_tokens": int(ev.get("thinking_tokens") or 0),
-        }
-    )
+    payload: dict[str, Any] = {
+        "type": "progress",
+        "phase": ev.get("phase") or "thinking",
+        "elapsed_seconds": float(ev.get("elapsed_seconds") or 0.0),
+        "chars": int(ev.get("chars") or 0),
+        "thinking_tokens": int(ev.get("thinking_tokens") or 0),
+    }
+    for opt_key in ("queue_position", "queue_total", "active_lesson_id", "active_lesson_label"):
+        if opt_key in ev and ev[opt_key] is not None:
+            payload[opt_key] = ev[opt_key]
+    return _sse(payload)
 
 
 def _sse_response(gen) -> StreamingResponse:
@@ -2370,6 +2373,26 @@ async def api_repair_lesson_svgs(lesson_id: str, payload: RepairSvgsRequest):
 
 @app.post("/api/lessons/{lesson_id}/generate")
 async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequest):
+    def _lookup_lesson_meta() -> dict[str, Any]:
+        with get_db() as conn:
+            lesson = _get_lesson_or_404(conn, lesson_id)
+            _get_course_or_404(conn, lesson["course_id"])
+            pref = (lesson.get("number_prefix") or "").strip()
+            if not pref and lesson.get("position") is not None:
+                pref = f"{int(lesson['position']):03d}"
+            label = f"{pref} {lesson['title']}".strip()
+            return {
+                "id": lesson["id"],
+                "course_id": lesson["course_id"],
+                "position": lesson["position"],
+                "number_prefix": lesson.get("number_prefix") or "",
+                "title": lesson["title"],
+                "created_at": lesson.get("created_at") or "",
+                "label": label,
+            }
+
+    lesson_meta = await asyncio.to_thread(_lookup_lesson_meta)
+
     def _prepare():
         with get_db() as conn:
             lesson = _get_lesson_or_404(conn, lesson_id)
@@ -2440,39 +2463,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
             clean_existing_md,
         )
 
-    (
-        lesson,
-        course,
-        prior,
-        recent_prior,
-        upcoming,
-        sources_text,
-        course_notation,
-        model,
-        expansion_level,
-        auto_save,
-        root,
-        existing_missing_svgs,
-        clean_existing_md,
-    ) = await asyncio.to_thread(_prepare)
-
-    prompt = prompts.build_theory_prompt(
-        course_name=course["name"],
-        lesson_title=lesson["title"],
-        lesson_number=lesson.get("number_prefix") or "",
-        prior_lessons=prior,
-        sources_text=sources_text,
-        existing_md=clean_existing_md,
-        user_instructions=payload.instructions,
-        mode=payload.mode,
-        course_notation=course_notation,
-        expansion_level=expansion_level,
-        missing_svgs=existing_missing_svgs,
-        recent_prior_outlines=recent_prior,
-        upcoming_lessons=upcoming,
-    )
-
-    def _save_result(new_md: str):
+    def _save_result(new_md: str, course: dict[str, Any], root: Path, auto_save: bool):
         _, body_clean = obsidian.parse_frontmatter(new_md)
         body_clean, delta_text = notation.extract_notation_delta(body_clean)
         body_clean, saved_attachments = obsidian.extract_and_save_vault_attachments(
@@ -2544,9 +2535,73 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
         return body_clean, obs_res, updated, saved_attachments, notation_update
 
     async def event_stream():
-        exp_label = prompts.THEORY_EXPANSION_LEVELS[expansion_level]["label"]
-        yield _sse({"type": "status", "message": f"Generazione con {model} (espansione: {exp_label})..."})
+        queue = theory_queue.get_course_theory_queue()
+        course_id = lesson_meta["course_id"]
+        token: int | None = None
         try:
+            token = queue.try_acquire_now(course_id, lesson_meta)
+            if token is None:
+                seq_id, slot_fut = queue.enqueue(course_id, lesson_meta)
+                queued_at = time.monotonic()
+                try:
+                    while not slot_fut.done():
+                        st = queue.waiter_status(course_id, seq_id)
+                        active_l = st.get("active_lesson") or {}
+                        yield _sse_progress(
+                            {
+                                "phase": "course_queued",
+                                "elapsed_seconds": round(max(0.0, time.monotonic() - queued_at), 1),
+                                "chars": 0,
+                                "thinking_tokens": 0,
+                                "queue_position": st["queue_position"],
+                                "queue_total": st["queue_total"],
+                                "active_lesson_id": active_l.get("id") or "",
+                                "active_lesson_label": active_l.get("label") or "",
+                            }
+                        )
+                        await asyncio.wait({slot_fut}, timeout=2.0)
+                    if slot_fut.cancelled():
+                        raise asyncio.CancelledError()
+                    token = slot_fut.result()
+                except BaseException:
+                    if token is None:
+                        queue.cancel_waiter(course_id, slot_fut)
+                    raise
+
+            (
+                lesson,
+                course,
+                prior,
+                recent_prior,
+                upcoming,
+                sources_text,
+                course_notation,
+                model,
+                expansion_level,
+                auto_save,
+                root,
+                existing_missing_svgs,
+                clean_existing_md,
+            ) = await asyncio.to_thread(_prepare)
+
+            prompt = prompts.build_theory_prompt(
+                course_name=course["name"],
+                lesson_title=lesson["title"],
+                lesson_number=lesson.get("number_prefix") or "",
+                prior_lessons=prior,
+                sources_text=sources_text,
+                existing_md=clean_existing_md,
+                user_instructions=payload.instructions,
+                mode=payload.mode,
+                course_notation=course_notation,
+                expansion_level=expansion_level,
+                missing_svgs=existing_missing_svgs,
+                recent_prior_outlines=recent_prior,
+                upcoming_lessons=upcoming,
+            )
+
+            exp_label = prompts.THEORY_EXPANSION_LEVELS[expansion_level]["label"]
+            yield _sse({"type": "status", "message": f"Generazione con {model} (espansione: {exp_label})..."})
             async for ev in agy_client.stream_prompt(prompt, model=model, purpose="teoria"):
                 if ev["type"] in ("progress", "heartbeat"):
                     yield _sse_progress(ev)
@@ -2561,7 +2616,7 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                         yield _sse({"type": "error", "message": "Risposta vuota dal modello; la nota non è stata modificata."})
                         return
                     body_clean, obs_res, updated, saved_attachments, notation_update = await asyncio.to_thread(
-                        _save_result, raw_resp
+                        _save_result, raw_resp, course, root, auto_save
                     )
                     sync_client.schedule_push()
                     missing_svgs = await asyncio.to_thread(
@@ -2609,6 +2664,9 @@ async def api_generate_lesson_theory(lesson_id: str, payload: GenerateTheoryRequ
                     )
         except Exception as exc:
             yield _sse({"type": "error", "message": str(exc)})
+        finally:
+            if token is not None:
+                queue.release(course_id, token)
 
     return _sse_response(event_stream())
 

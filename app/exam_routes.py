@@ -94,6 +94,7 @@ class ExamPlaybookGenerateRequest(BaseModel):
 
 class ExamCheatsheetGenerateRequest(BaseModel):
     scope_mode: str = "completed"
+    include_uncompleted: bool = False
     range_end_position: int | None = None
     manual_lesson_ids: list[str] = Field(default_factory=list)
     preserve_user_notes: bool = True
@@ -2244,13 +2245,16 @@ def api_export_exam_playbook_obsidian(course_id: str):
 
 @router.post("/api/courses/{course_id}/exam/cheatsheet/generate")
 async def api_generate_exam_cheatsheet(course_id: str, payload: ExamCheatsheetGenerateRequest):
+    eff_scope_mode = "all" if (payload.include_uncompleted or payload.scope_mode == "all") else payload.scope_mode
+    full_course = eff_scope_mode == "all"
+
     def _prepare():
         with get_db() as conn:
             course = _get_course_or_404(conn, course_id)
             all_lessons = _load_course_lessons(conn, course_id)
             allowed, excluded, _ = exam_service.resolve_course_scope(
                 all_lessons,
-                scope_mode=payload.scope_mode,
+                scope_mode=eff_scope_mode,
                 range_end_position=payload.range_end_position,
                 manual_lesson_ids=payload.manual_lesson_ids,
             )
@@ -2258,21 +2262,17 @@ async def api_generate_exam_cheatsheet(course_id: str, payload: ExamCheatsheetGe
                 raise HTTPException(status_code=400, detail="Nessuna lezione nel perimetro selezionato.")
             allowed_ids = {str(l["id"]) for l in allowed}
             ep = exam_service.get_course_exam_profile(conn, course_id)
-            ctx = exam_service.build_course_context_bundle(
-                conn, course, allowed, prioritize_weak=True
-            )
-            catalog = "\n".join(
-                f"- ID: `{l['id']}` — {(l.get('number_prefix') or '').strip()} {l['title']}".strip()
-                for l in allowed
+            ctx = exam_service.build_cheatsheet_context_digest(
+                conn, course, allowed, full_course=full_course
             )
             excluded_titles = [
                 f"{(l.get('number_prefix') or '').strip()} {l['title']}".strip()
                 for l in excluded
             ]
             model = _resolve_exam_model(conn, payload.model)
-            return course, allowed_ids, excluded_titles, catalog, ctx, ep, model
+            return course, allowed_ids, len(all_lessons), excluded_titles, ctx, ep, model
 
-    course, allowed_ids, excluded_titles, catalog, ctx, ep, model = await asyncio.to_thread(_prepare)
+    course, allowed_ids, total_count, excluded_titles, ctx, ep, model = await asyncio.to_thread(_prepare)
     eff_dur = payload.duration_minutes or ep.get("default_written_duration_minutes") or ep.get("suggested_duration_minutes")
     eff_prefs = exam_prompts.normalize_strategy_prefs(
         payload.strategy_prefs if payload.strategy_prefs else ep.get("default_strategy_prefs")
@@ -2281,23 +2281,26 @@ async def api_generate_exam_cheatsheet(course_id: str, payload: ExamCheatsheetGe
 
     prompt = exam_prompts.build_exam_cheatsheet_prompt(
         course_name=course["name"],
-        lessons_digest=ctx["allowed_context"],
-        allowed_lesson_catalog=catalog,
+        lessons_digest=ctx["digest"],
+        allowed_lesson_catalog=ctx["catalog"],
         excluded_lesson_titles=excluded_titles,
         course_notation=ctx["filtered_notation"],
         exam_profile_text=exam_service.format_exam_profile_digest(ep.get("profile")),
         duration_minutes=eff_dur,
         strategy_prefs=eff_prefs,
         custom_notes=eff_notes,
+        full_course=full_course,
     )
+    gen_timeout = 540.0 if (full_course or len(allowed_ids) > 40) else 420.0
+    gen_stall = 240.0 if (full_course or len(allowed_ids) > 40) else 210.0
     try:
         raw_cs, usage = await exam_service.call_structured_json(
             prompt=prompt,
             schema=exam_prompts.EXAM_CHEATSHEET_SCHEMA,
             model=model,
             purpose="esame_cheatsheet",
-            timeout=420.0,
-            stall_timeout=210.0,
+            timeout=gen_timeout,
+            stall_timeout=gen_stall,
         )
     except Exception as exc:
         logger.exception("Errore generazione Cheatsheet corso %s", course_id)
@@ -2328,8 +2331,10 @@ async def api_generate_exam_cheatsheet(course_id: str, payload: ExamCheatsheetGe
                     ]
                     clean_cs["margin_notes"] = new_barebones + preserved
             clean_cs["meta"] = {
-                "scope_mode": payload.scope_mode,
+                "scope_mode": eff_scope_mode,
+                "full_course": full_course,
                 "allowed_count": len(allowed_ids),
+                "total_count": total_count,
                 "duration_minutes": eff_dur,
                 "strategy_prefs": eff_prefs,
                 "custom_notes": eff_notes,

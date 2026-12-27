@@ -42,6 +42,7 @@
     genTwoPhase: true,
     defaultsHydratedForCourse: null,
     cheatsheetViewMode: "notes", // "barebones" | "notes"
+    cheatsheetScope: "perimeter", // "perimeter" | "all"
     cheatsheetShowSuggestions: false,
     cockpitAdvancedOpen: false,
     playbookDurationMin: "",
@@ -586,6 +587,10 @@
             examState.genTimerMin = String(defDur);
           }
         }
+        examState.cheatsheetScope =
+          ep.cheatsheet?.meta?.full_course || ep.cheatsheet?.meta?.scope_mode === "all"
+            ? "all"
+            : "perimeter";
       }
 
       const cntBadge = document.getElementById("course-tab-exam-count");
@@ -1781,6 +1786,31 @@
     const strugglesCnt = Number(ov.struggles_count || 0);
     const showNotes = examState.cheatsheetViewMode !== "barebones";
     const sugCountBadge = pendingSugs.length > 0 ? pendingSugs.length : strugglesCnt;
+    const csIsFull = examState.cheatsheetScope === "all";
+    const csEffectiveCount = csIsFull ? totalCount : allowedCount;
+    const csMetaFull = Boolean(cs?.meta?.full_course || cs?.meta?.scope_mode === "all");
+    const csHasSections = Boolean(cs && sections.length > 0);
+    const csScopeMismatch = csHasSections && csMetaFull !== csIsFull;
+    const csMetaAllowed = Number(cs?.meta?.allowed_count || (csMetaFull ? totalCount : allowedCount));
+    const csMetaTotal = Number(cs?.meta?.total_count || totalCount);
+    const csPaperScopeLabel = csHasSections
+      ? csMetaFull
+        ? `CORSO COMPLETO (${csMetaAllowed}/${csMetaTotal} LEZIONI)`
+        : `${csMetaAllowed}/${csMetaTotal} LEZIONI`
+      : csIsFull
+      ? `CORSO COMPLETO (${totalCount}/${totalCount} LEZIONI)`
+      : `${allowedCount}/${totalCount} LEZIONI`;
+    const csGenBtnLabel = !csHasSections
+      ? csIsFull
+        ? "✦ Genera Completo"
+        : "✦ Genera Barebones"
+      : csScopeMismatch
+      ? csIsFull
+        ? "✦ Rigenera Completo"
+        : "Rigenera su Perimetro"
+      : csIsFull
+      ? "Rigenera Completo"
+      : "Rigenera Barebones";
 
     // Build obsidian:// link for cheatsheet note if saved
     const csObsPath = cs?.obsidian_rel_path || "";
@@ -1837,10 +1867,11 @@
       paperInnerHtml = `
         <div class="exam-c2-empty">
           <h3>Nessuna Cheatsheet Barebones ancora</h3>
-          <p>Parti da uno scheletro essenziale (solo formule, tabelle compatte e schemi SVG — zero prosa) basato sulle <strong>${allowedCount}/${totalCount}</strong> lezioni nel perimetro. Aggiungerai note <strong>ATTENZIONE!!!</strong> solo dove incontri difficoltà negli esercizi.</p>
+          <p>Parti da uno scheletro essenziale (solo formule, tabelle compatte e schemi SVG — zero prosa) dal <strong>perimetro studiato (${allowedCount}/${totalCount})</strong> oppure includi <strong>tutto il corso (${totalCount}/${totalCount} lezioni</strong>, anche quelle non ancora fatte). Aggiungerai note <strong>ATTENZIONE!!!</strong> dove incontri difficoltà negli esercizi.</p>
           <div class="row-gap wrap" style="justify-content:center;">
-            <button type="button" id="btn-cs-generate-empty" class="btn btn-primary btn-sm" ${allowedCount === 0 ? "disabled" : ""}>✦ Genera Cheatsheet Barebones</button>
-            <button type="button" id="btn-cs-add-note-empty" class="btn btn-secondary btn-sm">+ Aggiungi prima nota manuale</button>
+            <button type="button" id="btn-cs-generate-empty" class="btn ${!csIsFull ? "btn-primary" : "btn-secondary"} btn-sm" ${allowedCount === 0 ? "disabled" : ""}>✦ Genera da Perimetro (${allowedCount}/${totalCount})</button>
+            <button type="button" id="btn-cs-generate-full-empty" class="btn ${csIsFull || allowedCount === 0 ? "btn-primary" : "btn-secondary"} btn-sm" ${totalCount === 0 ? "disabled" : ""}>✦ Genera Corso Completo (${totalCount}/${totalCount})</button>
+            <button type="button" id="btn-cs-add-note-empty" class="btn btn-ghost btn-sm">+ Prima nota manuale</button>
           </div>
         </div>
       `;
@@ -2077,8 +2108,11 @@
             <button type="button" class="${!showNotes ? "active" : ""}" data-cs-mode="barebones">Barebones</button>
             <button type="button" class="${showNotes ? "active" : ""}" data-cs-mode="notes">+ Mie note (${marginNotes.length})</button>
           </div>
-          <span class="badge badge-accent">Perimetro: ${allowedCount}/${totalCount} lezioni</span>
-          <button type="button" id="btn-cs-generate" class="btn btn-secondary btn-xs" ${allowedCount === 0 ? "disabled" : ""}>${cs ? "Rigenera Barebones" : "✦ Genera Barebones"}</button>
+          <div class="exam-c2-seg is-scope" role="group" aria-label="Copertura Cheatsheet">
+            <button type="button" class="${!csIsFull ? "active" : ""}" data-cs-scope="perimeter" title="Usa solo le lezioni nel perimetro studiato">Perimetro (${allowedCount}/${totalCount})</button>
+            <button type="button" class="${csIsFull ? "active" : ""}" data-cs-scope="all" title="Include tutto il corso, anche le lezioni non ancora fatte">Corso completo (${totalCount}/${totalCount})</button>
+          </div>
+          <button type="button" id="btn-cs-generate" class="btn ${csScopeMismatch ? "btn-primary" : "btn-secondary"} btn-xs" ${csEffectiveCount === 0 ? "disabled" : ""}>${csGenBtnLabel}</button>
           <button type="button" id="btn-cs-add-note" class="btn btn-ghost btn-xs">+ Nota</button>
         </div>
         <div class="exam-c2-tb-right">
@@ -2096,7 +2130,7 @@
       <article id="exam-c2-paper" class="exam-c2-paper">
         <header class="exam-c2-paper-head">
           <h2>${escapeHtml(cs?.title || `Formulario Operativo — ${examState.course?.name || ""}`)}</h2>
-          <span class="exam-c2-paper-meta">FOGLIO A4 · ${allowedCount}/${totalCount} LEZIONI${csObsPath ? " · OBSIDIAN" : ""}</span>
+          <span class="exam-c2-paper-meta">FOGLIO A4 · ${csPaperScopeLabel}${csObsPath ? " · OBSIDIAN" : ""}</span>
         </header>
         ${paperInnerHtml}
       </article>
@@ -2160,20 +2194,28 @@
     `;
   }
 
-  async function _generateCheatsheetBarebones(triggerBtn) {
+  async function _generateCheatsheetBarebones(triggerBtn, overrideScope = null) {
     const cid = examState.courseId;
     if (!cid) return;
+    if (overrideScope === "all" || overrideScope === "perimeter") {
+      examState.cheatsheetScope = overrideScope;
+    }
+    const useFull = examState.cheatsheetScope === "all";
     const jobKey = `exam-cs:${cid}`;
-    const controller = startJob(jobKey, "Generazione Cheatsheet Barebones...");
+    const controller = startJob(
+      jobKey,
+      useFull ? "Generazione Cheatsheet Completa..." : "Generazione Cheatsheet Barebones..."
+    );
     if (triggerBtn) setButtonLoading(triggerBtn, true, "Generazione...");
     try {
       const res = await api(`/api/courses/${encodeURIComponent(cid)}/exam/cheatsheet/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          scope_mode: examState.scopeMode,
-          range_end_position: examState.scopeMode === "range" ? examState.rangeEndPos : null,
-          manual_lesson_ids: examState.scopeMode === "manual" ? Array.from(examState.manualLessonIds) : [],
+          scope_mode: useFull ? "all" : examState.scopeMode,
+          include_uncompleted: useFull,
+          range_end_position: !useFull && examState.scopeMode === "range" ? examState.rangeEndPos : null,
+          manual_lesson_ids: !useFull && examState.scopeMode === "manual" ? Array.from(examState.manualLessonIds) : [],
           preserve_user_notes: true,
           duration_minutes: Number(examState.playbookDurationMin) || null,
           strategy_prefs: Array.from(examState.playbookPrefs),
@@ -2183,7 +2225,7 @@
         signal: controller.signal,
       });
       examState.overview.exam_profile = res.exam_profile;
-      toast("Cheatsheet Barebones pronta!");
+      toast(useFull ? "Cheatsheet completa pronta!" : "Cheatsheet Barebones pronta!");
       renderWorkspace();
     } catch (err) {
       if (err.name !== "AbortError") toast(err.message, "err");
@@ -2201,11 +2243,19 @@
         renderWorkspace();
       };
     });
+    container.querySelectorAll("[data-cs-scope]").forEach((btn) => {
+      btn.onclick = () => {
+        examState.cheatsheetScope = btn.dataset.csScope === "all" ? "all" : "perimeter";
+        renderWorkspace();
+      };
+    });
 
     const genCsBtn = document.getElementById("btn-cs-generate");
     if (genCsBtn) genCsBtn.onclick = () => _generateCheatsheetBarebones(genCsBtn);
     const genCsEmptyBtn = document.getElementById("btn-cs-generate-empty");
-    if (genCsEmptyBtn) genCsEmptyBtn.onclick = () => _generateCheatsheetBarebones(genCsEmptyBtn);
+    if (genCsEmptyBtn) genCsEmptyBtn.onclick = () => _generateCheatsheetBarebones(genCsEmptyBtn, "perimeter");
+    const genCsFullEmptyBtn = document.getElementById("btn-cs-generate-full-empty");
+    if (genCsFullEmptyBtn) genCsFullEmptyBtn.onclick = () => _generateCheatsheetBarebones(genCsFullEmptyBtn, "all");
 
     const addNoteBtn = document.getElementById("btn-cs-add-note");
     if (addNoteBtn) addNoteBtn.onclick = () => _openCheatsheetNoteModal("");
@@ -2263,13 +2313,14 @@
         const controller = startJob(jobKey, "Analisi errori per Cheatsheet...");
         setButtonLoading(runSugBtn, true, "Analisi...");
         try {
+          const useFull = examState.cheatsheetScope === "all";
           const res = await api(`/api/courses/${encodeURIComponent(cid)}/exam/cheatsheet/suggest`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              scope_mode: examState.scopeMode,
-              range_end_position: examState.scopeMode === "range" ? examState.rangeEndPos : null,
-              manual_lesson_ids: examState.scopeMode === "manual" ? Array.from(examState.manualLessonIds) : [],
+              scope_mode: useFull ? "all" : examState.scopeMode,
+              range_end_position: !useFull && examState.scopeMode === "range" ? examState.rangeEndPos : null,
+              manual_lesson_ids: !useFull && examState.scopeMode === "manual" ? Array.from(examState.manualLessonIds) : [],
               model: document.getElementById("exam-model-select")?.value || getSavedModel("exam_model"),
             }),
             signal: controller.signal,
@@ -3432,7 +3483,7 @@
       <div class="exam-s-mini-paper">
         <div class="exam-s-mini-paper-head">
           <strong>${escapeHtml(cs.title || "Formulario Rapido")}</strong>
-          <span>CARTA A4</span>
+          <span>${cs?.meta?.full_course || cs?.meta?.scope_mode === "all" ? "CARTA A4 · COMPLETO" : "CARTA A4"}</span>
         </div>
         ${secHtml}
         ${notesHtml ? `<div class="exam-s-mini-notes">${notesHtml}</div>` : ""}

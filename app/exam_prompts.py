@@ -1318,6 +1318,7 @@ def build_exam_cheatsheet_prompt(
     duration_minutes: int | None = None,
     strategy_prefs: list[str] | None = None,
     custom_notes: str = "",
+    full_course: bool = False,
 ) -> str:
     notation_block = (
         f"\n### NOTAZIONE UFFICIALE DEL CORSO\n{course_notation.strip()}\n"
@@ -1329,11 +1330,6 @@ def build_exam_cheatsheet_prompt(
         if exam_profile_text.strip()
         else ""
     )
-    excluded_text = (
-        "\n".join(f"- {t}" for t in excluded_lesson_titles)
-        if excluded_lesson_titles
-        else "- (Nessuna lezione esclusa.)"
-    )
     constraints = format_strategy_constraints(strategy_prefs, custom_notes)
     constraints_block = (
         f"\n### VINCOLI OPERATIVI\n{constraints}\n" if constraints else ""
@@ -1343,6 +1339,36 @@ def build_exam_cheatsheet_prompt(
         if duration_minutes and duration_minutes > 0
         else ""
     )
+
+    if full_course:
+        scope_block = f"""### COPERTURA COMPLETA DEL CORSO (INCLUSE LEZIONI NON ANCORA FATTE)
+- Questa Cheatsheet deve coprire **l'intero programma del corso**, includendo sia le lezioni già completate sia quelle non ancora studiate (`da_fare` / `in_corso`), senza omettere moduli di fine corso.
+- Se alcune lezioni non ancora fatte non hanno ancora appunti redatti, inserisci le formule canoniche d'esame coerenti con la notazione ufficiale e il profilo appelli del corso.
+{dur_line}
+{constraints_block}"""
+        sections_rule = (
+            "- Organizza il foglio in **6–12 sezioni** (o tutte le macro-sezioni operative necessarie per coprire l'intero programma d'esame senza omissioni), ordinate logicamente dai fondamenti fino ai moduli avanzati/finali."
+        )
+        catalog_heading = "### CATALOGO COMPLETO LEZIONI DEL CORSO (usa solo questi ID in `lesson_ids`)"
+        content_heading = "### CONTENUTO DELLE LEZIONI DEL CORSO"
+    else:
+        excluded_text = (
+            "\n".join(f"- {t}" for t in excluded_lesson_titles)
+            if excluded_lesson_titles
+            else "- (Nessuna lezione esclusa.)"
+        )
+        scope_block = f"""### ISOLAMENTO CRONOLOGICO INDEROGABILE
+- Includi **ESCLUSIVAMENTE** formule, teoremi e metodi presenti nelle **LEZIONI AUTORIZZATE**.
+- **VIETATO** citare o anticipare argomenti delle **LEZIONI ESCLUSE**.
+{dur_line}
+{constraints_block}
+### LEZIONI ESCLUSE (DIVIETO ASSOLUTO)
+{excluded_text}"""
+        sections_rule = (
+            "- Organizza il foglio in **3–6 sezioni** ordinate logicamente (dai concetti base alle verifiche finali)."
+        )
+        catalog_heading = "### CATALOGO LEZIONI AUTORIZZATE (usa solo questi ID in `lesson_ids`)"
+        content_heading = "### CONTENUTO DELLE LEZIONI AUTORIZZATE"
 
     return f"""Sei un assistente universitario esperto di formulari operativi essenziali per il corso "{course_name}".
 Devi creare una **Cheatsheet BAREBONES** (foglio A4 stampabile) da tenere accanto mentre lo studente svolge prove d'esame a casa.
@@ -1358,22 +1384,16 @@ Devi creare una **Cheatsheet BAREBONES** (foglio A4 stampabile) da tenere accant
 - `margin_notes`: inserisci **POCHISSIME** note essenziali barebones (`0`–`3` al massimo in tutto il foglio, `source: "barebones"`), solo per convenzioni di segno o fattori di conversione fondamentali senza cui le formule sarebbero ambigue.
 - Racchiudi **SEMPRE** ogni simbolo o formula matematica in `$...$` (o `$$...$$`).
 
-### ISOLAMENTO CRONOLOGICO INDEROGABILE
-- Includi **ESCLUSIVAMENTE** formule, teoremi e metodi presenti nelle **LEZIONI AUTORIZZATE**.
-- **VIETATO** citare o anticipare argomenti delle **LEZIONI ESCLUSE**.
-{dur_line}
-{constraints_block}
-### LEZIONI ESCLUSE (DIVIETO ASSOLUTO)
-{excluded_text}
+{scope_block}
 {notation_block}{profile_block}
-### CATALOGO LEZIONI AUTORIZZATE (usa solo questi ID in `lesson_ids`)
+{catalog_heading}
 {allowed_lesson_catalog}
 
-### CONTENUTO DELLE LEZIONI AUTORIZZATE
-{lessons_digest[:34000]}
+{content_heading}
+{lessons_digest[:58000]}
 
 ### STRUTTURA ATTESA (JSON)
-- Organizza il foglio in **3–6 sezioni** ordinate logicamente (dai concetti base alle verifiche finali).
+{sections_rule}
 - Assegna a ogni sezione un `id` slug univoco breve (es. `iperstatica`, `torsione`, `cds`).
 - `source_label` per le rare note barebones deve essere `"Essenziale"`."""
 

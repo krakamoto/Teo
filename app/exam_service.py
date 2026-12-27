@@ -2771,6 +2771,111 @@ def get_next_course_exam(conn, course_id: str) -> dict[str, Any] | None:
     }
 
 
+def build_cheatsheet_context_digest(
+    conn,
+    course: dict[str, Any],
+    allowed_lessons: list[dict[str, Any]],
+    *,
+    full_course: bool = False,
+) -> dict[str, Any]:
+    """Build a balanced formula-dense digest covering every allowed lesson in chronological order."""
+    ordered = sorted(
+        allowed_lessons,
+        key=lambda l: (int(l.get("position") or 0), l.get("created_at") or "", str(l.get("id") or "")),
+    )
+    total_budget = 54000 if (full_course or len(ordered) > 40) else 42000
+
+    # Preload lesson_sources.extracted_md only for lessons whose content_md is empty
+    empty_lids = [str(l["id"]) for l in ordered if not (l.get("content_md") or "").strip()]
+    sources_fallback: dict[str, str] = {}
+    if empty_lids:
+        chunk_size = 200
+        for i in range(0, len(empty_lids), chunk_size):
+            chunk = empty_lids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT lesson_id, extracted_md FROM lesson_sources "
+                f"WHERE lesson_id IN ({placeholders}) AND length(trim(coalesce(extracted_md, ''))) > 0 "
+                f"ORDER BY created_at ASC, id ASC",
+                tuple(chunk),
+            ).fetchall()
+            grouped: dict[str, list[str]] = {}
+            for r in rows:
+                lid = str(r["lesson_id"])
+                txt = str(r["extracted_md"] or "").strip()
+                if txt:
+                    grouped.setdefault(lid, []).append(txt)
+            for lid, parts in grouped.items():
+                sources_fallback[lid] = "\n\n".join(parts)
+
+    catalog_lines: list[str] = []
+    blocks: list[str] = []
+    used = 0
+    empty_lessons_count = 0
+    n_lessons = len(ordered)
+
+    for idx, l in enumerate(ordered):
+        lid = str(l["id"])
+        pref = (l.get("number_prefix") or "").strip() or f"{int(l.get('position') or 0):03d}"
+        title = (l.get("title") or "").strip()
+        status = (l.get("status") or "da_fare").strip()
+        catalog_lines.append(f"- ID: `{lid}` — [{pref}] {title} ({status})")
+
+        header = f"### [{pref}] {title} (stato: {status})"
+        body = (l.get("content_md") or "").strip() or sources_fallback.get(lid, "").strip()
+
+        remaining = max(1, n_lessons - idx)
+        sep_cost = 2 if blocks else 0
+        avail = max(0, total_budget - used - sep_cost - len(header) - 1)
+        fair = max(220, avail // remaining) if remaining > 0 else 220
+        eff_cap = min(2400, fair)
+
+        if not body:
+            empty_lessons_count += 1
+            snippet = "(appunti non ancora redatti — usa titolo/programma, notazione del corso e appelli d'esame)"
+        elif avail <= 0:
+            snippet = "(sintesi omessa per budget — riferimento presente nel catalogo)"
+        else:
+            snippet = prompts.extract_high_density_lesson_excerpt(body, max_chars=eff_cap)
+            if not snippet:
+                snippet = "(nessun contenuto testuale estraibile)"
+
+        block = f"{header}\n{snippet}"
+        blocks.append(block)
+        used += sep_cost + len(block)
+
+    digest = "\n\n".join(blocks)
+    catalog = "\n".join(catalog_lines)
+
+    raw_notation = (course.get("notation_md") or "").strip()
+    if full_course:
+        filtered_notation = raw_notation[:14000]
+    else:
+        allowed_prefixes: set[str] = set()
+        for l in ordered:
+            pref = (l.get("number_prefix") or "").strip()
+            if pref:
+                allowed_prefixes.add(pref)
+            if l.get("position") is not None:
+                pos_int = int(l["position"])
+                allowed_prefixes.add(f"{pos_int:03d}")
+                allowed_prefixes.add(str(pos_int))
+        filtered_notation = notation.filter_notation_for_lesson(
+            raw_notation,
+            lesson_prefix="",
+            prior_prefixes=allowed_prefixes,
+            max_chars=9000,
+            focus_text=digest[:12000],
+        )
+
+    return {
+        "digest": digest,
+        "catalog": catalog,
+        "filtered_notation": filtered_notation,
+        "empty_lessons_count": empty_lessons_count,
+    }
+
+
 def collect_recent_exam_struggles(
     conn,
     course_id: str,
@@ -2918,6 +3023,19 @@ def _format_cheatsheet_markdown(
 ) -> str:
     default_title = f"Cheatsheet Operativo — {course['name']}"
     lines: list[str] = [f"# {cs.get('title') or default_title}", ""]
+    meta = cs.get("meta") if isinstance(cs.get("meta"), dict) else {}
+    if meta.get("full_course") or meta.get("scope_mode") == "all":
+        allowed_c = int(meta.get("allowed_count") or 0)
+        total_c = int(meta.get("total_count") or allowed_c)
+        if allowed_c > 0 and total_c > 0:
+            lines.extend(
+                [
+                    f"*Copertura: Corso completo ({allowed_c}/{total_c} lezioni, incluse non completate)*",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(["*Copertura: Corso completo (incluse lezioni non completate)*", ""])
     notes = cs.get("margin_notes") or []
     notes_by_sec: dict[str, list[dict[str, Any]]] = {}
     orphan_notes: list[dict[str, Any]] = []
