@@ -16,6 +16,13 @@
     filterReadiness: "all",
     archiveUploadTab: "files", // "files" | "text" | "obsidian"
     archiveUploadMode: "separate", // "separate" | "single"
+    archiveSelectedMaterialId: "all", // "all" | material.id
+    archiveSearchQuery: "",
+    archiveUploadFormOpen: false,
+    sessionsHistoryCollapsed: false,
+    sessionsAssistantOpen: true,
+    sessionsAssistantTab: "cheatsheet", // "cheatsheet" | "qa"
+    sessionsQaExIdx: 0,
     obsidianRelPath: "",
     obsidianSelectedPaths: new Set(),
     activeSession: null,
@@ -34,6 +41,9 @@
     genStrategyPrefs: new Set(),
     genTwoPhase: true,
     defaultsHydratedForCourse: null,
+    cheatsheetViewMode: "notes", // "barebones" | "notes"
+    cheatsheetShowSuggestions: false,
+    cockpitAdvancedOpen: false,
     playbookDurationMin: "",
     playbookPrefs: new Set(),
     playbookNotes: "",
@@ -611,8 +621,8 @@
         // Only update counts in topbar without disrupting active runner input
         const archiveBtn = document.getElementById("exam-nav-archive");
         const sessBtn = document.getElementById("exam-nav-sessions");
-        if (archiveBtn) archiveBtn.textContent = `Archivio Vecchi Esami (${(data.items || []).length})`;
-        if (sessBtn) sessBtn.textContent = `Sessioni & Storico (${(data.sessions || []).length})`;
+        if (archiveBtn) archiveBtn.textContent = `Archivio (${(data.items || []).length})`;
+        if (sessBtn) sessBtn.textContent = `Sessioni (${(data.sessions || []).length})`;
       }
     } catch (err) {
       if (!silent) toast(err.message, "err");
@@ -873,7 +883,16 @@
   function _renderGeneratorHtml() {
     const ov = examState.overview || {};
     const ep = ov.exam_profile || {};
+    const prof = ep.profile || null;
+    const cs = ep.cheatsheet || null;
+    const stats = ov.scope_stats || {};
+    const weak = ov.weak_summary || {};
+    const readiness = stats.readiness || {};
+    const lessons = ov.lessons || [];
     const allItems = ov.items || [];
+    const sessions = ov.sessions || [];
+    const nextExam = ov.next_exam || null;
+    const sm = examState.scopeMode;
     const selectedItems = allItems.filter((it) => examState.selectedItemIds.has(it.id));
     if (examState.genSourceMode === "selected" && selectedItems.length === 0) {
       examState.genSourceMode = "archive";
@@ -881,6 +900,33 @@
     const isWritten = examState.genMode === "written_single" || examState.genMode === "written_mock";
     const isMock = examState.genMode === "written_mock";
     const isOralInterview = examState.genMode === "oral_interview";
+
+    const allowedCount = Number(stats.allowed_count || 0);
+    const totalCount = Number(stats.total_count || 0);
+    const covPct = totalCount > 0 ? Math.round((allowedCount / totalCount) * 100) : 0;
+
+    const rangeOpts = lessons
+      .map((l) => {
+        const pref = l.number_prefix ? `${l.number_prefix} ` : "";
+        const sel = Number(examState.rangeEndPos) === Number(l.position) ? "selected" : "";
+        return `<option value="${l.position}" ${sel}>Fino a ${escapeHtml(pref + l.title)}</option>`;
+      })
+      .join("");
+
+    const scopeZeroNotice =
+      allowedCount === 0
+        ? `<div class="status-banner status-banner-warning" style="margin-top:8px;">Nessuna lezione nel perimetro attuale. Scegli <strong>Completate + In corso</strong> oppure un intervallo di lezioni per iniziare.</div>`
+        : "";
+
+    const countdownHtml = nextExam
+      ? `<div class="exam-b2-countdown">
+           <strong>-${escapeHtml(String(nextExam.days_left))} ${nextExam.days_left === 1 ? "giorno" : "giorni"}</strong>
+           <small title="${escapeHtml(nextExam.title)} · ${escapeHtml(nextExam.exam_date)}">ALL'APPELLO</small>
+         </div>`
+      : `<div class="exam-b2-countdown is-empty">
+           <strong>—</strong>
+           <small>NESSUN APPELLO</small>
+         </div>`;
 
     const selectedChips = selectedItems
       .map(
@@ -892,159 +938,474 @@
       )
       .join(" ");
 
-    const archiveNotice =
-      allItems.length === 0
-        ? `<div class="muted small">Nessun vecchio scritto o domanda d'orale caricato ancora: Teo genererà tracce d'esame direttamente dalle lezioni incluse nel perimetro (oppure carica più appelli nell'<strong>Archivio Vecchi Esami</strong>).</div>`
-        : `<div class="muted small">Archivio disponibile: <strong>${allItems.length}</strong> esercizi/domande. Puoi anche selezionarne alcuni specifici nell'Archivio.</div>`;
-
-    const profilePill = ep.profile
-      ? ep.profile_stale
-        ? `<span class="badge badge-warning">Profilo esame da aggiornare</span>`
-        : `<span class="badge badge-success">Profilo esame attivo (${ep.analyzed_material_count || 0} appelli)</span>`
-      : allItems.length > 0
-      ? `<span class="badge badge-warning">Consigliato: analizza il Profilo Esame</span>`
-      : "";
-
     const durPlaceholder = ep.default_written_duration_minutes || ep.suggested_duration_minutes || "es. 90";
+    const topicWeights = Array.isArray(prof?.topic_weights) ? prof.topic_weights.slice(0, 4) : [];
+    const firstTrap =
+      Array.isArray(prof?.professor_style_traps) && prof.professor_style_traps.length > 0
+        ? String(prof.professor_style_traps[0])
+        : "";
+    const folder = examState.course?.obsidian_folder || "";
+    const activePrefLabels = (ep.default_strategy_prefs || [])
+      .map((pid) => (ov.strategy_presets || []).find((p) => p.id === pid)?.label)
+      .filter(Boolean)
+      .slice(0, 2);
+    const metaStratSummary = [
+      ep.default_written_duration_minutes ? `⏱ ${ep.default_written_duration_minutes} min` : "",
+      ...activePrefLabels,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const profileCardBody = prof
+      ? `
+        <div class="exam-b2-weights">
+          ${
+            topicWeights.length > 0
+              ? topicWeights
+                  .map(
+                    (w) => `<div class="exam-b2-wrow">
+                      <div class="row-between small">
+                        <span class="exam-b2-wtopic">${_renderInlineMdMath(w.topic || "", folder)}</span>
+                        <strong class="mono">${escapeHtml(String(w.weight_pct || 0))}%</strong>
+                      </div>
+                      <div class="exam-weight-bar"><span style="width:${Math.min(100, Math.max(0, Number(w.weight_pct) || 0))}%;"></span></div>
+                    </div>`
+                  )
+                  .join("")
+              : '<div class="muted small">Profilo attivo — apri il Playbook per i dettagli completi.</div>'
+          }
+        </div>
+        ${
+          firstTrap
+            ? `<div class="exam-b2-trap"><strong>Trappola docente:</strong> ${_renderInlineMdMath(firstTrap, folder)}</div>`
+            : ""
+        }`
+      : `<div class="exam-b2-empty-hint">
+           ${
+             allItems.length > 0
+               ? `Hai <strong>${allItems.length}</strong> esercizi in archivio. Premi <strong>Analizza appelli</strong> per ricavare pesi degli argomenti e trappole del docente.`
+               : "Carica uno o più vecchi appelli per generare il Profilo Esame, oppure crea subito una <strong>Cheatsheet barebones</strong> dalle lezioni studiate."
+           }
+         </div>`;
+
+    const obsBtnHtml =
+      cs?.obsidian_rel_path || ep.obsidian_rel_path
+        ? `<button type="button" id="btn-b2-export-obs" class="btn btn-obsidian btn-xs">↗ Esporta su Obsidian</button>`
+        : allItems.length > 0 && !prof
+        ? `<button type="button" id="btn-b2-analyze-profile" class="btn btn-secondary btn-xs">Analizza appelli</button>`
+        : cs
+        ? `<button type="button" id="btn-b2-export-obs" class="btn btn-obsidian btn-xs">↗ Esporta su Obsidian</button>`
+        : "";
+
+    const recentSessions = sessions.slice(0, 3);
+    const sessionsListHtml =
+      recentSessions.length === 0
+        ? '<div class="muted small">Nessuna sessione salvata. Avvia una prova o un colloquio dal pannello sopra.</div>'
+        : recentSessions
+            .map((s) => {
+              const scoreLbl =
+                s.evaluation?.score_30 !== undefined ? ` · ${s.evaluation.score_30}/30` : "";
+              const isRunning = s.status === "in_corso";
+              const statusTxt =
+                s.status === "generating"
+                  ? "Generazione…"
+                  : s.status === "failed"
+                  ? "Errore"
+                  : s.status === "completata"
+                  ? "Completata"
+                  : "In corso";
+              return `
+                <div class="exam-b2-sess-row" data-open-sess="${escapeHtml(s.id)}">
+                  <div class="exam-b2-sess-meta">
+                    <strong>${escapeHtml(s.title)}${escapeHtml(scoreLbl)}</strong>
+                    <div class="muted small">${escapeHtml(_modeLabel(s.mode))} · ${escapeHtml(statusTxt)}</div>
+                  </div>
+                  <div class="row-gap">
+                    ${s.obsidian_rel_path ? '<span class="badge badge-obsidian">Obsidian salvato</span>' : ""}
+                    ${
+                      isRunning
+                        ? `<button type="button" class="btn btn-primary btn-xs btn-b2-resume" data-id="${escapeHtml(s.id)}">Riprendi</button>`
+                        : `<button type="button" class="btn btn-ghost btn-xs btn-b2-resume" data-id="${escapeHtml(s.id)}">Apri</button>`
+                    }
+                  </div>
+                </div>`;
+            })
+            .join("");
 
     return `
-      ${_renderScopeBarHtml()}
-      <div class="card">
-        <div class="row-between wrap" style="margin-bottom:6px;">
-          <h3 style="margin:0;">Scegli modalità di allenamento</h3>
-          <div class="row-gap wrap">
-            ${profilePill}
-            ${allItems.length > 0 ? `<button type="button" id="btn-gen-goto-profile" class="btn btn-ghost btn-xs">Profilo &amp; Strategia →</button>` : ""}
-          </div>
-        </div>
-        <div class="exam-mode-cards">
-          <button type="button" class="exam-mode-card ${examState.genMode === "written_single" ? "active" : ""}" data-gen-mode="written_single">
-            <div class="exam-mode-card-title">Esercizio Scritto Mirato</div>
-            <div class="exam-mode-card-desc">1-4 esercizi con hint progressivi, soluzione a scomparsa, strategia ottimale, correzione AI e Q&amp;A.</div>
-          </button>
-          <button type="button" class="exam-mode-card ${examState.genMode === "written_mock" ? "active" : ""}" data-gen-mode="written_mock">
-            <div class="exam-mode-card-title">Simulazione d'Appello</div>
-            <div class="exam-mode-card-desc">Prova scritta completa calibrata su durata e profilo degli appelli, con timer opzionale.</div>
-          </button>
-          <button type="button" class="exam-mode-card ${examState.genMode === "oral_interview" ? "active" : ""}" data-gen-mode="oral_interview">
-            <div class="exam-mode-card-title">Colloquio Orale Interattivo</div>
-            <div class="exam-mode-card-desc">Simulazione a turni con il docente AI: contro-domande, foto di dimostrazioni e voto in /30.</div>
-          </button>
-          <button type="button" class="exam-mode-card ${examState.genMode === "oral_cards" ? "active" : ""}" data-gen-mode="oral_cards">
-            <div class="exam-mode-card-title">Schede Rapide Orale</div>
-            <div class="exam-mode-card-desc">Domande frequenti con punti chiave, trappole d'esame e risposta modello estesa.</div>
-          </button>
-        </div>
-
-        <div class="exam-grid-2">
-          <div class="subform">
-            <div class="subform-title">Sorgente tracce</div>
-            <label class="checkbox-label">
-              <input type="radio" name="exam-src-mode" value="archive" ${examState.genSourceMode === "archive" ? "checked" : ""} />
-              <span>Usa l'archivio del corso (o lezioni nel perimetro se vuoto)</span>
-            </label>
-            <label class="checkbox-label">
-              <input type="radio" name="exam-src-mode" value="selected" ${examState.genSourceMode === "selected" ? "checked" : ""} ${selectedItems.length === 0 ? "disabled" : ""} />
-              <span>Solo esercizi/domande selezionati (${selectedItems.length})</span>
-            </label>
-            ${selectedItems.length > 0 ? `<div class="row-gap wrap">${selectedChips}</div>` : archiveNotice}
-            ${
-              examState.genSourceMode === "selected" && isWritten && selectedItems.length > 0
-                ? `<label class="checkbox-label" style="margin-top:6px;">
-                     <input type="checkbox" id="exam-use-verbatim" ${examState.genUseVerbatim ? "checked" : ""} />
-                     <span>Svolgi le tracce originali così come sono (0 token AI)</span>
-                   </label>`
-                : ""
-            }
-          </div>
-
-          <div class="subform">
-            <div class="subform-title">Parametri prova</div>
+      <div class="exam-b2-hero">
+        <div class="exam-b2-hero-left">
+          ${countdownHtml}
+          <div class="exam-b2-hero-info">
+            <h2 class="exam-b2-hero-title">Prontezza Esame · Copertura ${covPct}%</h2>
             <div class="row-gap wrap">
+              <span class="badge badge-accent">${allowedCount}/${totalCount} lezioni incluse</span>
+              <span class="badge badge-warning">${weak.open_doubts || 0} dubbi aperti</span>
+              <span class="badge badge-success">${readiness.pronto || 0}/${allItems.length} esercizi pronti</span>
+            </div>
+          </div>
+        </div>
+        <div class="exam-b2-hero-right">
+          <div class="exam-b2-scope-line">
+            <span class="exam-b2-scope-lbl">PERIMETRO:</span>
+            <select id="exam-b2-scope-select" class="input input-sm">
+              <option value="completed" ${sm === "completed" ? "selected" : ""}>Solo completate</option>
+              <option value="completed_and_in_progress" ${sm === "completed_and_in_progress" ? "selected" : ""}>Completate + In corso</option>
+              <option value="range" ${sm === "range" ? "selected" : ""}>Esonero (1…N)</option>
+              <option value="manual" ${sm === "manual" ? "selected" : ""}>Selezione manuale (${examState.manualLessonIds.size})</option>
+              <option value="all" ${sm === "all" ? "selected" : ""}>Tutto il corso</option>
+            </select>
+            ${sm === "range" && lessons.length > 0 ? `<select id="exam-range-select" class="input input-sm">${rangeOpts}</select>` : ""}
+            ${sm === "manual" ? `<button type="button" id="btn-b2-edit-manual" class="btn btn-ghost btn-xs">Modifica</button>` : ""}
+          </div>
+          <div class="row-gap wrap" style="justify-content:flex-end;">
+            <button type="button" id="btn-b2-open-cheatsheet" class="btn btn-secondary btn-sm">✦ Apri Cheatsheet Esame</button>
+            <button type="button" id="btn-b2-recommended" class="btn btn-primary btn-sm" ${allowedCount === 0 ? "disabled" : ""}>✦ Avvia allenamento consigliato</button>
+          </div>
+        </div>
+      </div>
+      ${scopeZeroNotice}
+
+      <div class="exam-b2-grid">
+        <!-- Bento 1: Modalità di Allenamento -->
+        <div class="card exam-b2-card">
+          <div class="exam-b2-card-head">
+            <h3>Modalità di Allenamento</h3>
+            <div class="row-gap wrap">
+              <select id="exam-difficulty" class="input input-sm" title="Difficoltà">
+                <option value="base" ${examState.genDifficulty === "base" ? "selected" : ""}>Difficoltà: Base</option>
+                <option value="esame" ${examState.genDifficulty === "esame" ? "selected" : ""}>Difficoltà: Esame</option>
+                <option value="lode" ${examState.genDifficulty === "lode" ? "selected" : ""}>Difficoltà: Lode</option>
+              </select>
+              <select id="exam-model-select" class="input input-sm" title="Modello AI esami"></select>
+            </div>
+          </div>
+
+          <div class="exam-b2-mode-grid">
+            <button type="button" class="exam-mode-card ${examState.genMode === "written_single" ? "active" : ""}" data-gen-mode="written_single">
+              <div class="exam-mode-card-title">Esercizio Scritto Mirato</div>
+              <div class="exam-mode-card-desc">Hint progressivi, strategia ottimale, correzione AI</div>
+            </button>
+            <button type="button" class="exam-mode-card ${examState.genMode === "written_mock" ? "active" : ""}" data-gen-mode="written_mock">
+              <div class="exam-mode-card-title">Simulazione d'Appello</div>
+              <div class="exam-mode-card-desc">Prova scritta completa con timer</div>
+            </button>
+            <button type="button" class="exam-mode-card ${examState.genMode === "oral_interview" ? "active" : ""}" data-gen-mode="oral_interview">
+              <div class="exam-mode-card-title">Colloquio Orale Interattivo</div>
+              <div class="exam-mode-card-desc">Commissione AI, foto dimostrazioni, voto /30</div>
+            </button>
+            <button type="button" class="exam-mode-card ${examState.genMode === "oral_cards" ? "active" : ""}" data-gen-mode="oral_cards">
+              <div class="exam-mode-card-title">Schede Rapide Orale</div>
+              <div class="exam-mode-card-desc">Punti chiave, trappole e risposta modello</div>
+            </button>
+          </div>
+
+          <details id="exam-b2-adv-details" class="exam-b2-adv" ${examState.cockpitAdvancedOpen ? "open" : ""}>
+            <summary class="exam-b2-adv-summary">Opzioni avanzate ▾</summary>
+            <div class="exam-b2-adv-body">
+              <div class="row-gap wrap">
+                ${
+                  !isOralInterview
+                    ? `<label class="inline-label">Numero
+                         <select id="exam-num-items" class="input input-sm">
+                           ${isMock ? `<option value="auto" ${examState.genAutoNumItems ? "selected" : ""}>Auto</option>` : ""}
+                           ${[1, 2, 3, 4, 5, 6].map((n) => `<option value="${n}" ${(!isMock || !examState.genAutoNumItems) && examState.genNumItems === n ? "selected" : ""}>${n}</option>`).join("")}
+                         </select>
+                       </label>`
+                    : ""
+                }
+                ${
+                  isWritten
+                    ? `<label class="inline-label">${isMock ? "Durata (min)" : "Target (min)"}
+                         <input id="exam-timer-min" type="number" min="1" max="300" class="input input-sm" style="width:82px;" placeholder="${escapeHtml(String(durPlaceholder))}" value="${escapeHtml(examState.genTimerMin)}" />
+                       </label>`
+                    : ""
+                }
+              </div>
+              <div class="row-gap wrap">
+                <label class="checkbox-label small">
+                  <input type="radio" name="exam-src-mode" value="archive" ${examState.genSourceMode === "archive" ? "checked" : ""} />
+                  <span>Usa archivio / lezioni</span>
+                </label>
+                <label class="checkbox-label small">
+                  <input type="radio" name="exam-src-mode" value="selected" ${examState.genSourceMode === "selected" ? "checked" : ""} ${selectedItems.length === 0 ? "disabled" : ""} />
+                  <span>Solo selezionati (${selectedItems.length})</span>
+                </label>
+              </div>
+              ${selectedItems.length > 0 ? `<div class="row-gap wrap">${selectedChips}</div>` : ""}
               ${
-                !isOralInterview
-                  ? `<label class="inline-label">Numero
-                       <select id="exam-num-items" class="input input-sm">
-                         ${isMock ? `<option value="auto" ${examState.genAutoNumItems ? "selected" : ""}>Auto (da durata/profilo)</option>` : ""}
-                         ${[1, 2, 3, 4, 5, 6].map((n) => `<option value="${n}" ${(!isMock || !examState.genAutoNumItems) && examState.genNumItems === n ? "selected" : ""}>${n}</option>`).join("")}
-                       </select>
+                examState.genSourceMode === "selected" && isWritten && selectedItems.length > 0
+                  ? `<label class="checkbox-label small">
+                       <input type="checkbox" id="exam-use-verbatim" ${examState.genUseVerbatim ? "checked" : ""} />
+                       <span>Tracce originali senza AI (0 token)</span>
                      </label>`
                   : ""
               }
-              <label class="inline-label">Difficoltà
-                <select id="exam-difficulty" class="input input-sm">
-                  <option value="base" ${examState.genDifficulty === "base" ? "selected" : ""}>Base</option>
-                  <option value="esame" ${examState.genDifficulty === "esame" ? "selected" : ""}>Esame</option>
-                  <option value="lode" ${examState.genDifficulty === "lode" ? "selected" : ""}>Lode</option>
-                </select>
+              <label class="checkbox-label small">
+                <input id="exam-adapt-mixed" type="checkbox" ${examState.genAdaptMixed ? "checked" : ""} />
+                <span>Adatta esercizi misti restando nel perimetro</span>
               </label>
               ${
-                isWritten
-                  ? `<label class="inline-label">${isMock ? "Durata prova (min)" : "Tempo target (min)"}
-                       <input id="exam-timer-min" type="number" min="1" max="300" class="input input-sm" style="width:95px;" placeholder="${escapeHtml(String(durPlaceholder))}" value="${escapeHtml(examState.genTimerMin)}" />
+                isWritten &&
+                !(examState.genSourceMode === "selected" && examState.genUseVerbatim) &&
+                (isMock || examState.genNumItems >= 2)
+                  ? `<label class="checkbox-label small">
+                       <input id="exam-two-phase" type="checkbox" ${examState.genTwoPhase ? "checked" : ""} />
+                       <span>Avvio rapido: soluzioni in background</span>
                      </label>`
                   : ""
               }
+              <div>
+                <label class="small muted">Obiettivi operativi</label>
+                ${_renderPresetChipsHtml(examState.genStrategyPrefs, "data-gen-strat-pref")}
+              </div>
+              <input id="exam-gen-instructions" type="text" class="input input-full input-sm" value="${escapeHtml(examState.genInstructions)}" placeholder="Istruzioni libere (es. pochi conti frazionari, focus su ipotesi…)" />
             </div>
-            ${isWritten ? `<div class="muted small">L'AI calibra complessità, sottopunti e carico di calcolo in base alla durata indicata${isMock ? " (lasciando ~10% per rilettura su prove ≥ 60 min)" : ""}.</div>` : ""}
-            <label class="checkbox-label">
+          </details>
+
+          ${
+            examState.lastGenerationError
+              ? `<div class="exam-error-banner">
+                   <div class="row-between wrap">
+                     <strong class="small">Errore ultima generazione</strong>
+                     <button type="button" id="btn-exam-gen-err-close" class="btn btn-ghost btn-xs">✕</button>
+                   </div>
+                   <div class="small">${escapeHtml(examState.lastGenerationError.message)}</div>
+                 </div>`
+              : ""
+          }
+
+          <div class="exam-b2-card-foot">
+            <label class="checkbox-label small">
               <input id="exam-prioritize-weak" type="checkbox" ${examState.genPrioritizeWeak ? "checked" : ""} />
-              <span>Dai priorità ai miei dubbi e quiz sbagliati nel perimetro</span>
+              <span>Priorità a dubbi e quiz errati</span>
             </label>
-            <label class="checkbox-label">
-              <input id="exam-adapt-mixed" type="checkbox" ${examState.genAdaptMixed ? "checked" : ""} />
-              <span>Adatta esercizi misti restando dentro le sole lezioni studiate</span>
-            </label>
-            ${
-              isWritten &&
-              !(examState.genSourceMode === "selected" && examState.genUseVerbatim) &&
-              (isMock || examState.genNumItems >= 2)
-                ? `<label class="checkbox-label">
-                     <input id="exam-two-phase" type="checkbox" ${examState.genTwoPhase ? "checked" : ""} />
-                     <span>Avvio rapido: genera prima tracce e hint, poi le soluzioni in background</span>
-                   </label>`
-                : ""
-            }
+            <button type="button" id="btn-exam-generate" class="btn btn-primary btn-sm" ${allowedCount === 0 ? "disabled" : ""}>
+              ▶ Avvia sessione
+            </button>
           </div>
         </div>
 
-        <div class="subform" style="margin-top:12px;">
-          <label class="small">Specifiche operative rapide (opzionali)</label>
-          ${_renderPresetChipsHtml(examState.genStrategyPrefs, "data-gen-strat-pref")}
-          <label class="small" style="margin-top:6px;">Istruzioni libere per l'AI</label>
-          <input id="exam-gen-instructions" type="text" class="input input-full" value="${escapeHtml(examState.genInstructions)}" placeholder="Es. Insisti su metodo degli spostamenti / pochi conti frazionari / domande su ipotesi di Kirchhoff" />
+        <!-- Bento 2: Profilo Appelli & Strategia -->
+        <div class="card exam-b2-card">
+          <div class="exam-b2-card-head">
+            <h3>Profilo Appelli &amp; Strategia</h3>
+            ${obsBtnHtml}
+          </div>
+          ${profileCardBody}
+          <div class="exam-b2-card-foot" style="margin-top:auto;">
+            <span class="muted small">${escapeHtml(metaStratSummary || (cs ? `Cheatsheet: ${(cs.sections || []).length} sezioni · ${(cs.margin_notes || []).length} note` : "Cheatsheet barebones non ancora creata"))}</span>
+            <button type="button" id="btn-b2-goto-cheatsheet" class="btn btn-primary btn-sm">
+              ${cs ? "Apri / Aggiorna Cheatsheet →" : "Crea Cheatsheet →"}
+            </button>
+          </div>
         </div>
 
-        ${
-          examState.lastGenerationError
-            ? `<div class="exam-error-banner" style="margin-top:12px;">
-                 <div class="row-between wrap">
-                   <strong>Errore nell'ultima generazione (${escapeHtml(_modeLabel(examState.lastGenerationError.mode))}${examState.lastGenerationError.model ? ` · ${escapeHtml(examState.lastGenerationError.model)}` : ""})</strong>
-                   <button type="button" id="btn-exam-gen-err-close" class="btn btn-ghost btn-xs" title="Chiudi avviso">✕</button>
-                 </div>
-                 <div class="small">${escapeHtml(examState.lastGenerationError.message)}</div>
-                 <div class="muted small">Suggerimento: se hai riscontrato un timeout, prova a ridurre il numero di esercizi, chiudere eventuali generazioni parallele oppure selezionare un modello più rapido in alto a destra.</div>
-               </div>`
-            : ""
-        }
+        <!-- Bento 3: Archivio Vecchi Esami -->
+        <div class="card exam-b2-card">
+          <div class="exam-b2-card-head">
+            <h3>Archivio Vecchi Esami (${allItems.length})</h3>
+            <div class="row-gap wrap">
+              <span class="badge badge-success">${readiness.pronto || 0} Pronti</span>
+              <span class="badge badge-warning">${readiness.parziale || 0} Parziali</span>
+              <span class="badge badge-obsidian">${readiness.futuro || 0} Fuori</span>
+            </div>
+          </div>
+          <div id="exam-b2-dropzone" class="exam-b2-dropzone">
+            <span class="muted small">Trascina qui PDF, foto di appelli o tracce</span>
+            <input id="exam-b2-quick-files" type="file" multiple accept=".pdf,image/*" class="hidden" />
+            <div class="row-gap">
+              <button type="button" id="btn-b2-quick-upload" class="btn btn-secondary btn-xs">+ Carica esame</button>
+              <button type="button" id="btn-b2-open-archive" class="btn btn-ghost btn-xs">Sfoglia banca →</button>
+            </div>
+          </div>
+        </div>
 
-        <div class="row-gap" style="margin-top:14px;justify-content:flex-end;">
-          <button type="button" id="btn-exam-generate" class="btn btn-primary" ${(ov.scope_stats?.allowed_count || 0) === 0 ? "disabled" : ""}>
-            Avvia ${escapeHtml(_modeLabel(examState.genMode))}
-          </button>
+        <!-- Bento 4: Sessioni & Storico -->
+        <div class="card exam-b2-card">
+          <div class="exam-b2-card-head">
+            <h3>Sessioni &amp; Storico (${sessions.length})</h3>
+            ${sessions.length > 0 ? `<button type="button" id="btn-b2-open-sessions" class="btn btn-ghost btn-xs">Vedi tutte →</button>` : ""}
+          </div>
+          <div class="exam-b2-sess-list">
+            ${sessionsListHtml}
+          </div>
         </div>
       </div>
     `;
   }
 
+  async function _quickUploadFilesFromCockpit(fileList) {
+    if (!fileList?.length || !examState.courseId) return;
+    const fd = new FormData();
+    for (const f of fileList) fd.append("files", f);
+    fd.append("title", "");
+    fd.append("exam_type", "scritto");
+    fd.append("upload_mode", "separate");
+    fd.append("has_solution", "false");
+    fd.append("model", getSavedModel("vision_model"));
+    try {
+      const res = await api(`/api/courses/${encodeURIComponent(examState.courseId)}/exam/materials/upload`, {
+        method: "POST",
+        body: fd,
+      });
+      const cnt = res.count || 1;
+      toast(cnt > 1 ? `${cnt} appelli caricati e accodati!` : "Materiale caricato! Estrazione avviata.");
+      examState.subview = "archive";
+      await refreshOverview();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
   function _bindGeneratorEvents(container) {
-    const gotoProf = document.getElementById("btn-gen-goto-profile");
-    if (gotoProf) {
-      gotoProf.onclick = () => {
+    const scopeSel = document.getElementById("exam-b2-scope-select");
+    if (scopeSel) {
+      scopeSel.onchange = async () => {
+        const next = scopeSel.value;
+        if (next === "manual") {
+          _openManualScopeModal();
+          return;
+        }
+        examState.scopeMode = next;
+        if (next === "range" && examState.rangeEndPos == null) {
+          const lessons = examState.overview?.lessons || [];
+          const lastDone = [...lessons].reverse().find((l) => l.status === "completata" || l.status === "in_corso");
+          examState.rangeEndPos = lastDone ? lastDone.position : lessons[lessons.length - 1]?.position || 1;
+        }
+        await refreshOverview();
+      };
+    }
+    const editManual = document.getElementById("btn-b2-edit-manual");
+    if (editManual) editManual.onclick = _openManualScopeModal;
+
+    const openCs = document.getElementById("btn-b2-open-cheatsheet");
+    if (openCs) {
+      openCs.onclick = () => {
         examState.subview = "profile";
         renderWorkspace();
       };
     }
+    const gotoCs = document.getElementById("btn-b2-goto-cheatsheet");
+    if (gotoCs) {
+      gotoCs.onclick = () => {
+        examState.subview = "profile";
+        renderWorkspace();
+      };
+    }
+    const recommendedBtn = document.getElementById("btn-b2-recommended");
+    if (recommendedBtn) {
+      recommendedBtn.onclick = () => {
+        examState.genMode = "written_single";
+        examState.genPrioritizeWeak = true;
+        examState.genSourceMode = "archive";
+        _generateSession();
+      };
+    }
+    const advDetails = document.getElementById("exam-b2-adv-details");
+    if (advDetails) {
+      advDetails.ontoggle = () => {
+        examState.cockpitAdvancedOpen = advDetails.open;
+      };
+    }
+
+    const b2ExportObs = document.getElementById("btn-b2-export-obs");
+    if (b2ExportObs) {
+      b2ExportObs.onclick = async () => {
+        setButtonLoading(b2ExportObs, true, "Salvo...");
+        try {
+          const hasCs = Boolean(examState.overview?.exam_profile?.cheatsheet);
+          const url = hasCs
+            ? `/api/courses/${encodeURIComponent(examState.courseId)}/exam/cheatsheet/export-obsidian`
+            : `/api/courses/${encodeURIComponent(examState.courseId)}/exam/playbook/export-obsidian`;
+          const res = await api(url, { method: "POST" });
+          toast(`Esportato in Obsidian: ${res.rel_path}`);
+          await refreshOverview({ silent: true });
+          renderWorkspace();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          setButtonLoading(b2ExportObs, false);
+        }
+      };
+    }
+    const b2Analyze = document.getElementById("btn-b2-analyze-profile");
+    if (b2Analyze) {
+      b2Analyze.onclick = async () => {
+        const cid = examState.courseId;
+        const jobKey = `exam-prof:${cid}`;
+        const controller = startJob(jobKey, "Analisi Profilo Esame...");
+        setButtonLoading(b2Analyze, true, "Analisi...");
+        try {
+          const res = await api(`/api/courses/${encodeURIComponent(cid)}/exam/profile/analyze`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: document.getElementById("exam-model-select")?.value || getSavedModel("exam_model"),
+            }),
+            signal: controller.signal,
+          });
+          examState.overview.exam_profile = res.exam_profile;
+          toast("Profilo esame aggiornato!");
+          renderWorkspace();
+        } catch (err) {
+          if (err.name !== "AbortError") toast(err.message, "err");
+        } finally {
+          endJob(jobKey);
+          setButtonLoading(b2Analyze, false);
+        }
+      };
+    }
+
+    const openArchive = document.getElementById("btn-b2-open-archive");
+    if (openArchive) {
+      openArchive.onclick = () => {
+        examState.subview = "archive";
+        renderWorkspace();
+      };
+    }
+    const openSessions = document.getElementById("btn-b2-open-sessions");
+    if (openSessions) {
+      openSessions.onclick = () => {
+        examState.subview = "sessions";
+        renderWorkspace();
+      };
+    }
+
+    const quickFileInput = document.getElementById("exam-b2-quick-files");
+    const quickUploadBtn = document.getElementById("btn-b2-quick-upload");
+    if (quickUploadBtn && quickFileInput) {
+      quickUploadBtn.onclick = () => quickFileInput.click();
+      quickFileInput.onchange = () => _quickUploadFilesFromCockpit(quickFileInput.files);
+    }
+    const dz = document.getElementById("exam-b2-dropzone");
+    if (dz) {
+      dz.ondragover = (e) => {
+        e.preventDefault();
+        dz.classList.add("is-dragover");
+      };
+      dz.ondragleave = () => dz.classList.remove("is-dragover");
+      dz.ondrop = (e) => {
+        e.preventDefault();
+        dz.classList.remove("is-dragover");
+        if (e.dataTransfer?.files?.length) _quickUploadFilesFromCockpit(e.dataTransfer.files);
+      };
+    }
+
+    container.querySelectorAll(".btn-b2-resume").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        examState.subview = "sessions";
+        _openSession(b.dataset.id);
+      };
+    });
+    container.querySelectorAll("[data-open-sess]").forEach((row) => {
+      row.onclick = () => {
+        examState.subview = "sessions";
+        _openSession(row.dataset.openSess);
+      };
+    });
+
     container.querySelectorAll("[data-gen-mode]").forEach((btn) => {
       btn.onclick = () => {
         examState.genMode = btn.dataset.genMode;
@@ -1315,25 +1676,278 @@
     };
   }
 
+  function _openCheatsheetNoteModal(sectionId = "", existingNote = null) {
+    const cs = examState.overview?.exam_profile?.cheatsheet || null;
+    const sections = cs?.sections || [];
+    const cur = existingNote || {
+      section_id: sectionId || "",
+      kind: "warning",
+      title: "",
+      body_md: "",
+    };
+    const secOpts = [
+      `<option value="" ${!cur.section_id ? "selected" : ""}>Generale (margine foglio)</option>`,
+      ...sections.map(
+        (s) =>
+          `<option value="${escapeHtml(s.id)}" ${cur.section_id === s.id ? "selected" : ""}>${escapeHtml(s.title)}</option>`
+      ),
+    ].join("");
+
+    openModal(
+      existingNote ? "Modifica nota a margine" : "Nuova nota a margine / ATTENZIONE!!!",
+      `
+      <div class="subform">
+        <div class="row-gap wrap">
+          <label class="inline-label" style="flex:1;min-width:160px;">Tipo
+            <select id="csn-kind" class="input input-sm">
+              <option value="warning" ${cur.kind === "warning" ? "selected" : ""}>ATTENZIONE!!! (trappola / errore)</option>
+              <option value="sign" ${cur.kind === "sign" ? "selected" : ""}>Segno / Convenzione</option>
+              <option value="unit" ${cur.kind === "unit" ? "selected" : ""}>Unità / Moltiplicatore</option>
+              <option value="note" ${cur.kind === "note" ? "selected" : ""}>Nota rapida</option>
+            </select>
+          </label>
+          <label class="inline-label" style="flex:1;min-width:160px;">Sezione
+            <select id="csn-sec" class="input input-sm">${secOpts}</select>
+          </label>
+        </div>
+        <label class="small">Titolo breve (opzionale)</label>
+        <input id="csn-title" type="text" class="input input-full" value="${escapeHtml(cur.title || "")}" placeholder="Es. Ascissa curvilinea / Conversioni MPa / ATTENZIONE!!!" />
+        <label class="small">Testo (supporta Markdown e LaTeX \`$...$\`)</label>
+        <textarea id="csn-body" class="input input-full" rows="3" placeholder="Es. $A_0$ non è l'area della sezione, ma l'area racchiusa dalla linea media.">${escapeHtml(cur.body_md || "")}</textarea>
+      </div>
+      <div class="row-gap" style="justify-content:flex-end;">
+        <button type="button" id="csn-cancel" class="btn btn-secondary btn-sm">Annulla</button>
+        <button type="button" id="csn-save" class="btn btn-primary btn-sm">${existingNote ? "Salva modifiche" : "Aggiungi al margine"}</button>
+      </div>
+      `
+    );
+
+    document.getElementById("csn-cancel").onclick = closeModal;
+    document.getElementById("csn-save").onclick = async () => {
+      const btn = document.getElementById("csn-save");
+      const payload = {
+        kind: document.getElementById("csn-kind").value,
+        section_id: document.getElementById("csn-sec").value,
+        title: document.getElementById("csn-title").value.trim(),
+        body_md: document.getElementById("csn-body").value.trim(),
+      };
+      if (!payload.title && !payload.body_md) {
+        toast("Inserisci un titolo o un testo per la nota.", "err");
+        return;
+      }
+      setButtonLoading(btn, true, "Salvataggio...");
+      try {
+        const base = `/api/courses/${encodeURIComponent(examState.courseId)}/exam/cheatsheet/notes`;
+        const res = existingNote
+          ? await api(`${base}/${encodeURIComponent(existingNote.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            })
+          : await api(base, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ ...payload, source: "manual", source_label: "Manuale" }),
+            });
+        examState.overview.exam_profile = res.exam_profile;
+        examState.cheatsheetViewMode = "notes";
+        closeModal();
+        toast(existingNote ? "Nota aggiornata!" : "Nota aggiunta al margine!");
+        renderWorkspace();
+      } catch (err) {
+        toast(err.message, "err");
+        setButtonLoading(btn, false);
+      }
+    };
+  }
+
   function _renderProfileStrategyHtml() {
     const ov = examState.overview || {};
     const ep = ov.exam_profile || {};
     const prof = ep.profile;
     const pb = ep.playbook;
+    const cs = ep.cheatsheet || null;
     const folder = examState.course?.obsidian_folder || "";
     const defDurVal = ep.default_written_duration_minutes || "";
     const durPh = ep.suggested_duration_minutes ? `Suggerita: ${ep.suggested_duration_minutes}` : "es. 90";
     const totalItems = ep.total_item_count || (ov.items || []).length;
     const readyMats = ep.ready_material_count || 0;
+    const allowedCount = Number(ov.scope_stats?.allowed_count || 0);
+    const totalCount = Number(ov.scope_stats?.total_count || 0);
+
+    const sections = cs?.sections || [];
+    const marginNotes = cs?.margin_notes || [];
+    const pendingSugs = cs?.pending_suggestions || [];
+    const strugglesCnt = Number(ov.struggles_count || 0);
+    const showNotes = examState.cheatsheetViewMode !== "barebones";
+    const sugCountBadge = pendingSugs.length > 0 ? pendingSugs.length : strugglesCnt;
+
+    // Build obsidian:// link for cheatsheet note if saved
+    const csObsPath = cs?.obsidian_rel_path || "";
+    const csObsHref =
+      csObsPath && typeof _buildFallbackObsidianUri === "function"
+        ? _buildFallbackObsidianUri(csObsPath)
+        : "";
+
+    const suggestDrawerHtml = examState.cheatsheetShowSuggestions
+      ? `<div class="exam-c2-suggest-drawer">
+           <div class="row-between wrap">
+             <div>
+               <strong>Suggerimenti chirurgici dagli esercizi &amp; dubbi</strong>
+               <div class="muted small">Proposte brevi stile <code>ATTENZIONE!!!</code> o fattori di conversione nate dai tuoi errori recenti (${strugglesCnt} segnali nel perimetro).</div>
+             </div>
+             <div class="row-gap">
+               <button type="button" id="btn-cs-run-suggest" class="btn btn-primary btn-xs" ${!cs || sections.length === 0 ? "disabled" : ""}>✦ Analizza errori recenti</button>
+               <button type="button" id="btn-cs-close-suggest" class="btn btn-ghost btn-xs">✕</button>
+             </div>
+           </div>
+           ${
+             pendingSugs.length === 0
+               ? `<div class="muted small" style="margin-top:8px;">${
+                   cs && sections.length > 0
+                     ? "Nessuna proposta in attesa. Premi <strong>Analizza errori recenti</strong> per cercare nuove trappole dai tuoi esercizi corretti, quiz sbagliati o dubbi."
+                     : "Genera prima una Cheatsheet Barebones."
+                 }</div>`
+               : `<div class="exam-c2-sug-list">
+                    ${pendingSugs
+                      .map(
+                        (sg) => `<div class="exam-c2-sug-item">
+                          <div class="exam-c2-sug-body">
+                            <div class="row-gap wrap">
+                              <span class="badge ${sg.kind === "warning" ? "badge-danger" : "badge-accent"}">${escapeHtml(sg.source_label || "Da errore")}</span>
+                              <strong>${_renderInlineMdMath(sg.title || (sg.kind === "warning" ? "ATTENZIONE!!!" : "Nota"), folder)}</strong>
+                            </div>
+                            <div class="small">${_renderInlineMdMath(sg.body_md || "", folder)}</div>
+                            ${sg.reason ? `<div class="muted small">${escapeHtml(sg.reason)}</div>` : ""}
+                          </div>
+                          <div class="row-gap">
+                            <button type="button" class="btn btn-success btn-xs btn-cs-sug-apply" data-id="${escapeHtml(sg.id)}">+ Aggiungi</button>
+                            <button type="button" class="btn btn-ghost btn-xs btn-cs-sug-dismiss" data-id="${escapeHtml(sg.id)}">✕</button>
+                          </div>
+                        </div>`
+                      )
+                      .join("")}
+                  </div>`
+           }
+         </div>`
+      : "";
+
+    let paperInnerHtml = "";
+    if (!cs || (sections.length === 0 && marginNotes.length === 0)) {
+      paperInnerHtml = `
+        <div class="exam-c2-empty">
+          <h3>Nessuna Cheatsheet Barebones ancora</h3>
+          <p>Parti da uno scheletro essenziale (solo formule, tabelle compatte e schemi SVG — zero prosa) basato sulle <strong>${allowedCount}/${totalCount}</strong> lezioni nel perimetro. Aggiungerai note <strong>ATTENZIONE!!!</strong> solo dove incontri difficoltà negli esercizi.</p>
+          <div class="row-gap wrap" style="justify-content:center;">
+            <button type="button" id="btn-cs-generate-empty" class="btn btn-primary btn-sm" ${allowedCount === 0 ? "disabled" : ""}>✦ Genera Cheatsheet Barebones</button>
+            <button type="button" id="btn-cs-add-note-empty" class="btn btn-secondary btn-sm">+ Aggiungi prima nota manuale</button>
+          </div>
+        </div>
+      `;
+    } else {
+      const mainColsHtml = sections
+        .map((sec, idx) => {
+          const rowsHtml = (sec.rows || []).length
+            ? `<table class="exam-c2-table">
+                 <tbody>
+                   ${(sec.rows || [])
+                     .map(
+                       (r) => `<tr class="${r.warning_highlight ? "is-warn" : ""}">
+                         <td class="exam-c2-td-lbl">${_renderInlineMdMath(r.label || "", folder)}</td>
+                         <td class="exam-c2-td-form">${_renderInlineMdMath(r.formula_md || "", folder)}</td>
+                         <td class="exam-c2-td-note">${_renderInlineMdMath(r.note_md || "", folder)}</td>
+                       </tr>`
+                     )
+                     .join("")}
+                 </tbody>
+               </table>`
+            : "";
+          const svgHtml = sec.svg_diagram
+            ? `<figure class="exam-c2-svg-box">
+                 ${sec.svg_diagram}
+                 ${sec.svg_caption ? `<figcaption>${escapeHtml(sec.svg_caption)}</figcaption>` : ""}
+               </figure>`
+            : "";
+          const ruleHtml = sec.rule_md
+            ? `<div class="exam-c2-rule"><strong>Regola:</strong> ${_renderInlineMdMath(sec.rule_md, folder)}</div>`
+            : "";
+          const formulasHtml = sec.formulas_md
+            ? `<div class="exam-c2-formulas markdown-body">${renderMarkdownWithMath(sec.formulas_md, folder)}</div>`
+            : "";
+          return `
+            <section class="exam-c2-section" data-sec-id="${escapeHtml(sec.id)}">
+              <div class="exam-c2-sec-head">
+                <h4>${idx + 1}. ${_renderInlineMdMath(sec.title || `Sezione ${idx + 1}`, folder)}</h4>
+                <button type="button" class="exam-c2-add-sec-note" data-sec="${escapeHtml(sec.id)}" title="Aggiungi nota a margine per questa sezione">+ Nota</button>
+              </div>
+              ${rowsHtml}
+              ${formulasHtml}
+              ${svgHtml}
+              ${ruleHtml}
+            </section>
+          `;
+        })
+        .join("");
+
+      const marginCardsHtml = marginNotes
+        .map((n) => {
+          const isWarn = n.kind === "warning";
+          const headTitle = n.title || (isWarn ? "ATTENZIONE!!!" : n.kind === "unit" ? "Conversioni" : n.kind === "sign" ? "Segni" : "Nota");
+          return `
+            <div class="exam-c2-margin-card ${isWarn ? "is-warning" : ""}">
+              <div class="exam-c2-mc-head">
+                <strong>${_renderInlineMdMath(headTitle, folder)}</strong>
+                <span class="exam-c2-mc-actions">
+                  <button type="button" class="btn-cs-note-edit" data-id="${escapeHtml(n.id)}" title="Modifica">✎</button>
+                  <button type="button" class="btn-cs-note-del" data-id="${escapeHtml(n.id)}" title="Rimuovi">✕</button>
+                </span>
+              </div>
+              ${n.body_md ? `<div class="exam-c2-mc-body">${renderMarkdownWithMath(n.body_md, folder)}</div>` : ""}
+              ${n.source_label ? `<div class="exam-c2-mc-src">${escapeHtml(n.source_label)}</div>` : ""}
+            </div>
+          `;
+        })
+        .join("");
+
+      const inlineSugHtml = pendingSugs
+        .slice(0, 2)
+        .map(
+          (sg) => `
+          <div class="exam-c2-margin-card is-suggestion">
+            <button type="button" class="exam-c2-sug-inline-btn btn-cs-sug-apply" data-id="${escapeHtml(sg.id)}">
+              <strong>+ Inserisci nel margine: ${_renderInlineMdMath(sg.title || "Nota", folder)}</strong>
+              <span>${escapeHtml(sg.source_label || "Da errore")} · Clicca per aggiungere</span>
+            </button>
+          </div>`
+        )
+        .join("");
+
+      paperInnerHtml = `
+        <div class="exam-c2-sheet-grid ${showNotes ? "" : "is-barebones"}">
+          <div class="exam-c2-main-col">
+            ${mainColsHtml}
+          </div>
+          ${
+            showNotes
+              ? `<aside class="exam-c2-margin-col">
+                   <div class="exam-c2-margin-kicker">NOTE A MARGINE (${marginNotes.length})</div>
+                   ${marginCardsHtml || '<div class="exam-c2-margin-empty">Nessuna nota ancora. Premi <strong>+ Nota</strong> quando incontri una trappola.</div>'}
+                   ${inlineSugHtml}
+                 </aside>`
+              : ""
+          }
+        </div>
+      `;
+    }
 
     const profileBodyHtml = !prof
-      ? `<div class="muted small">Nessun Profilo Esame generato ancora. ${totalItems > 0 ? `Hai <strong>${readyMats}</strong> appelli e <strong>${totalItems}</strong> esercizi pronti: clicca <strong>Analizza appelli</strong> per ottenere struttura tipica, archetipi ricorrenti e trappole del docente.` : "Carica prima uno o più vecchi appelli nell'Archivio Vecchi Esami."}</div>`
+      ? `<div class="muted small">Nessun Profilo Esame generato ancora. ${totalItems > 0 ? `Hai <strong>${readyMats}</strong> appelli e <strong>${totalItems}</strong> esercizi pronti: clicca <strong>Analizza appelli</strong> per ottenere struttura tipica, archetipi ricorrenti e trappole del docente.` : "Carica prima uno o più vecchi appelli nell'Archivio."}</div>`
       : `
         <div class="row-gap wrap" style="margin-bottom:8px;">
           ${prof.typical_duration_minutes ? `<span class="badge badge-accent">⏱ Durata tipica: ${escapeHtml(String(prof.typical_duration_minutes))} min</span>` : ""}
           ${prof.typical_exercise_count ? `<span class="badge badge-muted">~${escapeHtml(String(prof.typical_exercise_count))} esercizi/appello</span>` : ""}
           <span class="badge badge-muted">Basato su ${ep.analyzed_material_count || 0} appelli · ${ep.analyzed_item_count || 0} item</span>
-          ${ep.profile_stale ? `<span class="badge badge-warning">Da aggiornare (nuovi appelli in archivio)</span>` : `<span class="badge badge-success">Aggiornato</span>`}
+          ${ep.profile_stale ? `<span class="badge badge-warning">Da aggiornare</span>` : `<span class="badge badge-success">Aggiornato</span>`}
         </div>
         ${prof.summary_md ? `<div class="markdown-body">${renderMarkdownWithMath(prof.summary_md, folder)}</div>` : ""}
         ${prof.typical_structure_md ? `<div class="subform" style="margin-top:8px;"><div class="subform-title">Struttura tipica della prova</div><div class="markdown-body">${renderMarkdownWithMath(prof.typical_structure_md, folder)}</div></div>` : ""}
@@ -1393,16 +2007,16 @@
       `;
 
     const playbookBodyHtml = !pb
-      ? `<div class="muted small">Seleziona la durata, le tue specifiche operative e genera il Playbook strategico ottimale vincolato alle lezioni studiate nel perimetro sopra.</div>`
+      ? `<div class="muted small">Seleziona la durata, le tue specifiche operative e genera il Playbook strategico ottimale vincolato alle lezioni studiate.</div>`
       : `
         <div class="row-between wrap" style="margin-bottom:8px;">
           <h4 style="margin:0;">${_renderInlineMdMath(pb.title || "Playbook Strategico d'Esame", folder)}</h4>
           <div class="row-gap wrap">
             ${pb.meta?.duration_minutes ? `<span class="badge badge-accent">⏱ ${escapeHtml(String(pb.meta.duration_minutes))} min</span>` : ""}
-            ${ep.obsidian_rel_path ? `<span class="badge badge-success" title="${escapeHtml(ep.obsidian_rel_path)}">Obsidian salvato</span>` : ""}
+            ${ep.obsidian_rel_path ? `<span class="badge badge-obsidian" title="${escapeHtml(ep.obsidian_rel_path)}">Obsidian salvato</span>` : ""}
           </div>
         </div>
-        ${Array.isArray(pb.out_of_scope_warnings) && pb.out_of_scope_warnings.length > 0 ? `<div class="exam-oos-warning"><strong class="small">Archetipi che richiedono lezioni ancora da studiare:</strong><ul class="small" style="margin:4px 0 0;">${pb.out_of_scope_warnings.map((w) => `<li>${_renderInlineMdMath(w, folder)}</li>`).join("")}</ul></div>` : ""}
+        ${Array.isArray(pb.out_of_scope_warnings) && pb.out_of_scope_warnings.length > 0 ? `<div class="exam-oos-warning"><strong class="small">Archetipi fuori perimetro:</strong><ul class="small" style="margin:4px 0 0;">${pb.out_of_scope_warnings.map((w) => `<li>${_renderInlineMdMath(w, folder)}</li>`).join("")}</ul></div>` : ""}
         ${pb.overview_md ? `<div class="markdown-body">${renderMarkdownWithMath(pb.overview_md, folder)}</div>` : ""}
         ${
           Array.isArray(pb.attack_order) && pb.attack_order.length > 0
@@ -1425,7 +2039,7 @@
           Array.isArray(pb.archetype_strategies) && pb.archetype_strategies.length > 0
             ? `<div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
                  <div class="row-between wrap">
-                   <strong class="small">Strategia ottimale per tipologia (solo lezioni studiate)</strong>
+                   <strong class="small">Strategia ottimale per tipologia</strong>
                    <button type="button" id="btn-pb-toggle-all-strat" class="btn btn-ghost btn-xs">Espandi tutte</button>
                  </div>
                  ${pb.archetype_strategies
@@ -1457,58 +2071,280 @@
       `;
 
     return `
-      ${_renderScopeBarHtml()}
-      <div class="exam-grid-2">
-        <div class="card">
-          <h3>Preferenze standard del corso</h3>
-          <div class="subform">
-            <label class="inline-label">Durata standard esame scritto (min)
-              <input id="exam-prof-default-dur" type="number" min="1" max="600" class="input input-sm" style="width:110px;" placeholder="${escapeHtml(durPh)}" value="${escapeHtml(String(defDurVal))}" />
-            </label>
-            <label class="small">Obiettivi operativi predefiniti</label>
-            ${_renderPresetChipsHtml(examState.playbookPrefs, "data-pb-pref")}
-            <label class="small" style="margin-top:6px;">Specifiche personalizzate predefinite</label>
-            <textarea id="exam-prof-default-notes" class="input input-full" rows="2" placeholder="Es. Devo portare al minimo la possibilità di errori di calcolo e lasciare 10 min di rilettura...">${escapeHtml(examState.playbookNotes)}</textarea>
-            <div class="row-gap" style="justify-content:flex-end;">
-              <button type="button" id="btn-exam-save-prof-settings" class="btn btn-secondary btn-sm">Salva preferenze corso</button>
-            </div>
+      <div class="exam-c2-toolbar">
+        <div class="exam-c2-tb-left">
+          <div class="exam-c2-seg" role="group" aria-label="Vista Cheatsheet">
+            <button type="button" class="${!showNotes ? "active" : ""}" data-cs-mode="barebones">Barebones</button>
+            <button type="button" class="${showNotes ? "active" : ""}" data-cs-mode="notes">+ Mie note (${marginNotes.length})</button>
           </div>
+          <span class="badge badge-accent">Perimetro: ${allowedCount}/${totalCount} lezioni</span>
+          <button type="button" id="btn-cs-generate" class="btn btn-secondary btn-xs" ${allowedCount === 0 ? "disabled" : ""}>${cs ? "Rigenera Barebones" : "✦ Genera Barebones"}</button>
+          <button type="button" id="btn-cs-add-note" class="btn btn-ghost btn-xs">+ Nota</button>
         </div>
-
-        <div class="card">
-          <div class="row-between wrap" style="margin-bottom:8px;">
-            <div>
-              <h3 style="margin:0;">Profilo degli appelli del corso</h3>
-              <span class="muted small">Sintesi strutturata di tutti gli esami caricati in archivio.</span>
-            </div>
-            <button type="button" id="btn-exam-analyze-profile" class="btn btn-primary btn-sm" ${totalItems === 0 ? "disabled" : ""}>
-              ${prof ? (ep.profile_stale ? "Aggiorna Profilo" : "Rianalizza Profilo") : "Analizza appelli"}
-            </button>
-          </div>
-          ${profileBodyHtml}
+        <div class="exam-c2-tb-right">
+          <button type="button" id="btn-cs-suggest-toggle" class="btn btn-secondary btn-xs">
+            ✦ ${sugCountBadge > 0 ? `${sugCountBadge} suggerimenti da errori` : "Suggerimenti da errori"}
+          </button>
+          <button type="button" id="btn-cs-print" class="btn btn-secondary btn-xs" ${!cs ? "disabled" : ""}>Stampa / PDF A4</button>
+          <button type="button" id="btn-cs-export-obs" class="btn btn-obsidian btn-xs" ${!cs ? "disabled" : ""}>↗ Salva su Obsidian</button>
+          ${csObsHref ? `<a href="${escapeHtml(csObsHref)}" class="btn btn-ghost btn-xs" title="${escapeHtml(csObsPath)}">Apri nota</a>` : ""}
         </div>
       </div>
 
-      <div class="card">
-        <div class="row-between wrap" style="margin-bottom:10px;">
-          <div>
-            <h3 style="margin:0;">Playbook Strategico d'Esame</h3>
-            <span class="muted small">Miglior strategia di risoluzione usando rigorosamente solo le lezioni nel perimetro sopra.</span>
+      ${suggestDrawerHtml}
+
+      <article id="exam-c2-paper" class="exam-c2-paper">
+        <header class="exam-c2-paper-head">
+          <h2>${escapeHtml(cs?.title || `Formulario Operativo — ${examState.course?.name || ""}`)}</h2>
+          <span class="exam-c2-paper-meta">FOGLIO A4 · ${allowedCount}/${totalCount} LEZIONI${csObsPath ? " · OBSIDIAN" : ""}</span>
+        </header>
+        ${paperInnerHtml}
+      </article>
+
+      <details class="card exam-c2-playbook-details">
+        <summary class="exam-c2-playbook-summary">
+          <span><strong>Profilo Appelli &amp; Playbook Strategico</strong> <span class="muted small">(tempi, archetipi ricorrenti, preferenze corso e ordine d'attacco)</span></span>
+          ${ep.profile_stale ? '<span class="badge badge-warning">Da aggiornare</span>' : prof ? '<span class="badge badge-success">Attivo</span>' : ""}
+        </summary>
+        <div class="exam-c2-playbook-inner">
+          ${_renderScopeBarHtml()}
+          <div class="exam-grid-2">
+            <div class="card">
+              <h3>Preferenze standard del corso</h3>
+              <div class="subform">
+                <label class="inline-label">Durata standard esame scritto (min)
+                  <input id="exam-prof-default-dur" type="number" min="1" max="600" class="input input-sm" style="width:110px;" placeholder="${escapeHtml(durPh)}" value="${escapeHtml(String(defDurVal))}" />
+                </label>
+                <label class="small">Obiettivi operativi predefiniti</label>
+                ${_renderPresetChipsHtml(examState.playbookPrefs, "data-pb-pref")}
+                <label class="small" style="margin-top:6px;">Specifiche personalizzate predefinite</label>
+                <textarea id="exam-prof-default-notes" class="input input-full" rows="2" placeholder="Es. Portare al minimo errori di calcolo e lasciare 10 min di rilettura...">${escapeHtml(examState.playbookNotes)}</textarea>
+                <div class="row-gap" style="justify-content:flex-end;">
+                  <button type="button" id="btn-exam-save-prof-settings" class="btn btn-secondary btn-sm">Salva preferenze corso</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="row-between wrap" style="margin-bottom:8px;">
+                <div>
+                  <h3 style="margin:0;">Profilo degli appelli del corso</h3>
+                  <span class="muted small">Sintesi strutturata di tutti gli esami caricati in archivio.</span>
+                </div>
+                <button type="button" id="btn-exam-analyze-profile" class="btn btn-primary btn-sm" ${totalItems === 0 ? "disabled" : ""}>
+                  ${prof ? (ep.profile_stale ? "Aggiorna Profilo" : "Rianalizza Profilo") : "Analizza appelli"}
+                </button>
+              </div>
+              ${profileBodyHtml}
+            </div>
           </div>
-          <div class="row-gap wrap">
-            <label class="inline-label">Durata (min)
-              <input id="exam-pb-dur" type="number" min="1" max="600" class="input input-sm" style="width:90px;" placeholder="${escapeHtml(durPh)}" value="${escapeHtml(examState.playbookDurationMin)}" />
-            </label>
-            <button type="button" id="btn-exam-generate-playbook" class="btn btn-primary btn-sm" ${(ov.scope_stats?.allowed_count || 0) === 0 ? "disabled" : ""}>Genera Playbook</button>
-            ${prof || pb ? `<button type="button" id="btn-exam-export-playbook" class="btn btn-secondary btn-sm">Esporta su Obsidian (Esami/)</button>` : ""}
+
+          <div class="card">
+            <div class="row-between wrap" style="margin-bottom:10px;">
+              <div>
+                <h3 style="margin:0;">Playbook Strategico d'Esame</h3>
+                <span class="muted small">Miglior strategia usando rigorosamente solo le lezioni nel perimetro.</span>
+              </div>
+              <div class="row-gap wrap">
+                <label class="inline-label">Durata (min)
+                  <input id="exam-pb-dur" type="number" min="1" max="600" class="input input-sm" style="width:90px;" placeholder="${escapeHtml(durPh)}" value="${escapeHtml(examState.playbookDurationMin)}" />
+                </label>
+                <button type="button" id="btn-exam-generate-playbook" class="btn btn-primary btn-sm" ${allowedCount === 0 ? "disabled" : ""}>Genera Playbook</button>
+                ${prof || pb ? `<button type="button" id="btn-exam-export-playbook" class="btn btn-obsidian btn-sm">↗ Esporta Playbook su Obsidian</button>` : ""}
+              </div>
+            </div>
+            ${playbookBodyHtml}
           </div>
         </div>
-        ${playbookBodyHtml}
-      </div>
+      </details>
     `;
   }
 
+  async function _generateCheatsheetBarebones(triggerBtn) {
+    const cid = examState.courseId;
+    if (!cid) return;
+    const jobKey = `exam-cs:${cid}`;
+    const controller = startJob(jobKey, "Generazione Cheatsheet Barebones...");
+    if (triggerBtn) setButtonLoading(triggerBtn, true, "Generazione...");
+    try {
+      const res = await api(`/api/courses/${encodeURIComponent(cid)}/exam/cheatsheet/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scope_mode: examState.scopeMode,
+          range_end_position: examState.scopeMode === "range" ? examState.rangeEndPos : null,
+          manual_lesson_ids: examState.scopeMode === "manual" ? Array.from(examState.manualLessonIds) : [],
+          preserve_user_notes: true,
+          duration_minutes: Number(examState.playbookDurationMin) || null,
+          strategy_prefs: Array.from(examState.playbookPrefs),
+          custom_notes: examState.playbookNotes.trim(),
+          model: document.getElementById("exam-model-select")?.value || getSavedModel("exam_model"),
+        }),
+        signal: controller.signal,
+      });
+      examState.overview.exam_profile = res.exam_profile;
+      toast("Cheatsheet Barebones pronta!");
+      renderWorkspace();
+    } catch (err) {
+      if (err.name !== "AbortError") toast(err.message, "err");
+    } finally {
+      endJob(jobKey);
+      if (triggerBtn) setButtonLoading(triggerBtn, false);
+    }
+  }
+
   function _bindProfileStrategyEvents(container) {
+    // C2 Cheatsheet toolbar & paper actions
+    container.querySelectorAll("[data-cs-mode]").forEach((btn) => {
+      btn.onclick = () => {
+        examState.cheatsheetViewMode = btn.dataset.csMode;
+        renderWorkspace();
+      };
+    });
+
+    const genCsBtn = document.getElementById("btn-cs-generate");
+    if (genCsBtn) genCsBtn.onclick = () => _generateCheatsheetBarebones(genCsBtn);
+    const genCsEmptyBtn = document.getElementById("btn-cs-generate-empty");
+    if (genCsEmptyBtn) genCsEmptyBtn.onclick = () => _generateCheatsheetBarebones(genCsEmptyBtn);
+
+    const addNoteBtn = document.getElementById("btn-cs-add-note");
+    if (addNoteBtn) addNoteBtn.onclick = () => _openCheatsheetNoteModal("");
+    const addNoteEmptyBtn = document.getElementById("btn-cs-add-note-empty");
+    if (addNoteEmptyBtn) addNoteEmptyBtn.onclick = () => _openCheatsheetNoteModal("");
+
+    container.querySelectorAll(".exam-c2-add-sec-note").forEach((b) => {
+      b.onclick = () => _openCheatsheetNoteModal(b.dataset.sec || "");
+    });
+
+    container.querySelectorAll(".btn-cs-note-edit").forEach((b) => {
+      b.onclick = () => {
+        const notes = examState.overview?.exam_profile?.cheatsheet?.margin_notes || [];
+        const found = notes.find((n) => n.id === b.dataset.id);
+        if (found) _openCheatsheetNoteModal(found.section_id || "", found);
+      };
+    });
+
+    container.querySelectorAll(".btn-cs-note-del").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const res = await api(
+            `/api/courses/${encodeURIComponent(examState.courseId)}/exam/cheatsheet/notes/${encodeURIComponent(b.dataset.id)}`,
+            { method: "DELETE" }
+          );
+          examState.overview.exam_profile = res.exam_profile;
+          toast("Nota rimossa");
+          renderWorkspace();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    });
+
+    const sugToggle = document.getElementById("btn-cs-suggest-toggle");
+    if (sugToggle) {
+      sugToggle.onclick = () => {
+        examState.cheatsheetShowSuggestions = !examState.cheatsheetShowSuggestions;
+        renderWorkspace();
+      };
+    }
+    const sugClose = document.getElementById("btn-cs-close-suggest");
+    if (sugClose) {
+      sugClose.onclick = () => {
+        examState.cheatsheetShowSuggestions = false;
+        renderWorkspace();
+      };
+    }
+
+    const runSugBtn = document.getElementById("btn-cs-run-suggest");
+    if (runSugBtn) {
+      runSugBtn.onclick = async () => {
+        const cid = examState.courseId;
+        const jobKey = `exam-cs-sug:${cid}`;
+        const controller = startJob(jobKey, "Analisi errori per Cheatsheet...");
+        setButtonLoading(runSugBtn, true, "Analisi...");
+        try {
+          const res = await api(`/api/courses/${encodeURIComponent(cid)}/exam/cheatsheet/suggest`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              scope_mode: examState.scopeMode,
+              range_end_position: examState.scopeMode === "range" ? examState.rangeEndPos : null,
+              manual_lesson_ids: examState.scopeMode === "manual" ? Array.from(examState.manualLessonIds) : [],
+              model: document.getElementById("exam-model-select")?.value || getSavedModel("exam_model"),
+            }),
+            signal: controller.signal,
+          });
+          if (res.exam_profile) examState.overview.exam_profile = res.exam_profile;
+          if (res.message) toast(res.message);
+          else toast(`${(res.suggestions || []).length} suggerimenti pronti!`);
+          renderWorkspace();
+        } catch (err) {
+          if (err.name !== "AbortError") toast(err.message, "err");
+        } finally {
+          endJob(jobKey);
+          setButtonLoading(runSugBtn, false);
+        }
+      };
+    }
+
+    container.querySelectorAll(".btn-cs-sug-apply").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const res = await api(
+            `/api/courses/${encodeURIComponent(examState.courseId)}/exam/cheatsheet/suggestions/${encodeURIComponent(b.dataset.id)}/apply`,
+            { method: "POST" }
+          );
+          examState.overview.exam_profile = res.exam_profile;
+          examState.cheatsheetViewMode = "notes";
+          toast("Nota aggiunta al margine!");
+          renderWorkspace();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    });
+
+    container.querySelectorAll(".btn-cs-sug-dismiss").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const res = await api(
+            `/api/courses/${encodeURIComponent(examState.courseId)}/exam/cheatsheet/suggestions/${encodeURIComponent(b.dataset.id)}`,
+            { method: "DELETE" }
+          );
+          examState.overview.exam_profile = res.exam_profile;
+          renderWorkspace();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    });
+
+    const printBtn = document.getElementById("btn-cs-print");
+    if (printBtn) {
+      printBtn.onclick = () => window.print();
+    }
+
+    const expCsBtn = document.getElementById("btn-cs-export-obs");
+    if (expCsBtn) {
+      expCsBtn.onclick = async () => {
+        setButtonLoading(expCsBtn, true, "Salvo...");
+        try {
+          const res = await api(
+            `/api/courses/${encodeURIComponent(examState.courseId)}/exam/cheatsheet/export-obsidian`,
+            { method: "POST" }
+          );
+          if (res.exam_profile) examState.overview.exam_profile = res.exam_profile;
+          const svgTxt = res.svg_count ? ` (${res.svg_count} schemi SVG)` : "";
+          toast(`Cheatsheet salvata su Obsidian: ${res.rel_path}${svgTxt}`);
+          renderWorkspace();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          setButtonLoading(expCsBtn, false);
+        }
+      };
+    }
+
     container.querySelectorAll("[data-pb-pref]").forEach((btn) => {
       btn.onclick = () => {
         const pid = btn.dataset.pbPref;
@@ -1791,60 +2627,169 @@
     const ov = examState.overview || {};
     const materials = ov.materials || [];
     const allItems = ov.items || [];
-    const filteredItems = allItems.filter((it) => {
+    const folder = examState.course?.obsidian_folder || "";
+    const stats = ov.scope_stats || {};
+    const readiness = stats.readiness || {};
+    const lessons = ov.lessons || [];
+    const sm = examState.scopeMode;
+
+    // Validate currently selected material
+    const selectedMat =
+      examState.archiveSelectedMaterialId !== "all"
+        ? materials.find((m) => m.id === examState.archiveSelectedMaterialId) || null
+        : null;
+    if (examState.archiveSelectedMaterialId !== "all" && !selectedMat) {
+      examState.archiveSelectedMaterialId = "all";
+    }
+
+    // Count items per material
+    const countByMat = new Map();
+    for (const it of allItems) {
+      const mid = String(it.material_id || "");
+      countByMat.set(mid, (countByMat.get(mid) || 0) + 1);
+    }
+
+    const q = (examState.archiveSearchQuery || "").trim().toLowerCase();
+    const scopedToMat = selectedMat
+      ? allItems.filter((it) => it.material_id === selectedMat.id)
+      : allItems;
+    const matReadiness = { pronto: 0, parziale: 0, futuro: 0, da_mappare: 0 };
+    for (const it of scopedToMat) {
+      const k = it.readiness || "da_mappare";
+      matReadiness[k] = (matReadiness[k] || 0) + 1;
+    }
+
+    const filteredItems = scopedToMat.filter((it) => {
       if (examState.filterType !== "all" && it.item_type !== examState.filterType) return false;
       if (examState.filterReadiness !== "all" && it.readiness !== examState.filterReadiness) return false;
+      if (q) {
+        const hay = `${it.title || ""} ${(it.topics || []).join(" ")} ${it.prompt_md || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
 
-    const materialsHtml =
-      materials.length === 0
-        ? '<div class="muted small">Nessun file o raccolta ancora caricata per questo corso.</div>'
-        : materials
-            .map((m) => {
-              const stCls =
-                m.extraction_status === "ready"
-                  ? "badge-success"
-                  : m.extraction_status === "failed"
-                  ? "badge-danger"
-                  : "badge-warning";
-              const stTxt =
-                m.extraction_status === "ready"
-                  ? "Estratto"
-                  : m.extraction_status === "failed"
-                  ? "Errore"
-                  : m.extraction_status === "uploaded"
-                  ? "In coda..."
-                  : "Estrazione Vision...";
-              return `
-                <div class="vault-list-item wrap">
-                  <div>
-                    <strong>${escapeHtml(m.title)}</strong>
-                    <div class="row-gap wrap" style="margin-top:4px;">
-                      <span class="badge ${stCls}">${stTxt}</span>
-                      <span class="badge badge-muted">${escapeHtml(m.exam_type)}</span>
-                      ${m.exam_date ? `<span class="badge badge-muted">${escapeHtml(m.exam_date)}</span>` : ""}
-                      ${m.duration_minutes ? `<span class="badge badge-accent">⏱ ${escapeHtml(String(m.duration_minutes))} min</span>` : ""}
-                      ${m.has_solution ? '<span class="badge badge-accent">Con soluzioni</span>' : ""}
-                    </div>
-                    ${m.extraction_error ? `<div class="small" style="color:var(--danger);margin-top:4px;">${escapeHtml(m.extraction_error)}</div>` : ""}
-                  </div>
-                  <div class="row-gap">
-                    <button type="button" class="btn btn-ghost btn-xs btn-mat-edit" data-id="${escapeHtml(m.id)}">Modifica</button>
-                    <button type="button" class="btn btn-secondary btn-xs btn-mat-reextract" data-id="${escapeHtml(m.id)}">Riestrai</button>
-                    <button type="button" class="btn btn-danger-ghost btn-xs btn-mat-delete" data-id="${escapeHtml(m.id)}">Elimina</button>
-                  </div>
-                </div>`;
-            })
-            .join("");
+    const materialsListHtml = materials
+      .map((m) => {
+        const isActive = selectedMat && selectedMat.id === m.id;
+        const mCnt = countByMat.get(String(m.id)) || 0;
+        const dotCls =
+          m.extraction_status === "ready"
+            ? "is-ready"
+            : m.extraction_status === "failed"
+            ? "is-err"
+            : "is-busy";
+        const stTxt =
+          m.extraction_status === "ready"
+            ? "Pronto"
+            : m.extraction_status === "failed"
+            ? "Errore"
+            : m.extraction_status === "uploaded"
+            ? "In coda"
+            : "In corso";
+        const metaBits = [
+          `${mCnt} es.`,
+          m.duration_minutes ? `${m.duration_minutes} min` : "",
+          m.exam_date || "",
+          m.has_solution ? "Soluzioni OK" : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `
+          <div class="exam-a2-mat-row ${isActive ? "active" : ""}" data-select-mat="${escapeHtml(m.id)}">
+            <div class="exam-a2-mat-top">
+              <span class="exam-a2-status-dot ${dotCls}" aria-hidden="true"></span>
+              <strong class="exam-a2-mat-title" title="${escapeHtml(m.title)}">${escapeHtml(m.title)}</strong>
+              <span class="exam-a2-mat-actions">
+                <button type="button" class="exam-a2-icon-btn btn-mat-edit" data-id="${escapeHtml(m.id)}" title="Modifica metadati">✎</button>
+                <button type="button" class="exam-a2-icon-btn btn-mat-reextract" data-id="${escapeHtml(m.id)}" title="Riestrai">↻</button>
+                <button type="button" class="exam-a2-icon-btn is-danger btn-mat-delete" data-id="${escapeHtml(m.id)}" title="Elimina">✕</button>
+              </span>
+            </div>
+            <div class="exam-a2-mat-bottom">
+              <span class="muted small">${escapeHtml(metaBits || m.exam_type)}</span>
+              <span class="badge ${m.extraction_status === "ready" ? "badge-success" : m.extraction_status === "failed" ? "badge-danger" : "badge-warning"}">${stTxt}</span>
+            </div>
+            ${m.extraction_error ? `<div class="small" style="color:var(--danger);margin-top:4px;">${escapeHtml(m.extraction_error)}</div>` : ""}
+          </div>`;
+      })
+      .join("");
+
+    const upTab = examState.archiveUploadTab;
+    const uploadFormHtml = examState.archiveUploadFormOpen
+      ? `
+        <div class="exam-a2-upload-form">
+          <div class="row-between wrap">
+            <div class="row-gap">
+              <button type="button" class="btn btn-xs ${upTab === "files" ? "btn-primary" : "btn-secondary"}" data-uptab="files">PDF / Foto</button>
+              <button type="button" class="btn btn-xs ${upTab === "text" ? "btn-primary" : "btn-secondary"}" data-uptab="text">Testo</button>
+              <button type="button" class="btn btn-xs ${upTab === "obsidian" ? "btn-primary" : "btn-secondary"}" data-uptab="obsidian">Obsidian</button>
+            </div>
+            <button type="button" id="btn-a2-close-upload" class="btn btn-ghost btn-xs" title="Chiudi form">✕</button>
+          </div>
+          <input id="exam-up-title" type="text" class="input input-full input-sm" placeholder="Titolo (es. Appello 12/06/2025)" />
+          <div class="row-gap wrap">
+            <select id="exam-up-type" class="input input-sm" style="flex:1;min-width:95px;">
+              <option value="scritto">Scritto</option>
+              <option value="orale">Orale</option>
+              <option value="misto">Misto</option>
+            </select>
+            <input id="exam-up-dur" type="number" min="1" max="600" class="input input-sm" style="width:90px;" placeholder="Min" title="Durata prova (min)" />
+          </div>
+          <div class="row-gap wrap">
+            <input id="exam-up-date" type="date" class="input input-sm" style="flex:1;" title="Data appello" />
+            <label class="checkbox-label small">
+              <input id="exam-up-hassol" type="checkbox" />
+              <span>Soluzioni</span>
+            </label>
+          </div>
+          ${
+            upTab === "files"
+              ? `<input id="exam-up-files" type="file" multiple accept=".pdf,image/*" class="input input-full input-sm" />
+                 <div id="exam-up-files-info" class="muted small">Puoi selezionare anche 5–15 PDF insieme.</div>
+                 <div class="row-gap wrap">
+                   <label class="checkbox-label small">
+                     <input type="radio" name="exam-up-mode" value="separate" ${examState.archiveUploadMode !== "single" ? "checked" : ""} />
+                     <span>Esami distinti</span>
+                   </label>
+                   <label class="checkbox-label small">
+                     <input type="radio" name="exam-up-mode" value="single" ${examState.archiveUploadMode === "single" ? "checked" : ""} />
+                     <span>Unisci in 1 esame</span>
+                   </label>
+                 </div>
+                 <button type="button" id="btn-exam-upload-files" class="btn btn-primary btn-sm btn-full">Carica ed estrai</button>`
+              : upTab === "text"
+              ? `<textarea id="exam-up-rawtext" class="input input-full input-sm" rows="4" placeholder="Incolla tracce o domande d'orale..."></textarea>
+                 <label class="checkbox-label small">
+                   <input id="exam-up-autosplit" type="checkbox" checked />
+                   <span>Estrai e mappa alle lezioni</span>
+                 </label>
+                 <button type="button" id="btn-exam-upload-text" class="btn btn-primary btn-sm btn-full">Salva ed estrai</button>`
+              : `<button type="button" id="btn-exam-pick-obs" class="btn btn-secondary btn-sm btn-full">Scegli note Obsidian...</button>
+                 <span id="exam-obs-picked-label" class="muted small">${escapeHtml(examState.obsidianSelectedPaths.size > 1 ? `${examState.obsidianSelectedPaths.size} note selezionate` : examState.obsidianRelPath || "Nessuna nota selezionata")}</span>
+                 <label class="checkbox-label small">
+                   <input id="exam-up-autosplit" type="checkbox" checked />
+                   <span>Estrai e mappa alle lezioni</span>
+                 </label>
+                 <button type="button" id="btn-exam-upload-obs" class="btn btn-primary btn-sm btn-full">Importa ed estrai</button>`
+          }
+        </div>`
+      : "";
+
+    const rangeOpts = lessons
+      .map((l) => {
+        const pref = l.number_prefix ? `${l.number_prefix} ` : "";
+        const sel = Number(examState.rangeEndPos) === Number(l.position) ? "selected" : "";
+        return `<option value="${l.position}" ${sel}>Fino a ${escapeHtml(pref + l.title)}</option>`;
+      })
+      .join("");
 
     const itemsHtml =
       filteredItems.length === 0
-        ? '<div class="muted small">Nessun esercizio o domanda corrisponde ai filtri attuali.</div>'
+        ? '<div class="card muted small" style="text-align:center;padding:24px;">Nessun esercizio o domanda corrisponde ai filtri attuali.</div>'
         : filteredItems
             .map((it) => {
               const isSel = examState.selectedItemIds.has(it.id);
-              const folder = examState.course?.obsidian_folder || "";
               return `
                 <div class="exam-item-card ${isSel ? "selected" : ""}">
                   <div class="exam-item-head">
@@ -1881,110 +2826,208 @@
             })
             .join("");
 
-    const upTab = examState.archiveUploadTab;
+    const headTitle = selectedMat
+      ? escapeHtml(selectedMat.title)
+      : `Tutti gli esercizi (${allItems.length})`;
+    const headSub = selectedMat
+      ? [
+          selectedMat.duration_minutes ? `${selectedMat.duration_minutes} min` : "",
+          `${scopedToMat.length} esercizi estratti`,
+          selectedMat.has_solution ? "Con soluzioni" : "",
+          selectedMat.exam_date || "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : `${materials.length} appelli · ${stats.allowed_count || 0}/${stats.total_count || 0} lezioni nel perimetro`;
+
+    const selBarHtml =
+      examState.selectedItemIds.size > 0
+        ? `<div class="exam-a2-selection-bar">
+             <span><strong>${examState.selectedItemIds.size}</strong> ${examState.selectedItemIds.size === 1 ? "esercizio selezionato" : "esercizi selezionati"}</span>
+             <div class="row-gap">
+               <button type="button" id="btn-a2-clear-sel" class="btn btn-ghost btn-xs">Deseleziona</button>
+               <button type="button" id="btn-exam-use-selected" class="btn btn-primary btn-sm">Allenati sui ${examState.selectedItemIds.size} selezionati →</button>
+             </div>
+           </div>`
+        : "";
+
     return `
-      ${_renderScopeBarHtml()}
-      <div class="exam-grid-2">
-        <div class="card">
-          <h3>Carica vecchio scritto o domande d'orale</h3>
-          <div class="row-gap wrap" style="margin-bottom:10px;">
-            <button type="button" class="btn btn-sm ${upTab === "files" ? "btn-primary" : "btn-secondary"}" data-uptab="files">PDF / Foto</button>
-            <button type="button" class="btn btn-sm ${upTab === "text" ? "btn-primary" : "btn-secondary"}" data-uptab="text">Testo / Markdown</button>
-            <button type="button" class="btn btn-sm ${upTab === "obsidian" ? "btn-primary" : "btn-secondary"}" data-uptab="obsidian">Nota Obsidian</button>
-          </div>
-          <div class="subform">
-            <input id="exam-up-title" type="text" class="input input-full" placeholder="Titolo (es. Appello 12/06/2025)" />
-            <div class="row-gap wrap">
-              <select id="exam-up-type" class="input input-sm">
-                <option value="scritto">Scritto</option>
-                <option value="orale">Orale</option>
-                <option value="misto">Misto (Scritto + Orale)</option>
-              </select>
-              <input id="exam-up-date" type="date" class="input input-sm" title="Data appello (opzionale)" />
-              <input id="exam-up-dur" type="number" min="1" max="600" class="input input-sm" style="width:105px;" placeholder="Durata (min)" title="Durata prova scritta in minuti (opzionale, rilevata anche in automatico dall'AI)" />
-              <label class="checkbox-label">
-                <input id="exam-up-hassol" type="checkbox" />
-                <span>Contiene già soluzioni</span>
-              </label>
+      <div class="exam-a2-layout">
+        <aside class="exam-a2-left">
+          <div class="card exam-a2-upload-card">
+            <div id="exam-a2-dropzone" class="exam-a2-dropzone">
+              <span class="small"><strong>Trascina PDF, foto o tracce</strong></span>
+              <input id="exam-a2-quick-files" type="file" multiple accept=".pdf,image/*" class="hidden" />
+              <div class="row-gap wrap" style="justify-content:center;">
+                <button type="button" class="btn btn-secondary btn-xs btn-a2-open-up" data-upopen="text">Testo</button>
+                <button type="button" class="btn btn-secondary btn-xs btn-a2-open-up" data-upopen="obsidian">Obsidian</button>
+                <button type="button" class="btn btn-primary btn-xs btn-a2-open-up" data-upopen="files">+ Carica</button>
+              </div>
             </div>
-            ${
-              upTab === "files"
-                ? `<input id="exam-up-files" type="file" multiple accept=".pdf,image/*" class="input input-full" />
-                   <div id="exam-up-files-info" class="muted small">Puoi selezionare anche 5–15 PDF insieme: verranno accodati automaticamente.</div>
-                   <div class="row-gap wrap">
-                     <label class="checkbox-label" style="font-size:12px;">
-                       <input type="radio" name="exam-up-mode" value="separate" ${examState.archiveUploadMode !== "single" ? "checked" : ""} />
-                       <span>Ogni file è un esame distinto</span>
-                     </label>
-                     <label class="checkbox-label" style="font-size:12px;">
-                       <input type="radio" name="exam-up-mode" value="single" ${examState.archiveUploadMode === "single" ? "checked" : ""} />
-                       <span>Unisci i file in un unico esame (più pagine/foto)</span>
-                     </label>
-                   </div>
-                   <button type="button" id="btn-exam-upload-files" class="btn btn-primary btn-sm">Carica ed estrai esercizi</button>`
-                : upTab === "text"
-                ? `<textarea id="exam-up-rawtext" class="input input-full" rows="5" placeholder="Incolla il testo dei vecchi scritti o l'elenco delle domande d'orale..."></textarea>
-                   <label class="checkbox-label">
-                     <input id="exam-up-autosplit" type="checkbox" checked />
-                     <span>Estrai e mappa automaticamente i singoli esercizi alle lezioni</span>
-                   </label>
-                   <button type="button" id="btn-exam-upload-text" class="btn btn-primary btn-sm">Salva ed estrai</button>`
-                : `<div class="row-gap wrap">
-                     <button type="button" id="btn-exam-pick-obs" class="btn btn-secondary btn-sm">Scegli note Obsidian (anche multiple)...</button>
-                     <span id="exam-obs-picked-label" class="muted small">${escapeHtml(examState.obsidianSelectedPaths.size > 1 ? `${examState.obsidianSelectedPaths.size} note selezionate` : examState.obsidianRelPath || "Nessuna nota selezionata")}</span>
-                   </div>
-                   <label class="checkbox-label">
-                     <input id="exam-up-autosplit" type="checkbox" checked />
-                     <span>Estrai e mappa automaticamente i singoli esercizi alle lezioni</span>
-                   </label>
-                   <button type="button" id="btn-exam-upload-obs" class="btn btn-primary btn-sm">Importa ed estrai</button>`
-            }
+            ${uploadFormHtml}
           </div>
-        </div>
 
-        <div class="card">
-          <h3>Materiali caricati (${materials.length})</h3>
-          <div style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto;">
-            ${materialsHtml}
+          <div class="card exam-a2-materials-card">
+            <div class="exam-a2-mat-header">
+              <h3>Appelli &amp; Raccolte</h3>
+              <span class="muted small">${materials.length}</span>
+            </div>
+            <div class="exam-a2-mat-list">
+              <div class="exam-a2-mat-row is-all ${!selectedMat ? "active" : ""}" data-select-mat="all">
+                <div class="exam-a2-mat-top">
+                  <strong>Tutti gli esercizi (${allItems.length})</strong>
+                  <span class="badge badge-success">${readiness.pronto || 0} Pronti</span>
+                </div>
+              </div>
+              ${materialsListHtml || '<div class="muted small" style="padding:8px 4px;">Nessun appello caricato ancora.</div>'}
+            </div>
           </div>
-        </div>
-      </div>
+        </aside>
 
-      <div class="card">
-        <div class="row-between wrap" style="margin-bottom:12px;">
-          <div>
-            <h3 style="margin:0;">Banca esercizi &amp; domande (${filteredItems.length}/${allItems.length})</h3>
-            <span class="muted small">Seleziona uno o più item se vuoi generare varianti mirate o svolgerli così come sono.</span>
+        <div class="exam-a2-right">
+          <div class="card exam-a2-head-card">
+            <div class="row-between wrap" style="gap:10px;">
+              <div>
+                <h3 style="margin:0;font-size:15px;">${headTitle}</h3>
+                <div class="muted small">${escapeHtml(headSub)}</div>
+              </div>
+              <div class="row-gap wrap">
+                <select id="exam-a2-scope-select" class="input input-sm" title="Perimetro lezioni studiate">
+                  <option value="completed" ${sm === "completed" ? "selected" : ""}>Perimetro: Solo completate</option>
+                  <option value="completed_and_in_progress" ${sm === "completed_and_in_progress" ? "selected" : ""}>Perimetro: Completate + In corso</option>
+                  <option value="range" ${sm === "range" ? "selected" : ""}>Perimetro: Esonero (1…N)</option>
+                  <option value="manual" ${sm === "manual" ? "selected" : ""}>Perimetro: Manuale (${examState.manualLessonIds.size})</option>
+                  <option value="all" ${sm === "all" ? "selected" : ""}>Perimetro: Tutto il corso</option>
+                </select>
+                ${sm === "range" && lessons.length > 0 ? `<select id="exam-range-select" class="input input-sm">${rangeOpts}</select>` : ""}
+                <button type="button" id="btn-exam-add-item" class="btn btn-secondary btn-xs">+ Manuale</button>
+              </div>
+            </div>
+
+            <div class="exam-a2-filters-row">
+              <div class="exam-a2-r-pills" role="group" aria-label="Filtro copertura">
+                <button type="button" class="exam-a2-rpill ${examState.filterReadiness === "all" ? "active" : ""}" data-rfilter="all">Tutte (${scopedToMat.length})</button>
+                <button type="button" class="exam-a2-rpill is-ok ${examState.filterReadiness === "pronto" ? "active" : ""}" data-rfilter="pronto">Pronti (${matReadiness.pronto || 0})</button>
+                <button type="button" class="exam-a2-rpill is-warn ${examState.filterReadiness === "parziale" ? "active" : ""}" data-rfilter="parziale">Parziali (${matReadiness.parziale || 0})</button>
+                <button type="button" class="exam-a2-rpill is-obs ${examState.filterReadiness === "futuro" ? "active" : ""}" data-rfilter="futuro">Fuori (${matReadiness.futuro || 0})</button>
+              </div>
+              <div class="row-gap wrap">
+                <select id="exam-filter-type" class="input input-sm">
+                  <option value="all" ${examState.filterType === "all" ? "selected" : ""}>Tutti i tipi</option>
+                  <option value="scritto" ${examState.filterType === "scritto" ? "selected" : ""}>Solo Scritto</option>
+                  <option value="orale" ${examState.filterType === "orale" ? "selected" : ""}>Solo Orale</option>
+                </select>
+                <input id="exam-archive-search" type="search" class="input input-sm" style="width:190px;" placeholder="Cerca traccia o tema…" value="${escapeHtml(examState.archiveSearchQuery)}" />
+              </div>
+            </div>
           </div>
-          <div class="row-gap wrap">
-            <select id="exam-filter-type" class="input input-sm">
-              <option value="all" ${examState.filterType === "all" ? "selected" : ""}>Tutti i tipi</option>
-              <option value="scritto" ${examState.filterType === "scritto" ? "selected" : ""}>Solo Scritto</option>
-              <option value="orale" ${examState.filterType === "orale" ? "selected" : ""}>Solo Orale</option>
-            </select>
-            <select id="exam-filter-readiness" class="input input-sm">
-              <option value="all" ${examState.filterReadiness === "all" ? "selected" : ""}>Tutte le coperture</option>
-              <option value="pronto" ${examState.filterReadiness === "pronto" ? "selected" : ""}>Solo Pronti (100%)</option>
-              <option value="parziale" ${examState.filterReadiness === "parziale" ? "selected" : ""}>Parziali (Misti)</option>
-              <option value="futuro" ${examState.filterReadiness === "futuro" ? "selected" : ""}>Fuori perimetro</option>
-              <option value="da_mappare" ${examState.filterReadiness === "da_mappare" ? "selected" : ""}>Da mappare</option>
-            </select>
-            <button type="button" id="btn-exam-add-item" class="btn btn-secondary btn-sm">+ Aggiungi manuale</button>
-            ${
-              examState.selectedItemIds.size > 0
-                ? `<button type="button" id="btn-exam-use-selected" class="btn btn-primary btn-sm">Allenati sui ${examState.selectedItemIds.size} selezionati →</button>`
-                : ""
-            }
+
+          <div class="exam-a2-items-list">
+            ${itemsHtml}
           </div>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:12px;">
-          ${itemsHtml}
+
+          ${selBarHtml}
         </div>
       </div>
     `;
   }
 
   function _bindArchiveEvents(container) {
+    // A2 Dropzone & Upload drawer toggles
+    const dz = document.getElementById("exam-a2-dropzone");
+    if (dz) {
+      dz.ondragover = (e) => {
+        e.preventDefault();
+        dz.classList.add("is-dragover");
+      };
+      dz.ondragleave = () => dz.classList.remove("is-dragover");
+      dz.ondrop = (e) => {
+        e.preventDefault();
+        dz.classList.remove("is-dragover");
+        if (e.dataTransfer?.files?.length) _quickUploadFilesFromCockpit(e.dataTransfer.files);
+      };
+    }
+
+    container.querySelectorAll(".btn-a2-open-up").forEach((b) => {
+      b.onclick = () => {
+        const nextTab = b.dataset.upopen;
+        if (examState.archiveUploadFormOpen && examState.archiveUploadTab === nextTab) {
+          examState.archiveUploadFormOpen = false;
+        } else {
+          examState.archiveUploadTab = nextTab;
+          examState.archiveUploadFormOpen = true;
+        }
+        renderWorkspace();
+      };
+    });
+    const closeUpBtn = document.getElementById("btn-a2-close-upload");
+    if (closeUpBtn) {
+      closeUpBtn.onclick = () => {
+        examState.archiveUploadFormOpen = false;
+        renderWorkspace();
+      };
+    }
+
+    // Master-detail material selection
+    container.querySelectorAll("[data-select-mat]").forEach((row) => {
+      row.onclick = () => {
+        examState.archiveSelectedMaterialId = row.dataset.selectMat;
+        renderWorkspace();
+      };
+    });
+
+    // Inline scope switcher
+    const a2Scope = document.getElementById("exam-a2-scope-select");
+    if (a2Scope) {
+      a2Scope.onchange = async () => {
+        const next = a2Scope.value;
+        if (next === "manual") {
+          _openManualScopeModal();
+          return;
+        }
+        examState.scopeMode = next;
+        if (next === "range" && examState.rangeEndPos == null) {
+          const lessons = examState.overview?.lessons || [];
+          const lastDone = [...lessons].reverse().find((l) => l.status === "completata" || l.status === "in_corso");
+          examState.rangeEndPos = lastDone ? lastDone.position : lessons[lessons.length - 1]?.position || 1;
+        }
+        await refreshOverview();
+      };
+    }
+
+    // Readiness filter pills
+    container.querySelectorAll("[data-rfilter]").forEach((b) => {
+      b.onclick = () => {
+        examState.filterReadiness = b.dataset.rfilter;
+        renderWorkspace();
+      };
+    });
+
+    // Search input (preserve focus)
+    const searchIn = document.getElementById("exam-archive-search");
+    if (searchIn) {
+      searchIn.oninput = () => {
+        examState.archiveSearchQuery = searchIn.value;
+        const pos = searchIn.selectionStart;
+        renderWorkspace();
+        const ref = document.getElementById("exam-archive-search");
+        if (ref) {
+          ref.focus();
+          try {
+            ref.setSelectionRange(pos, pos);
+          } catch {}
+        }
+      };
+    }
+
+    const clearSelBtn = document.getElementById("btn-a2-clear-sel");
+    if (clearSelBtn) {
+      clearSelBtn.onclick = () => {
+        examState.selectedItemIds.clear();
+        renderWorkspace();
+      };
+    }
+
     container.querySelectorAll("[data-uptab]").forEach((b) => {
       b.onclick = () => {
         examState.archiveUploadTab = b.dataset.uptab;
@@ -2144,14 +3187,16 @@
     }
 
     container.querySelectorAll(".btn-mat-edit").forEach((b) => {
-      b.onclick = () => {
+      b.onclick = (e) => {
+        e.stopPropagation();
         const mat = (examState.overview?.materials || []).find((x) => x.id === b.dataset.id);
         if (mat) _openEditMaterialModal(mat);
       };
     });
 
     container.querySelectorAll(".btn-mat-reextract").forEach((b) => {
-      b.onclick = async () => {
+      b.onclick = async (e) => {
+        e.stopPropagation();
         try {
           await api(`/api/exam/materials/${encodeURIComponent(b.dataset.id)}/reextract`, { method: "POST" });
           toast("Riestrazione avviata");
@@ -2163,9 +3208,13 @@
     });
 
     container.querySelectorAll(".btn-mat-delete").forEach((b) => {
-      b.onclick = async () => {
+      b.onclick = async (e) => {
+        e.stopPropagation();
         try {
           await api(`/api/exam/materials/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+          if (examState.archiveSelectedMaterialId === b.dataset.id) {
+            examState.archiveSelectedMaterialId = "all";
+          }
           toast("Materiale rimosso");
           await refreshOverview();
         } catch (err) {
@@ -2318,51 +3367,137 @@
     }
   }
 
+  function _renderMiniCheatsheetHtml(folder) {
+    const cs = examState.overview?.exam_profile?.cheatsheet || null;
+    if (!cs || (!(cs.sections || []).length && !(cs.margin_notes || []).length)) {
+      return `
+        <div class="exam-s-mini-empty">
+          <p class="small">Nessuna Cheatsheet ancora creata per questo corso.</p>
+          <button type="button" id="btn-sess-goto-cs" class="btn btn-primary btn-xs">✦ Crea Cheatsheet Barebones →</button>
+        </div>
+      `;
+    }
+    const sections = cs.sections || [];
+    const notes = cs.margin_notes || [];
+    const secHtml = sections
+      .map((sec, idx) => {
+        const rowsHtml = (sec.rows || []).length
+          ? `<table class="exam-c2-table exam-s-mini-table">
+               <tbody>
+                 ${(sec.rows || [])
+                   .map(
+                     (r) => `<tr class="${r.warning_highlight ? "is-warn" : ""}">
+                       <td class="exam-c2-td-lbl">${_renderInlineMdMath(r.label || "", folder)}</td>
+                       <td class="exam-c2-td-form">${_renderInlineMdMath(r.formula_md || "", folder)}</td>
+                     </tr>`
+                   )
+                   .join("")}
+               </tbody>
+             </table>`
+          : "";
+        const formulasHtml = sec.formulas_md
+          ? `<div class="exam-c2-formulas exam-s-mini-formulas markdown-body">${renderMarkdownWithMath(sec.formulas_md, folder)}</div>`
+          : "";
+        const svgHtml = sec.svg_diagram
+          ? `<figure class="exam-c2-svg-box exam-s-mini-svg">${sec.svg_diagram}</figure>`
+          : "";
+        const ruleHtml = sec.rule_md
+          ? `<div class="exam-c2-rule exam-s-mini-rule"><strong>Regola:</strong> ${_renderInlineMdMath(sec.rule_md, folder)}</div>`
+          : "";
+        return `
+          <div class="exam-s-mini-sec">
+            <h5>${idx + 1}. ${_renderInlineMdMath(sec.title || `Sezione ${idx + 1}`, folder)}</h5>
+            ${rowsHtml}
+            ${formulasHtml}
+            ${svgHtml}
+            ${ruleHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    const notesHtml = notes
+      .map((n) => {
+        const isWarn = n.kind === "warning";
+        const headTitle = n.title || (isWarn ? "ATTENZIONE!!!" : n.kind === "unit" ? "Unità" : n.kind === "sign" ? "Segni" : "Nota");
+        return `
+          <div class="exam-c2-margin-card ${isWarn ? "is-warning" : ""} exam-s-mini-note">
+            <div class="exam-c2-mc-head"><strong>${_renderInlineMdMath(headTitle, folder)}</strong></div>
+            ${n.body_md ? `<div class="exam-c2-mc-body">${renderMarkdownWithMath(n.body_md, folder)}</div>` : ""}
+          </div>`;
+      })
+      .join("");
+
+    return `
+      <div class="exam-s-mini-paper">
+        <div class="exam-s-mini-paper-head">
+          <strong>${escapeHtml(cs.title || "Formulario Rapido")}</strong>
+          <span>CARTA A4</span>
+        </div>
+        ${secHtml}
+        ${notesHtml ? `<div class="exam-s-mini-notes">${notesHtml}</div>` : ""}
+      </div>
+    `;
+  }
+
   function _renderSessionsHtml() {
     const ov = examState.overview || {};
     const sessions = ov.sessions || [];
     const sess = examState.activeSession;
     const folder = examState.course?.obsidian_folder || "";
+    const leftCollapsed = Boolean(examState.sessionsHistoryCollapsed);
+    const rightOpen = Boolean(examState.sessionsAssistantOpen);
+    const aTab = examState.sessionsAssistantTab === "qa" ? "qa" : "cheatsheet";
 
     const historyHtml =
       sessions.length === 0
-        ? '<div class="muted small">Nessuna sessione salvata. Avvia una prova dal Generatore.</div>'
+        ? '<div class="muted small" style="padding:8px 4px;">Nessuna sessione salvata.</div>'
         : sessions
             .map((s) => {
               const active = sess && sess.id === s.id;
               const scoreLbl =
-                s.evaluation?.score_30 !== undefined ? ` · ${s.evaluation.score_30}/30` : "";
-              const stCls =
-                s.status === "completata"
-                  ? "badge-success"
-                  : s.status === "failed"
-                  ? "badge-danger"
-                  : "badge-warning";
-              const stTxt =
+                s.evaluation?.score_30 !== undefined ? `${s.evaluation.score_30}/30` : "";
+              const statusTxt =
                 s.status === "generating"
-                  ? "In generazione..."
+                  ? "Generazione…"
                   : s.status === "failed"
                   ? "Errore"
-                  : s.status;
+                  : s.status === "completata"
+                  ? scoreLbl || "Completata"
+                  : `In corso · ${s.exercise_count || 0} es.`;
               return `
-                <div class="vault-list-item ${active ? "selected" : ""}" style="cursor:pointer;">
-                  <div class="exam-sess-open" data-id="${escapeHtml(s.id)}" style="flex:1;">
-                    <strong>${escapeHtml(s.title)}</strong>
-                    <div class="row-gap wrap" style="margin-top:3px;">
-                      <span class="badge badge-accent">${escapeHtml(_modeLabel(s.mode))}</span>
-                      <span class="badge badge-muted">${escapeHtml(s.difficulty || "esame")}${escapeHtml(scoreLbl)}</span>
-                      <span class="badge ${stCls}">${escapeHtml(stTxt)}</span>
+                <div class="exam-s-hist-row ${active ? "active" : ""}" data-sess-id="${escapeHtml(s.id)}">
+                  <div class="exam-sess-open" data-id="${escapeHtml(s.id)}" style="flex:1;min-width:0;">
+                    <strong class="exam-s-hist-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</strong>
+                    <div class="exam-s-hist-meta">
+                      <span class="${s.status === "completata" ? "is-ok" : s.status === "failed" ? "is-err" : "is-warn"}">${escapeHtml(statusTxt)}</span>
+                      ${s.obsidian_rel_path ? '<span class="is-obs">· Obsidian</span>' : ""}
                     </div>
                   </div>
-                  <button type="button" class="btn btn-danger-ghost btn-xs btn-sess-del" data-id="${escapeHtml(s.id)}">✕</button>
+                  <button type="button" class="exam-a2-icon-btn is-danger btn-sess-del" data-id="${escapeHtml(s.id)}" title="Elimina sessione">✕</button>
                 </div>`;
             })
             .join("");
 
-    let runnerHtml = '<div class="card muted">Seleziona una sessione dallo storico o generane una nuova.</div>';
+    let runnerHtml = `
+      <div class="card exam-s-empty-card">
+        <h3>Nessuna sessione aperta</h3>
+        <p class="muted small">Seleziona una sessione dallo storico a sinistra oppure avvia una nuova prova dal Cockpit.</p>
+        <button type="button" id="btn-sess-empty-new" class="btn btn-primary btn-sm">+ Nuova simulazione</button>
+      </div>`;
+
+    let isWrittenReady = false;
+    let exCount = 0;
+
     if (sess) {
       const isReady = sess.status !== "generating" && sess.status !== "failed";
-      const showTimer = isReady && (sess.mode === "written_single" || sess.mode === "written_mock") && sess.timer_minutes;
+      isWrittenReady = isReady && (sess.mode === "written_single" || sess.mode === "written_mock");
+      exCount = isWrittenReady ? (sess.exercises || []).length : 0;
+      if (exCount > 0 && (examState.sessionsQaExIdx < 0 || examState.sessionsQaExIdx >= exCount)) {
+        examState.sessionsQaExIdx = 0;
+      }
+
+      const showTimer = isWrittenReady && sess.timer_minutes;
       const timerWidget = showTimer
         ? `<div class="exam-timer-pill">
              <span>⏱ <span id="exam-timer-display">${_formatTimer(examState.timer.sessionId === sess.id ? examState.timer.remainingSec : sess.timer_minutes * 60)}</span></span>
@@ -2371,25 +3506,30 @@
            </div>`
         : "";
 
-      const totalEstMin =
-        isReady && (sess.mode === "written_single" || sess.mode === "written_mock")
-          ? (sess.exercises || []).reduce((acc, e) => acc + (Number(e.estimated_minutes) || 0), 0)
-          : 0;
+      const exJumpPills =
+        isWrittenReady && exCount > 1
+          ? `<div class="exam-s-ex-jumps">
+               ${(sess.exercises || [])
+                 .map(
+                   (_, i) =>
+                     `<button type="button" class="exam-s-ex-jump ${examState.sessionsQaExIdx === i ? "active" : ""}" data-jump-ex="${i}">Es. ${i + 1}</button>`
+                 )
+                 .join("")}
+             </div>`
+          : "";
+
       const headerHtml = `
-        <div class="card exam-runner-header">
-          <div>
-            <div class="row-gap wrap" style="margin-bottom:4px;">
-              <span class="badge badge-accent">${escapeHtml(_modeLabel(sess.mode))}</span>
-              <span class="badge badge-muted">${escapeHtml(sess.difficulty || "esame")}</span>
-              ${sess.model ? `<span class="badge badge-muted">${escapeHtml(sess.model)}</span>` : ""}
-              ${totalEstMin > 0 ? `<span class="badge badge-muted">⏱ ~${escapeHtml(String(totalEstMin))} min stimati</span>` : ""}
-              ${sess.obsidian_rel_path ? `<span class="badge badge-success" title="${escapeHtml(sess.obsidian_rel_path)}">Obsidian salvato</span>` : ""}
-            </div>
-            <h2 style="margin:0;">${escapeHtml(sess.title)}</h2>
+        <div class="exam-s-runner-bar">
+          <div class="exam-s-rb-left">
+            <h2 class="exam-s-rb-title" title="${escapeHtml(sess.title)}">${escapeHtml(sess.title)}</h2>
+            <span class="badge badge-accent">${escapeHtml(_modeLabel(sess.mode))}</span>
+            ${sess.obsidian_rel_path ? `<span class="badge badge-obsidian" title="${escapeHtml(sess.obsidian_rel_path)}">Obsidian</span>` : ""}
+            ${exJumpPills}
           </div>
-          <div class="row-gap wrap">
+          <div class="exam-s-rb-right">
             ${timerWidget}
-            ${isReady ? '<button type="button" id="btn-exam-export-obs" class="btn btn-secondary btn-sm">Esporta su Obsidian (Esami/)</button>' : ""}
+            <button type="button" id="btn-sess-toggle-right" class="btn btn-secondary btn-xs ${rightOpen ? "is-active" : ""}" title="Mostra/nascondi Assistente Prova e Cheatsheet">✦ Cheatsheet</button>
+            ${isReady ? '<button type="button" id="btn-exam-export-obs" class="btn btn-obsidian btn-xs">↗ Esporta su Obsidian</button>' : ""}
           </div>
         </div>
       `;
@@ -2416,10 +3556,10 @@
           <div class="card exam-error-banner">
             <strong>Generazione non riuscita</strong>
             <div class="small">${escapeHtml(sess.generation_error || "Errore sconosciuto durante la generazione.")}</div>
-            <div class="muted small">Puoi tornare al Generatore per modificare i parametri o scegliere un modello più rapido (es. Gemini Neon Medium o Gemini Helium), oppure rimuovere questo tentativo fallito.</div>
+            <div class="muted small">Puoi tornare al Cockpit per modificare i parametri o scegliere un modello più rapido, oppure rimuovere questo tentativo fallito.</div>
             <div class="row-gap wrap" style="margin-top:6px;">
               <button type="button" id="btn-exam-failed-retry" class="btn btn-primary btn-sm">Riprova subito</button>
-              <button type="button" id="btn-exam-failed-back" class="btn btn-secondary btn-sm">Modifica nel Generatore</button>
+              <button type="button" id="btn-exam-failed-back" class="btn btn-secondary btn-sm">Modifica nel Cockpit</button>
               <button type="button" id="btn-exam-failed-delete" class="btn btn-danger-ghost btn-sm">Elimina tentativo</button>
             </div>
           </div>
@@ -2459,7 +3599,10 @@
                                     <strong>${_renderInlineMdMath(er.topic || "Errore", folder)}</strong>: ${_renderInlineMdMath(er.detail || "", folder)}
                                     ${_lessonLabelById(er.lesson_id) ? `<span class="badge badge-muted">${escapeHtml(_lessonLabelById(er.lesson_id))}</span>` : ""}
                                   </div>
-                                  <button type="button" class="btn btn-secondary btn-xs btn-ex-send-doubt" data-ex="${idx}" data-err="${eIdx}">+ Salva dubbio in Lezione</button>
+                                  <div class="row-gap wrap">
+                                    <button type="button" class="btn btn-secondary btn-xs btn-ex-send-doubt" data-ex="${idx}" data-err="${eIdx}">+ Dubbio Lezione</button>
+                                    <button type="button" class="btn btn-obsidian btn-xs btn-ex-send-cs" data-ex="${idx}" data-err="${eIdx}">+ Salva in Cheatsheet</button>
+                                  </div>
                                 </div>`
                               )
                               .join("")}
@@ -2481,7 +3624,7 @@
               .join("");
 
             return `
-              <div class="card exam-ex-card" data-ex-idx="${idx}">
+              <div id="exam-ex-card-${idx}" class="card exam-ex-card" data-ex-idx="${idx}">
                 <div class="row-between wrap">
                   <div>
                     <h3 style="margin:0;">${_renderInlineMdMath(_formatItemHeading("Esercizio", idx, ex.title), folder)}</h3>
@@ -2523,7 +3666,7 @@
                   <textarea id="exam-ex-ans-${idx}" class="input input-full" rows="4" placeholder="Scrivi i passaggi principali o carica sotto le foto del tuo svolgimento su carta...">${escapeHtml(ex.user_answer_md || "")}</textarea>
                   ${atts ? `<div class="exam-thumb-row">${atts}</div>` : ""}
                   <div class="row-gap wrap">
-                    <input id="exam-ex-files-${idx}" type="file" multiple accept="image/*" class="input input-sm" style="flex:1;min-width:190px;" />
+                    <input id="exam-ex-files-${idx}" type="file" multiple accept="image/*" class="input input-sm" style="flex:1;min-width:170px;" />
                     <button type="button" class="btn btn-secondary btn-sm btn-ex-save-draft" data-ex="${idx}">Salva bozza</button>
                     <button type="button" class="btn btn-primary btn-sm btn-ex-grade" data-ex="${idx}">Correggi con AI</button>
                   </div>
@@ -2619,7 +3762,10 @@
                                 <strong>${_renderInlineMdMath(g.topic || "", folder)}</strong>: ${_renderInlineMdMath(g.detail || "", folder)}
                                 ${_lessonLabelById(g.lesson_id) ? `<span class="badge badge-muted">${escapeHtml(_lessonLabelById(g.lesson_id))}</span>` : ""}
                               </div>
-                              <button type="button" class="btn btn-secondary btn-xs btn-oral-gap-doubt" data-gap="${gIdx}">+ Salva dubbio in Lezione</button>
+                              <div class="row-gap wrap">
+                                <button type="button" class="btn btn-secondary btn-xs btn-oral-gap-doubt" data-gap="${gIdx}">+ Dubbio Lezione</button>
+                                <button type="button" class="btn btn-obsidian btn-xs btn-oral-gap-cs" data-gap="${gIdx}">+ Salva in Cheatsheet</button>
+                              </div>
                             </div>`
                           )
                           .join("")}
@@ -2662,22 +3808,205 @@
       }
     }
 
-    return `
-      <div class="exam-sessions-grid">
-        <div class="card exam-sessions-history">
-          <h3>Storico sessioni (${sessions.length})</h3>
-          <div style="display:flex;flex-direction:column;gap:8px;max-height:560px;overflow-y:auto;">
-            ${historyHtml}
-          </div>
+    // Build right Assistente Prova pane (S2 style)
+    let assistantBodyHtml = "";
+    if (aTab === "cheatsheet") {
+      assistantBodyHtml = `
+        <div class="exam-s-assist-scroll">
+          ${_renderMiniCheatsheetHtml(folder)}
         </div>
-        <div style="display:flex;flex-direction:column;gap:14px;min-width:0;">
+        <div class="exam-s-assist-foot">
+          <button type="button" id="btn-sess-add-cs-note" class="btn btn-secondary btn-sm btn-full">+ Nota da questo esercizio</button>
+        </div>
+      `;
+    } else if (isWrittenReady && exCount > 0) {
+      const qaIdx = examState.sessionsQaExIdx;
+      const qaMsgs = (examState.activeMessages || []).filter((m) => Number(m.exercise_index) === qaIdx);
+      const qaListHtml =
+        qaMsgs.length === 0
+          ? `<div class="muted small" style="padding:10px 4px;">Chiedi chiarimenti su <strong>Esercizio ${qaIdx + 1}</strong> mentre lo svolgi.</div>`
+          : qaMsgs
+              .map(
+                (m) => `<div class="chat-msg ${m.role}">
+                  <div class="chat-msg-top"><strong>${m.role === "user" ? "Tu" : "Docente"}</strong></div>
+                  <div class="markdown-body">${renderMarkdownWithMath(m.content, folder)}</div>
+                </div>`
+              )
+              .join("");
+      const exSelector =
+        exCount > 1
+          ? `<div class="exam-s-qa-picks">
+               ${(sess.exercises || [])
+                 .map(
+                   (_, i) =>
+                     `<button type="button" class="exam-s-ex-jump ${qaIdx === i ? "active" : ""}" data-qa-ex="${i}">Es. ${i + 1}</button>`
+                 )
+                 .join("")}
+             </div>`
+          : "";
+      assistantBodyHtml = `
+        ${exSelector}
+        <div id="exam-s-qa-list" class="exam-s-assist-scroll exam-s-qa-msgs">${qaListHtml}</div>
+        <div class="exam-s-assist-foot row-gap">
+          <input id="exam-s-qa-in" type="text" class="input input-full input-sm" placeholder="Chiedi su Es. ${qaIdx + 1}…" />
+          <button type="button" id="btn-sess-qa-send" class="btn btn-primary btn-sm">Invia</button>
+        </div>
+      `;
+    } else {
+      assistantBodyHtml = `
+        <div class="exam-s-assist-scroll muted small" style="padding:12px;">
+          ${sess?.mode === "oral_interview" ? "Usa la chat principale per rispondere alla commissione orale." : "Apri una sessione scritta per usare la Q&A Docente dedicata per esercizio."}
+        </div>
+      `;
+    }
+
+    const layoutCls = [
+      "exam-s-layout",
+      leftCollapsed ? "is-left-collapsed" : "",
+      !rightOpen ? "is-right-collapsed" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    return `
+      <div class="${layoutCls}">
+        <!-- Left Rail: Session History (S1 style) -->
+        <aside class="card exam-s-left">
+          <div class="exam-s-left-head">
+            ${leftCollapsed ? "" : `<h3>Sessioni (${sessions.length})</h3>`}
+            <div class="row-gap">
+              ${leftCollapsed ? "" : `<button type="button" id="btn-sess-new-from-rail" class="btn btn-ghost btn-xs" title="Nuova simulazione dal Cockpit">+</button>`}
+              <button type="button" id="btn-sess-toggle-left" class="exam-a2-icon-btn" title="${leftCollapsed ? "Espandi storico" : "Comprimi storico"}">${leftCollapsed ? "▶" : "◀"}</button>
+            </div>
+          </div>
+          ${leftCollapsed ? "" : `<div class="exam-s-hist-list">${historyHtml}</div>`}
+        </aside>
+
+        <!-- Center Stage: Active Runner -->
+        <div class="exam-s-center">
           ${runnerHtml}
         </div>
+
+        <!-- Right Pane: Assistente Prova (S2 style) -->
+        ${
+          rightOpen
+            ? `<aside class="card exam-s-right">
+                 <div class="exam-s-right-head">
+                   <strong>Assistente Prova</strong>
+                   <button type="button" id="btn-sess-close-right" class="exam-a2-icon-btn" title="Nascondi pannello">✕</button>
+                 </div>
+                 <div class="exam-s-right-tabs" role="tablist">
+                   <button type="button" class="exam-s-rtab ${aTab === "cheatsheet" ? "active" : ""}" data-atab="cheatsheet" role="tab">Cheatsheet</button>
+                   <button type="button" class="exam-s-rtab ${aTab === "qa" ? "active" : ""}" data-atab="qa" role="tab">Q&amp;A Docente</button>
+                 </div>
+                 ${assistantBodyHtml}
+               </aside>`
+            : ""
+        }
       </div>
     `;
   }
 
+  async function _saveErrorToCheatsheet(topic, detail, sourceLabel) {
+    try {
+      const res = await api(`/api/courses/${encodeURIComponent(examState.courseId)}/exam/cheatsheet/notes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          section_id: "",
+          kind: "warning",
+          title: topic || "ATTENZIONE!!!",
+          body_md: detail || "",
+          source: "error",
+          source_label: sourceLabel || "Da errore",
+        }),
+      });
+      if (res.exam_profile) examState.overview.exam_profile = res.exam_profile;
+      toast("Avvertenza salvata nella Cheatsheet!");
+      renderWorkspace();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
   function _bindSessionsEvents(container) {
+    // S1 left rail collapse & quick-new
+    const toggleLeft = document.getElementById("btn-sess-toggle-left");
+    if (toggleLeft) {
+      toggleLeft.onclick = () => {
+        examState.sessionsHistoryCollapsed = !examState.sessionsHistoryCollapsed;
+        renderWorkspace();
+      };
+    }
+    const newFromRail = document.getElementById("btn-sess-new-from-rail");
+    if (newFromRail) {
+      newFromRail.onclick = () => {
+        examState.subview = "generator";
+        renderWorkspace();
+      };
+    }
+    const emptyNew = document.getElementById("btn-sess-empty-new");
+    if (emptyNew) {
+      emptyNew.onclick = () => {
+        examState.subview = "generator";
+        renderWorkspace();
+      };
+    }
+
+    // S2 right Assistente Prova pane
+    const toggleRight = document.getElementById("btn-sess-toggle-right");
+    if (toggleRight) {
+      toggleRight.onclick = () => {
+        examState.sessionsAssistantOpen = !examState.sessionsAssistantOpen;
+        renderWorkspace();
+      };
+    }
+    const closeRight = document.getElementById("btn-sess-close-right");
+    if (closeRight) {
+      closeRight.onclick = () => {
+        examState.sessionsAssistantOpen = false;
+        renderWorkspace();
+      };
+    }
+    container.querySelectorAll("[data-atab]").forEach((b) => {
+      b.onclick = () => {
+        examState.sessionsAssistantTab = b.dataset.atab;
+        renderWorkspace();
+      };
+    });
+    const gotoCsBtn = document.getElementById("btn-sess-goto-cs");
+    if (gotoCsBtn) {
+      gotoCsBtn.onclick = () => {
+        examState.subview = "profile";
+        renderWorkspace();
+      };
+    }
+    const addCsNoteBtn = document.getElementById("btn-sess-add-cs-note");
+    if (addCsNoteBtn) {
+      addCsNoteBtn.onclick = () => _openCheatsheetNoteModal("");
+    }
+
+    // Exercise jump pills (scroll + sync Q&A index)
+    container.querySelectorAll("[data-jump-ex]").forEach((b) => {
+      b.onclick = () => {
+        const idx = Number(b.dataset.jumpEx);
+        examState.sessionsQaExIdx = idx;
+        renderWorkspace();
+        setTimeout(() => {
+          document.getElementById(`exam-ex-card-${idx}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 40);
+      };
+    });
+    container.querySelectorAll("[data-qa-ex]").forEach((b) => {
+      b.onclick = () => {
+        examState.sessionsQaExIdx = Number(b.dataset.qaEx);
+        renderWorkspace();
+      };
+    });
+
+    container.querySelectorAll(".exam-s-hist-row").forEach((row) => {
+      row.onclick = () => _openSession(row.dataset.sessId);
+    });
     container.querySelectorAll(".exam-sess-open").forEach((el) => {
       el.onclick = () => _openSession(el.dataset.id);
     });
@@ -2967,6 +4296,16 @@
       };
     });
 
+    container.querySelectorAll(".btn-ex-send-cs").forEach((b) => {
+      b.onclick = async () => {
+        const exIdx = Number(b.dataset.ex);
+        const errIdx = Number(b.dataset.err);
+        const er = sess.exercises?.[exIdx]?.grading?.errors?.[errIdx];
+        if (!er) return;
+        await _saveErrorToCheatsheet(er.topic, er.detail, `Errore Es. #${exIdx + 1}`);
+      };
+    });
+
     container.querySelectorAll(".btn-card-doubt").forEach((b) => {
       b.onclick = async () => {
         const idx = Number(b.dataset.ex);
@@ -2984,6 +4323,87 @@
         await _sendExamDoubt(g.lesson_id, g.topic, g.detail);
       };
     });
+
+    container.querySelectorAll(".btn-oral-gap-cs").forEach((b) => {
+      b.onclick = async () => {
+        const gIdx = Number(b.dataset.gap);
+        const g = sess.evaluation?.gaps?.[gIdx];
+        if (!g) return;
+        await _saveErrorToCheatsheet(g.topic, g.detail, "Lacuna Orale");
+      };
+    });
+
+    // Right-panel Q&A Docente send button
+    const sideQaSend = document.getElementById("btn-sess-qa-send");
+    if (sideQaSend) {
+      const sendSideQa = async () => {
+        const idx = examState.sessionsQaExIdx;
+        const input = document.getElementById("exam-s-qa-in");
+        const q = (input?.value || "").trim();
+        if (!q) return;
+        input.value = "";
+        const model = document.getElementById("exam-model-select")?.value || getSavedModel("exam_model");
+        const listEl = document.getElementById("exam-s-qa-list");
+        const userDiv = document.createElement("div");
+        userDiv.className = "chat-msg user";
+        userDiv.innerHTML = `<div class="chat-msg-top"><strong>Tu</strong></div><div class="markdown-body">${renderMarkdownWithMath(q, folder)}</div>`;
+        const asstDiv = document.createElement("div");
+        asstDiv.className = "chat-msg assistant";
+        asstDiv.innerHTML = '<div class="chat-msg-top"><strong>Docente</strong></div><div class="markdown-body"><div class="quiz-pending"><span class="spinner"></span> Elaborazione...</div></div>';
+        if (listEl) {
+          listEl.appendChild(userDiv);
+          listEl.appendChild(asstDiv);
+          listEl.scrollTop = listEl.scrollHeight;
+        }
+        const asstBody = asstDiv.querySelector(".markdown-body");
+        const jobKey = `exam-qa:${sess.id}:${idx}`;
+        const controller = startJob(jobKey, "Chiarimento esame...");
+        setButtonLoading(sideQaSend, true, "...");
+        let acc = "";
+        try {
+          await streamSSE(
+            `/api/exam/sessions/${encodeURIComponent(sess.id)}/exercises/${idx}/ask`,
+            { question: q, model },
+            {
+              signal: controller.signal,
+              onEvent(ev) {
+                if (ev.type === "delta") {
+                  acc += ev.text;
+                  asstBody.innerHTML = renderMarkdownWithMath(acc, folder);
+                  if (listEl) listEl.scrollTop = listEl.scrollHeight;
+                } else if (ev.type === "error") {
+                  throw new Error(ev.message);
+                } else if (ev.type === "done") {
+                  asstBody.innerHTML = renderMarkdownWithMath(ev.content || acc, folder);
+                  examState.activeMessages.push(
+                    { exercise_index: idx, role: "user", content: q },
+                    { exercise_index: idx, role: "assistant", content: ev.content || acc }
+                  );
+                }
+              },
+            }
+          );
+        } catch (err) {
+          if (err.name !== "AbortError") {
+            asstBody.innerHTML = `<span style="color:var(--danger)">${escapeHtml(err.message)}</span>`;
+            toast(err.message, "err");
+          }
+        } finally {
+          endJob(jobKey);
+          setButtonLoading(sideQaSend, false);
+        }
+      };
+      sideQaSend.onclick = sendSideQa;
+      const sideQaIn = document.getElementById("exam-s-qa-in");
+      if (sideQaIn) {
+        sideQaIn.onkeydown = (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            sendSideQa();
+          }
+        };
+      }
+    }
 
     container.querySelectorAll(".btn-ex-qa-send").forEach((b) => {
       b.onclick = async () => {
@@ -3159,7 +4579,10 @@
     const sessCount = (ov?.sessions || []).length;
     const qStats = ov?.queue_stats || {};
     const pendingCnt = (qStats.queued || 0) + (qStats.extracting || 0);
-    const profStale = !!ov?.exam_profile?.profile_stale;
+    const ep = ov?.exam_profile || {};
+    const hasSheet = Boolean(ep.cheatsheet || ep.playbook);
+    const profStale = Boolean(ep.profile_stale);
+    const csSugCount = (ep.cheatsheet?.pending_suggestions || []).length;
 
     let bodyHtml = '<div class="card muted">Caricamento dati Preparazione Esame...</div>';
     if (ov) {
@@ -3169,20 +4592,35 @@
       else bodyHtml = _renderSessionsHtml();
     }
 
+    const csBadgeHtml = hasSheet
+      ? `<span class="exam-b2-pill-tag is-ok">Pronto</span>`
+      : profStale
+      ? `<span class="exam-b2-pill-tag is-warn">!</span>`
+      : "";
+    const sugBadgeHtml = csSugCount > 0 ? `<span class="exam-b2-pill-tag is-warn">${csSugCount}</span>` : "";
+
     root.innerHTML = `
       <div class="exam-workspace">
-        <div class="card exam-topbar">
-          <div class="exam-subnav">
-            <button type="button" id="exam-nav-generator" class="btn btn-sm ${examState.subview === "generator" ? "btn-primary" : "btn-secondary"}" data-subview="generator">Generatore &amp; Allenamento</button>
-            <button type="button" id="exam-nav-profile" class="btn btn-sm ${examState.subview === "profile" ? "btn-primary" : "btn-secondary"}" data-subview="profile">Profilo &amp; Strategia${profStale ? ' <span class="badge badge-warning" style="margin-left:4px;">!</span>' : ""}</button>
-            <button type="button" id="exam-nav-archive" class="btn btn-sm ${examState.subview === "archive" ? "btn-primary" : "btn-secondary"}" data-subview="archive">Archivio Vecchi Esami (${itemCount})${pendingCnt > 0 ? ` · ${pendingCnt} in coda` : ""}</button>
-            <button type="button" id="exam-nav-sessions" class="btn btn-sm ${examState.subview === "sessions" ? "btn-primary" : "btn-secondary"}" data-subview="sessions">Sessioni &amp; Storico (${sessCount})</button>
+        <div class="exam-b2-subnav">
+          <div class="exam-b2-pills" role="tablist" aria-label="Viste Preparazione Esame">
+            <button type="button" id="exam-nav-generator" class="exam-b2-pill ${examState.subview === "generator" ? "active" : ""}" data-subview="generator" role="tab">Cockpit</button>
+            <button type="button" id="exam-nav-profile" class="exam-b2-pill ${examState.subview === "profile" ? "active" : ""}" data-subview="profile" role="tab">
+              <span>Cheatsheet &amp; Strategia</span>
+              ${csBadgeHtml}
+              ${sugBadgeHtml}
+            </button>
+            <button type="button" id="exam-nav-archive" class="exam-b2-pill ${examState.subview === "archive" ? "active" : ""}" data-subview="archive" role="tab">Archivio (${itemCount})${pendingCnt > 0 ? ` · ${pendingCnt}` : ""}</button>
+            <button type="button" id="exam-nav-sessions" class="exam-b2-pill ${examState.subview === "sessions" ? "active" : ""}" data-subview="sessions" role="tab">Sessioni (${sessCount})</button>
           </div>
-          <div class="row-gap">
-            <label class="inline-label">Modello Esami
-              <select id="exam-model-select" class="input input-sm"></select>
-            </label>
-          </div>
+          ${
+            examState.subview !== "generator"
+              ? `<div class="row-gap">
+                   <label class="inline-label small muted">Modello
+                     <select id="exam-model-select" class="input input-sm"></select>
+                   </label>
+                 </div>`
+              : ""
+          }
         </div>
         ${bodyHtml}
       </div>
@@ -3220,6 +4658,10 @@
         examState.overview = null;
         examState.selectedItemIds = new Set();
         examState.manualLessonIds = new Set();
+        examState.archiveSelectedMaterialId = "all";
+        examState.archiveSearchQuery = "";
+        examState.archiveUploadFormOpen = false;
+        examState.sessionsQaExIdx = 0;
         examState.activeSession = null;
         examState.activeMessages = [];
         examState.revealedHints = new Map();

@@ -92,6 +92,40 @@ class ExamPlaybookGenerateRequest(BaseModel):
     model: str = ""
 
 
+class ExamCheatsheetGenerateRequest(BaseModel):
+    scope_mode: str = "completed"
+    range_end_position: int | None = None
+    manual_lesson_ids: list[str] = Field(default_factory=list)
+    preserve_user_notes: bool = True
+    duration_minutes: int | None = Field(default=None, ge=1, le=600)
+    strategy_prefs: list[str] = Field(default_factory=list)
+    custom_notes: str = ""
+    model: str = ""
+
+
+class ExamCheatsheetSuggestRequest(BaseModel):
+    scope_mode: str = "completed"
+    range_end_position: int | None = None
+    manual_lesson_ids: list[str] = Field(default_factory=list)
+    model: str = ""
+
+
+class ExamCheatsheetNoteCreate(BaseModel):
+    section_id: str = ""
+    kind: str = "note"
+    title: str = ""
+    body_md: str = ""
+    source: str = "manual"
+    source_label: str = "Manuale"
+
+
+class ExamCheatsheetNoteUpdate(BaseModel):
+    section_id: str | None = None
+    kind: str | None = None
+    title: str | None = None
+    body_md: str | None = None
+
+
 class ExamItemStrategyRequest(BaseModel):
     scope_mode: str = "completed"
     range_end_position: int | None = None
@@ -267,6 +301,10 @@ def api_exam_overview(
 
         exam_model = _resolve_exam_model(conn)
         exam_profile = exam_service.get_course_exam_profile(conn, course_id)
+        next_exam = exam_service.get_next_course_exam(conn, course_id)
+        struggles_count = len(
+            exam_service.collect_recent_exam_struggles(conn, course_id, allowed_ids, lesson_map)
+        )
 
     readiness_counts = {"pronto": 0, "parziale": 0, "futuro": 0, "da_mappare": 0}
     for it in items:
@@ -301,6 +339,8 @@ def api_exam_overview(
         "course": course,
         "exam_model": exam_model,
         "exam_profile": exam_profile,
+        "next_exam": next_exam,
+        "struggles_count": struggles_count,
         "strategy_presets": [
             {"id": p["id"], "label": p["label"]} for p in exam_prompts.STRATEGY_PRESETS
         ],
@@ -2174,6 +2214,9 @@ async def api_generate_exam_playbook(course_id: str, payload: ExamPlaybookGenera
     def _save():
         ts = now_iso()
         with get_db() as conn:
+            prev_container = exam_service._load_playbook_container(conn, course_id)
+            if isinstance(prev_container, dict) and prev_container.get("cheatsheet"):
+                playbook["cheatsheet"] = prev_container["cheatsheet"]
             return exam_service.upsert_course_exam_profile(
                 conn,
                 course_id,
@@ -2191,6 +2234,343 @@ def api_export_exam_playbook_obsidian(course_id: str):
     with get_db() as conn:
         try:
             res = exam_service.export_profile_playbook_to_obsidian(conn, course_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    sync_client.schedule_push()
+    return res
+
+
+@router.post("/api/courses/{course_id}/exam/cheatsheet/generate")
+async def api_generate_exam_cheatsheet(course_id: str, payload: ExamCheatsheetGenerateRequest):
+    def _prepare():
+        with get_db() as conn:
+            course = _get_course_or_404(conn, course_id)
+            all_lessons = _load_course_lessons(conn, course_id)
+            allowed, excluded, _ = exam_service.resolve_course_scope(
+                all_lessons,
+                scope_mode=payload.scope_mode,
+                range_end_position=payload.range_end_position,
+                manual_lesson_ids=payload.manual_lesson_ids,
+            )
+            if not allowed:
+                raise HTTPException(status_code=400, detail="Nessuna lezione nel perimetro selezionato.")
+            allowed_ids = {str(l["id"]) for l in allowed}
+            ep = exam_service.get_course_exam_profile(conn, course_id)
+            ctx = exam_service.build_course_context_bundle(
+                conn, course, allowed, prioritize_weak=True
+            )
+            catalog = "\n".join(
+                f"- ID: `{l['id']}` — {(l.get('number_prefix') or '').strip()} {l['title']}".strip()
+                for l in allowed
+            )
+            excluded_titles = [
+                f"{(l.get('number_prefix') or '').strip()} {l['title']}".strip()
+                for l in excluded
+            ]
+            model = _resolve_exam_model(conn, payload.model)
+            return course, allowed_ids, excluded_titles, catalog, ctx, ep, model
+
+    course, allowed_ids, excluded_titles, catalog, ctx, ep, model = await asyncio.to_thread(_prepare)
+    eff_dur = payload.duration_minutes or ep.get("default_written_duration_minutes") or ep.get("suggested_duration_minutes")
+    eff_prefs = exam_prompts.normalize_strategy_prefs(
+        payload.strategy_prefs if payload.strategy_prefs else ep.get("default_strategy_prefs")
+    )
+    eff_notes = payload.custom_notes.strip() or (ep.get("default_strategy_notes") or "").strip()
+
+    prompt = exam_prompts.build_exam_cheatsheet_prompt(
+        course_name=course["name"],
+        lessons_digest=ctx["allowed_context"],
+        allowed_lesson_catalog=catalog,
+        excluded_lesson_titles=excluded_titles,
+        course_notation=ctx["filtered_notation"],
+        exam_profile_text=exam_service.format_exam_profile_digest(ep.get("profile")),
+        duration_minutes=eff_dur,
+        strategy_prefs=eff_prefs,
+        custom_notes=eff_notes,
+    )
+    try:
+        raw_cs, usage = await exam_service.call_structured_json(
+            prompt=prompt,
+            schema=exam_prompts.EXAM_CHEATSHEET_SCHEMA,
+            model=model,
+            purpose="esame_cheatsheet",
+            timeout=420.0,
+            stall_timeout=210.0,
+        )
+    except Exception as exc:
+        logger.exception("Errore generazione Cheatsheet corso %s", course_id)
+        raise HTTPException(status_code=500, detail=f"Errore generazione Cheatsheet: {exc or type(exc).__name__}")
+
+    clean_cs = exam_service.sanitize_cheatsheet_obj(raw_cs, valid_lesson_ids=allowed_ids)
+    if not clean_cs or not clean_cs["sections"]:
+        raise HTTPException(status_code=500, detail="Cheatsheet generata vuota o non valida.")
+
+    def _save():
+        with get_db() as conn:
+            container = exam_service._load_playbook_container(conn, course_id)
+            prev = exam_service.sanitize_cheatsheet_obj(container.get("cheatsheet"))
+            if prev:
+                if prev.get("obsidian_rel_path"):
+                    clean_cs["obsidian_rel_path"] = prev["obsidian_rel_path"]
+                if prev.get("pending_suggestions"):
+                    clean_cs["pending_suggestions"] = prev["pending_suggestions"]
+                if payload.preserve_user_notes:
+                    preserved = [
+                        n
+                        for n in (prev.get("margin_notes") or [])
+                        if n.get("source") in ("manual", "error", "doubt")
+                    ]
+                    existing_ids = {n["id"] for n in preserved}
+                    new_barebones = [
+                        n for n in (clean_cs.get("margin_notes") or []) if n["id"] not in existing_ids
+                    ]
+                    clean_cs["margin_notes"] = new_barebones + preserved
+            clean_cs["meta"] = {
+                "scope_mode": payload.scope_mode,
+                "allowed_count": len(allowed_ids),
+                "duration_minutes": eff_dur,
+                "strategy_prefs": eff_prefs,
+                "custom_notes": eff_notes,
+            }
+            ep_updated = exam_service.save_course_cheatsheet(conn, course_id, clean_cs)
+            saved_rel = exam_service.maybe_autosave_cheatsheet_to_obsidian(conn, course_id)
+            if saved_rel:
+                ep_updated = exam_service.get_course_exam_profile(conn, course_id)
+            return ep_updated
+
+    updated = await asyncio.to_thread(_save)
+    sync_client.schedule_push()
+    return {"ok": True, "cheatsheet": updated.get("cheatsheet"), "exam_profile": updated, "usage": usage}
+
+
+@router.post("/api/courses/{course_id}/exam/cheatsheet/suggest")
+async def api_suggest_exam_cheatsheet_notes(course_id: str, payload: ExamCheatsheetSuggestRequest):
+    def _prepare():
+        with get_db() as conn:
+            course = _get_course_or_404(conn, course_id)
+            all_lessons = _load_course_lessons(conn, course_id)
+            allowed, _, lesson_map = exam_service.resolve_course_scope(
+                all_lessons,
+                scope_mode=payload.scope_mode,
+                range_end_position=payload.range_end_position,
+                manual_lesson_ids=payload.manual_lesson_ids,
+            )
+            allowed_ids = {str(l["id"]) for l in allowed}
+            ep = exam_service.get_course_exam_profile(conn, course_id)
+            cs = ep.get("cheatsheet")
+            if not cs or not cs.get("sections"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Genera prima una Cheatsheet Barebones per analizzare gli errori.",
+                )
+            struggles = exam_service.collect_recent_exam_struggles(conn, course_id, allowed_ids, lesson_map)
+            model = _resolve_exam_model(conn, payload.model)
+            return course, cs, struggles, model
+
+    course, cs, struggles, model = await asyncio.to_thread(_prepare)
+    if not struggles:
+        return {
+            "ok": True,
+            "suggestions": [],
+            "message": "Nessun errore d'esame, quiz errato o dubbio aperto nel perimetro attuale.",
+            "cheatsheet": cs,
+        }
+
+    struggles_lines = [
+        f"- [{s['source_label']}] **{s['topic']}** ({s['lesson_label']}): {s['detail']}"
+        for s in struggles
+    ]
+    compact_cs = {
+        "title": cs.get("title"),
+        "sections": [{"id": s["id"], "title": s["title"], "rule_md": s.get("rule_md", "")} for s in cs.get("sections") or []],
+        "margin_notes": [{"title": n.get("title", ""), "body_md": n.get("body_md", "")} for n in cs.get("margin_notes") or []],
+    }
+    prompt = exam_prompts.build_exam_cheatsheet_suggestions_prompt(
+        course_name=course["name"],
+        cheatsheet_json_str=json.dumps(compact_cs, ensure_ascii=False),
+        struggles_digest="\n".join(struggles_lines),
+    )
+    try:
+        res_obj, usage = await exam_service.call_structured_json(
+            prompt=prompt,
+            schema=exam_prompts.EXAM_CHEATSHEET_SUGGESTIONS_SCHEMA,
+            model=model,
+            purpose="esame_cheatsheet_suggerimenti",
+            timeout=240.0,
+            stall_timeout=120.0,
+        )
+    except Exception as exc:
+        logger.exception("Errore suggerimenti cheatsheet corso %s", course_id)
+        raise HTTPException(status_code=500, detail=f"Errore suggerimenti: {exc or type(exc).__name__}")
+
+    raw_sugs = res_obj.get("suggestions") if isinstance(res_obj, dict) else []
+    norm_obj = exam_service.sanitize_cheatsheet_obj({"sections": [], "pending_suggestions": raw_sugs})
+    new_sugs = norm_obj["pending_suggestions"] if norm_obj else []
+
+    def _save():
+        with get_db() as conn:
+            container = exam_service._load_playbook_container(conn, course_id)
+            cur = exam_service.sanitize_cheatsheet_obj(container.get("cheatsheet"))
+            if not cur:
+                raise HTTPException(status_code=404, detail="Cheatsheet non trovata.")
+            cur["pending_suggestions"] = new_sugs
+            return exam_service.save_course_cheatsheet(conn, course_id, cur)
+
+    updated = await asyncio.to_thread(_save)
+    sync_client.schedule_push()
+    return {
+        "ok": True,
+        "suggestions": new_sugs,
+        "cheatsheet": updated.get("cheatsheet"),
+        "exam_profile": updated,
+        "usage": usage,
+    }
+
+
+@router.post("/api/courses/{course_id}/exam/cheatsheet/notes")
+def api_add_exam_cheatsheet_note(course_id: str, payload: ExamCheatsheetNoteCreate):
+    title = (payload.title or "").strip()
+    body_md = (payload.body_md or "").strip()
+    if not title and not body_md:
+        raise HTTPException(status_code=400, detail="Inserisci almeno un titolo o un testo per la nota.")
+    kind = payload.kind.strip().lower()
+    if kind not in ("note", "warning", "unit", "sign"):
+        kind = "note"
+    source = payload.source.strip().lower()
+    if source not in ("barebones", "manual", "error", "doubt"):
+        source = "manual"
+    with get_db() as conn:
+        course = _get_course_or_404(conn, course_id)
+        container = exam_service._load_playbook_container(conn, course_id)
+        cs = exam_service.sanitize_cheatsheet_obj(container.get("cheatsheet")) or {
+            "title": f"Formulario Operativo — {course['name']}",
+            "sections": [],
+            "margin_notes": [],
+            "pending_suggestions": [],
+            "obsidian_rel_path": "",
+            "updated_at": "",
+            "meta": {},
+        }
+        note = {
+            "id": f"mn-{new_id()[-8:]}",
+            "section_id": (payload.section_id or "").strip(),
+            "kind": kind,
+            "title": title,
+            "body_md": body_md,
+            "source": source,
+            "source_label": (payload.source_label or "Manuale").strip(),
+        }
+        cs["margin_notes"].append(note)
+        ep = exam_service.save_course_cheatsheet(conn, course_id, cs)
+        saved_rel = exam_service.maybe_autosave_cheatsheet_to_obsidian(conn, course_id)
+        if saved_rel:
+            ep = exam_service.get_course_exam_profile(conn, course_id)
+    sync_client.schedule_push()
+    return {"ok": True, "note": note, "cheatsheet": ep.get("cheatsheet"), "exam_profile": ep}
+
+
+@router.patch("/api/courses/{course_id}/exam/cheatsheet/notes/{note_id}")
+def api_update_exam_cheatsheet_note(course_id: str, note_id: str, payload: ExamCheatsheetNoteUpdate):
+    with get_db() as conn:
+        _get_course_or_404(conn, course_id)
+        container = exam_service._load_playbook_container(conn, course_id)
+        cs = exam_service.sanitize_cheatsheet_obj(container.get("cheatsheet"))
+        if not cs:
+            raise HTTPException(status_code=404, detail="Cheatsheet non trovata.")
+        target = next((n for n in cs["margin_notes"] if n["id"] == note_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Nota non trovata.")
+        if payload.section_id is not None:
+            target["section_id"] = payload.section_id.strip()
+        if payload.kind is not None:
+            k = payload.kind.strip().lower()
+            if k in ("note", "warning", "unit", "sign"):
+                target["kind"] = k
+        if payload.title is not None:
+            target["title"] = payload.title.strip()
+        if payload.body_md is not None:
+            target["body_md"] = payload.body_md.strip()
+        if not target["title"] and not target["body_md"]:
+            raise HTTPException(status_code=400, detail="La nota non può essere vuota.")
+        ep = exam_service.save_course_cheatsheet(conn, course_id, cs)
+        saved_rel = exam_service.maybe_autosave_cheatsheet_to_obsidian(conn, course_id)
+        if saved_rel:
+            ep = exam_service.get_course_exam_profile(conn, course_id)
+    sync_client.schedule_push()
+    return {"ok": True, "note": target, "cheatsheet": ep.get("cheatsheet"), "exam_profile": ep}
+
+
+@router.delete("/api/courses/{course_id}/exam/cheatsheet/notes/{note_id}")
+def api_delete_exam_cheatsheet_note(course_id: str, note_id: str):
+    with get_db() as conn:
+        _get_course_or_404(conn, course_id)
+        container = exam_service._load_playbook_container(conn, course_id)
+        cs = exam_service.sanitize_cheatsheet_obj(container.get("cheatsheet"))
+        if not cs:
+            raise HTTPException(status_code=404, detail="Cheatsheet non trovata.")
+        before = len(cs["margin_notes"])
+        cs["margin_notes"] = [n for n in cs["margin_notes"] if n["id"] != note_id]
+        if len(cs["margin_notes"]) == before:
+            raise HTTPException(status_code=404, detail="Nota non trovata.")
+        ep = exam_service.save_course_cheatsheet(conn, course_id, cs)
+        saved_rel = exam_service.maybe_autosave_cheatsheet_to_obsidian(conn, course_id)
+        if saved_rel:
+            ep = exam_service.get_course_exam_profile(conn, course_id)
+    sync_client.schedule_push()
+    return {"ok": True, "cheatsheet": ep.get("cheatsheet"), "exam_profile": ep}
+
+
+@router.post("/api/courses/{course_id}/exam/cheatsheet/suggestions/{sug_id}/apply")
+def api_apply_exam_cheatsheet_suggestion(course_id: str, sug_id: str):
+    with get_db() as conn:
+        _get_course_or_404(conn, course_id)
+        container = exam_service._load_playbook_container(conn, course_id)
+        cs = exam_service.sanitize_cheatsheet_obj(container.get("cheatsheet"))
+        if not cs:
+            raise HTTPException(status_code=404, detail="Cheatsheet non trovata.")
+        sug = next((s for s in cs["pending_suggestions"] if s["id"] == sug_id), None)
+        if not sug:
+            raise HTTPException(status_code=404, detail="Suggerimento non trovato.")
+        cs["pending_suggestions"] = [s for s in cs["pending_suggestions"] if s["id"] != sug_id]
+        note = {
+            "id": f"mn-{new_id()[-8:]}",
+            "section_id": sug.get("section_id") or "",
+            "kind": sug.get("kind") or "warning",
+            "title": sug.get("title") or "",
+            "body_md": sug.get("body_md") or "",
+            "source": sug.get("source") or "error",
+            "source_label": sug.get("source_label") or "Da errore",
+        }
+        cs["margin_notes"].append(note)
+        ep = exam_service.save_course_cheatsheet(conn, course_id, cs)
+        saved_rel = exam_service.maybe_autosave_cheatsheet_to_obsidian(conn, course_id)
+        if saved_rel:
+            ep = exam_service.get_course_exam_profile(conn, course_id)
+    sync_client.schedule_push()
+    return {"ok": True, "note": note, "cheatsheet": ep.get("cheatsheet"), "exam_profile": ep}
+
+
+@router.delete("/api/courses/{course_id}/exam/cheatsheet/suggestions/{sug_id}")
+def api_dismiss_exam_cheatsheet_suggestion(course_id: str, sug_id: str):
+    with get_db() as conn:
+        _get_course_or_404(conn, course_id)
+        container = exam_service._load_playbook_container(conn, course_id)
+        cs = exam_service.sanitize_cheatsheet_obj(container.get("cheatsheet"))
+        if not cs:
+            raise HTTPException(status_code=404, detail="Cheatsheet non trovata.")
+        cs["pending_suggestions"] = [s for s in cs["pending_suggestions"] if s["id"] != sug_id]
+        ep = exam_service.save_course_cheatsheet(conn, course_id, cs)
+    sync_client.schedule_push()
+    return {"ok": True, "cheatsheet": ep.get("cheatsheet"), "exam_profile": ep}
+
+
+@router.post("/api/courses/{course_id}/exam/cheatsheet/export-obsidian")
+def api_export_exam_cheatsheet_obsidian(course_id: str):
+    with get_db() as conn:
+        try:
+            res = exam_service.export_cheatsheet_to_obsidian(conn, course_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except (FileNotFoundError, ValueError) as exc:

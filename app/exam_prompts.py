@@ -1218,3 +1218,190 @@ Lo studente vuole la **migliore strategia di risoluzione** per questo specifico 
 - `out_of_scope_warning`: avviso sintetico se l'esercizio tocca lezioni escluse, altrimenti `""`.
 
 Racchiudi **SEMPRE** ogni simbolo o formula in `$...$` anche dentro `recommended_method`, `anti_error_checks`, `phase` e `focus`, e mantieni i testi scannabili (voci brevi con **prefisso in grassetto**, niente heading `##`/`###` dentro i campi `*_md`)."""
+
+
+EXAM_CHEATSHEET_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "sections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "rows": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {"type": "string"},
+                                "formula_md": {"type": "string"},
+                                "note_md": {"type": "string"},
+                                "warning_highlight": {"type": "boolean"},
+                            },
+                            "required": ["label", "formula_md", "note_md", "warning_highlight"],
+                        },
+                    },
+                    "formulas_md": {"type": "string"},
+                    "rule_md": {"type": "string"},
+                    "svg_diagram": {"type": "string"},
+                    "svg_caption": {"type": "string"},
+                    "lesson_ids": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": [
+                    "id",
+                    "title",
+                    "rows",
+                    "formulas_md",
+                    "rule_md",
+                    "svg_diagram",
+                    "svg_caption",
+                    "lesson_ids",
+                ],
+            },
+        },
+        "margin_notes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "section_id": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["note", "warning", "unit", "sign"]},
+                    "title": {"type": "string"},
+                    "body_md": {"type": "string"},
+                    "source": {"type": "string", "enum": ["barebones", "manual", "error", "doubt"]},
+                    "source_label": {"type": "string"},
+                },
+                "required": ["id", "section_id", "kind", "title", "body_md", "source", "source_label"],
+            },
+        },
+    },
+    "required": ["title", "sections", "margin_notes"],
+}
+
+
+EXAM_CHEATSHEET_SUGGESTIONS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "suggestions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "section_id": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["warning", "note", "unit", "sign"]},
+                    "title": {"type": "string"},
+                    "body_md": {"type": "string"},
+                    "source": {"type": "string", "enum": ["error", "doubt"]},
+                    "source_label": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["section_id", "kind", "title", "body_md", "source", "source_label", "reason"],
+            },
+        }
+    },
+    "required": ["suggestions"],
+}
+
+
+def build_exam_cheatsheet_prompt(
+    *,
+    course_name: str,
+    lessons_digest: str,
+    allowed_lesson_catalog: str,
+    excluded_lesson_titles: list[str],
+    course_notation: str = "",
+    exam_profile_text: str = "",
+    duration_minutes: int | None = None,
+    strategy_prefs: list[str] | None = None,
+    custom_notes: str = "",
+) -> str:
+    notation_block = (
+        f"\n### NOTAZIONE UFFICIALE DEL CORSO\n{course_notation.strip()}\n"
+        if course_notation.strip()
+        else ""
+    )
+    profile_block = (
+        f"\n### PROFILO ESAME DEL CORSO\n{exam_profile_text.strip()}\n"
+        if exam_profile_text.strip()
+        else ""
+    )
+    excluded_text = (
+        "\n".join(f"- {t}" for t in excluded_lesson_titles)
+        if excluded_lesson_titles
+        else "- (Nessuna lezione esclusa.)"
+    )
+    constraints = format_strategy_constraints(strategy_prefs, custom_notes)
+    constraints_block = (
+        f"\n### VINCOLI OPERATIVI\n{constraints}\n" if constraints else ""
+    )
+    dur_line = (
+        f"Durata tipica della prova scritta: **{duration_minutes} minuti**."
+        if duration_minutes and duration_minutes > 0
+        else ""
+    )
+
+    return f"""Sei un assistente universitario esperto di formulari operativi essenziali per il corso "{course_name}".
+Devi creare una **Cheatsheet BAREBONES** (foglio A4 stampabile) da tenere accanto mentre lo studente svolge prove d'esame a casa.
+
+### FILOSOFIA OBBLIGATORIA: ZERO PROSA, SOLO RIFERIMENTO OPERATIVO
+- Lo studente partirà da questo scheletro **barebones** e aggiungerà in seguito i propri appunti/ATTENZIONE solo se incontrerà difficoltà negli esercizi.
+- **VIETATO** scrivere paragrafi discorsivi, introduzioni, spiegazioni teoriche lunghe o frasi motivazionali.
+- Ogni sezione deve contenere **solo**:
+  1. Tabelle operative compatte (`rows`: `label` | `formula_md` in LaTeX `$...$` | `note_md` di max ~8 parole);
+  2. Oppure formule essenziali compatte in `formulas_md` (con moltiplicatori di conversione unità es. `(10^2)` o `(10^3)` quando rilevanti);
+  3. Eventuale regola secca in 1 riga in `rule_md` (es. usando `\\Leftrightarrow` o `\\Rightarrow`);
+  4. Eventuale **schema SVG minimalista** in `svg_diagram` **solo** se chiarisce davvero una convenzione di segno, un profilo di tensione, un diagramma o una geometria (XML valido con `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 110">...</svg>`, sfondo trasparente o `#fcfaf6`, tratti scuri puliti `#1e2024`, accenti `#1d4ed8` / `#047857` / `#b45309`, nessun `<script>` o attributi `on*`). Se non serve uno schema, lascia `svg_diagram: ""` e `svg_caption: ""`.
+- `margin_notes`: inserisci **POCHISSIME** note essenziali barebones (`0`–`3` al massimo in tutto il foglio, `source: "barebones"`), solo per convenzioni di segno o fattori di conversione fondamentali senza cui le formule sarebbero ambigue.
+- Racchiudi **SEMPRE** ogni simbolo o formula matematica in `$...$` (o `$$...$$`).
+
+### ISOLAMENTO CRONOLOGICO INDEROGABILE
+- Includi **ESCLUSIVAMENTE** formule, teoremi e metodi presenti nelle **LEZIONI AUTORIZZATE**.
+- **VIETATO** citare o anticipare argomenti delle **LEZIONI ESCLUSE**.
+{dur_line}
+{constraints_block}
+### LEZIONI ESCLUSE (DIVIETO ASSOLUTO)
+{excluded_text}
+{notation_block}{profile_block}
+### CATALOGO LEZIONI AUTORIZZATE (usa solo questi ID in `lesson_ids`)
+{allowed_lesson_catalog}
+
+### CONTENUTO DELLE LEZIONI AUTORIZZATE
+{lessons_digest[:34000]}
+
+### STRUTTURA ATTESA (JSON)
+- Organizza il foglio in **3–6 sezioni** ordinate logicamente (dai concetti base alle verifiche finali).
+- Assegna a ogni sezione un `id` slug univoco breve (es. `iperstatica`, `torsione`, `cds`).
+- `source_label` per le rare note barebones deve essere `"Essenziale"`."""
+
+
+def build_exam_cheatsheet_suggestions_prompt(
+    *,
+    course_name: str,
+    cheatsheet_json_str: str,
+    struggles_digest: str,
+) -> str:
+    return f"""Sei un coach d'esame chirurgico per il corso "{course_name}".
+Lo studente usa una **Cheatsheet barebones** (stile foglio A4 con note a margine) e vuole arricchirla **SOLO** con micro-aggiunte concrete nate dai suoi veri errori negli esercizi o dubbi recenti.
+
+### CHEATSHEET ATTUALE (usa gli `id` delle sezioni esistenti per `section_id`)
+{cheatsheet_json_str[:16000]}
+
+### ERRORI DI ESERCIZI, LACUNE E DUBBI RECENTI
+{struggles_digest[:12000]}
+
+### REGOLE DI GENERAZIONE (JSON)
+- Proponi da **1 a 5** micro-note chirurgiche ad alto impatto (NON ripetere avvertenze già presenti nella cheatsheet).
+- Ogni suggerimento deve essere **ultrabreve** (max 1–2 righe nel `body_md`, stile post-it a margine o warning **`ATTENZIONE!!!`**).
+- Tipi ammessi per `kind`:
+  - `"warning"`: trappola/errore critico (es. *"A₀ non è l'area della sezione"*);
+  - `"unit"`: fattore di conversione unità (es. *"`×10³` per kNm/cm³ → MPa"*);
+  - `"sign"`: convenzione di segno o verso di percorrenza (es. *"antiorario $M_t > 0$"*);
+  - `"note"`: scorciatoia o controllo rapido.
+- Usa sempre `$...$` per simboli e formule matematiche.
+- `source`: `"error"` se nasce da un errore d'esame/quiz, `"doubt"` se nasce da un dubbio di lezione.
+- `source_label`: etichetta compatta (es. `"Errore Es. #2"`, `"Quiz Lez. 004"`, `"Dubbio Lez. 006"`).
+- `reason`: 1 frase sintetica che spiega perché serve questa aggiunta."""

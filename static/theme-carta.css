@@ -524,3 +524,50 @@ html[data-theme="carta"] .csf-tok-new {
   color: #047857;
   background: rgba(4, 120, 87, 0.1);
 }
+html[data-theme="carta"] .badge-obsidian,
+html[data-theme="carta"] .btn-obsidian {
+  background: rgba(109, 40, 217, 0.1);
+  color: #5b21b6;
+  border-color: rgba(109, 40, 217, 0.3);
+}
+html[data-theme="carta"] .exam-b2-hero {
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+html[data-theme="carta"] .exam-b2-adv,
+html[data-theme="carta"] .exam-b2-dropzone,
+html[data-theme="carta"] .exam-b2-sess-row,
+html[data-theme="carta"] .exam-b2-empty-hint {
+  background: var(--bg-elevated);
+}
+html[data-theme="carta"] .exam-c2-seg {
+  background: var(--bg-elevated);
+}
+html[data-theme="carta"] .exam-c2-seg button.active {
+  background: var(--surface);
+  color: var(--text);
+}
+html[data-theme="carta"] .exam-c2-suggest-drawer {
+  background: var(--surface);
+}
+html[data-theme="carta"] .exam-c2-sug-item {
+  background: var(--bg-elevated);
+}
+html[data-theme="carta"] .exam-c2-paper {
+  box-shadow: 0 8px 24px rgba(30, 32, 36, 0.08);
+}
+html[data-theme="carta"] .exam-a2-dropzone,
+html[data-theme="carta"] .exam-a2-mat-row,
+html[data-theme="carta"] .exam-a2-rpill,
+html[data-theme="carta"] .exam-s-hist-row,
+html[data-theme="carta"] .exam-s-right-tabs {
+  background: var(--bg-elevated);
+}
+html[data-theme="carta"] .exam-s-runner-bar,
+html[data-theme="carta"] .exam-a2-selection-bar {
+  background: var(--surface);
+}
+html[data-theme="carta"] .exam-s-rtab.active {
+  background: var(--surface);
+  color: var(--text);
+}

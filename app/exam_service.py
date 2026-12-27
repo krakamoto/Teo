@@ -11,6 +11,7 @@ import tempfile
 import time
 import weakref
 from contextlib import aclosing
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -2147,6 +2148,10 @@ def get_course_exam_profile(conn, course_id: str) -> dict[str, Any]:
     result["known_durations"] = sorted(known_durations)
     result["suggested_duration_minutes"] = suggested_dur
     result["profile_stale"] = profile_stale
+    pb_obj = result.get("playbook")
+    result["cheatsheet"] = sanitize_cheatsheet_obj(
+        pb_obj.get("cheatsheet") if isinstance(pb_obj, dict) else None
+    )
     return result
 
 
@@ -2555,3 +2560,498 @@ def export_profile_playbook_to_obsidian(conn, course_id: str) -> dict[str, Any]:
     actual_rel = str(target_path.relative_to(vault_root))
     upsert_course_exam_profile(conn, course_id, obsidian_rel_path=actual_rel)
     return {"ok": True, "rel_path": actual_rel}
+
+
+# ---------------------------------------------------------------------------
+# Barebones + Progressive Cheatsheet (C2) & Next Exam Countdown
+# ---------------------------------------------------------------------------
+
+_VALID_CHEATSHEET_NOTE_KINDS = frozenset({"note", "warning", "unit", "sign"})
+_VALID_CHEATSHEET_NOTE_SOURCES = frozenset({"barebones", "manual", "error", "doubt"})
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _slugify_id(raw: str, fallback: str) -> str:
+    s = _SLUG_CLEAN_RE.sub("-", str(raw or "").strip().lower()).strip("-_")
+    return s[:40] or fallback
+
+
+def sanitize_cheatsheet_obj(
+    raw: dict[str, Any] | None,
+    valid_lesson_ids: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Validate and normalize a structured Cheatsheet object (including safe SVG sanitization)."""
+    if not isinstance(raw, dict):
+        return None
+
+    sections_out: list[dict[str, Any]] = []
+    seen_sec_ids: set[str] = set()
+    for idx, sec in enumerate(raw.get("sections") or [], start=1):
+        if not isinstance(sec, dict):
+            continue
+        base_id = _slugify_id(sec.get("id") or sec.get("title") or "", f"sez-{idx}")
+        sec_id = base_id
+        suffix = 2
+        while sec_id in seen_sec_ids:
+            sec_id = f"{base_id}-{suffix}"
+            suffix += 1
+        seen_sec_ids.add(sec_id)
+
+        rows_out: list[dict[str, Any]] = []
+        for r in sec.get("rows") or []:
+            if not isinstance(r, dict):
+                continue
+            label = str(r.get("label") or "").strip()
+            formula = str(r.get("formula_md") or "").strip()
+            note = str(r.get("note_md") or "").strip()
+            if not (label or formula or note):
+                continue
+            rows_out.append(
+                {
+                    "label": label,
+                    "formula_md": formula,
+                    "note_md": note,
+                    "warning_highlight": bool(r.get("warning_highlight")),
+                }
+            )
+
+        raw_svg = str(sec.get("svg_diagram") or "").strip()
+        clean_svg = ""
+        if raw_svg:
+            normalized = obsidian.normalize_and_validate_svg(raw_svg)
+            if normalized:
+                clean_svg = normalized
+
+        lids = [str(x) for x in (sec.get("lesson_ids") or []) if str(x)]
+        if valid_lesson_ids is not None:
+            lids = [x for x in lids if x in valid_lesson_ids]
+
+        sections_out.append(
+            {
+                "id": sec_id,
+                "title": str(sec.get("title") or f"Sezione {idx}").strip(),
+                "rows": rows_out,
+                "formulas_md": str(sec.get("formulas_md") or "").strip(),
+                "rule_md": str(sec.get("rule_md") or "").strip(),
+                "svg_diagram": clean_svg,
+                "svg_caption": str(sec.get("svg_caption") or "").strip() if clean_svg else "",
+                "lesson_ids": lids,
+            }
+        )
+
+    notes_out: list[dict[str, Any]] = []
+    seen_note_ids: set[str] = set()
+    for idx, n in enumerate(raw.get("margin_notes") or [], start=1):
+        if not isinstance(n, dict):
+            continue
+        body_md = str(n.get("body_md") or "").strip()
+        title = str(n.get("title") or "").strip()
+        if not body_md and not title:
+            continue
+        nid = str(n.get("id") or "").strip() or f"mn-{idx}-{new_id()[-6:]}"
+        while nid in seen_note_ids:
+            nid = f"{nid}-{new_id()[-4:]}"
+        seen_note_ids.add(nid)
+        kind = str(n.get("kind") or "note").strip().lower()
+        if kind not in _VALID_CHEATSHEET_NOTE_KINDS:
+            kind = "note"
+        source = str(n.get("source") or "manual").strip().lower()
+        if source not in _VALID_CHEATSHEET_NOTE_SOURCES:
+            source = "manual"
+        notes_out.append(
+            {
+                "id": nid,
+                "section_id": str(n.get("section_id") or "").strip(),
+                "kind": kind,
+                "title": title,
+                "body_md": body_md,
+                "source": source,
+                "source_label": str(n.get("source_label") or "").strip(),
+            }
+        )
+
+    sugs_out: list[dict[str, Any]] = []
+    seen_sug_ids: set[str] = set()
+    for idx, sg in enumerate(raw.get("pending_suggestions") or [], start=1):
+        if not isinstance(sg, dict):
+            continue
+        body_md = str(sg.get("body_md") or "").strip()
+        title = str(sg.get("title") or "").strip()
+        if not body_md and not title:
+            continue
+        sid = str(sg.get("id") or "").strip() or f"sg-{idx}-{new_id()[-6:]}"
+        while sid in seen_sug_ids:
+            sid = f"{sid}-{new_id()[-4:]}"
+        seen_sug_ids.add(sid)
+        kind = str(sg.get("kind") or "warning").strip().lower()
+        if kind not in _VALID_CHEATSHEET_NOTE_KINDS:
+            kind = "warning"
+        source = str(sg.get("source") or "error").strip().lower()
+        if source not in ("error", "doubt"):
+            source = "error"
+        sugs_out.append(
+            {
+                "id": sid,
+                "section_id": str(sg.get("section_id") or "").strip(),
+                "kind": kind,
+                "title": title,
+                "body_md": body_md,
+                "source": source,
+                "source_label": str(sg.get("source_label") or "").strip(),
+                "reason": str(sg.get("reason") or "").strip(),
+            }
+        )
+
+    return {
+        "title": str(raw.get("title") or "Formulario Operativo").strip(),
+        "sections": sections_out,
+        "margin_notes": notes_out,
+        "pending_suggestions": sugs_out,
+        "obsidian_rel_path": str(raw.get("obsidian_rel_path") or "").strip(),
+        "updated_at": str(raw.get("updated_at") or "").strip(),
+        "meta": raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
+    }
+
+
+def _load_playbook_container(conn, course_id: str) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT playbook_json FROM course_exam_profiles WHERE course_id = ?",
+        (course_id,),
+    ).fetchone()
+    if not row or not row["playbook_json"]:
+        return {}
+    try:
+        parsed = json.loads(row["playbook_json"])
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_course_cheatsheet(conn, course_id: str, cheatsheet: dict[str, Any]) -> dict[str, Any]:
+    """Persist cheatsheet inside course_exam_profiles.playbook_json['cheatsheet'] without touching playbook fields."""
+    container = _load_playbook_container(conn, course_id)
+    ts = now_iso()
+    cs_copy = dict(cheatsheet)
+    cs_copy["updated_at"] = ts
+    container["cheatsheet"] = cs_copy
+    return upsert_course_exam_profile(
+        conn,
+        course_id,
+        playbook_json=json.dumps(container, ensure_ascii=False),
+        playbook_updated_at=ts,
+    )
+
+
+def get_next_course_exam(conn, course_id: str) -> dict[str, Any] | None:
+    """Return the earliest upcoming non-skipped calendar exam for this course."""
+    today = date.today()
+    today_iso = today.isoformat()
+    row = conn.execute(
+        """SELECT id, title, exam_date, start_time, exam_type
+           FROM calendar_exams
+           WHERE course_id = ? AND status != 'saltato' AND exam_date >= ?
+           ORDER BY exam_date ASC, start_time ASC
+           LIMIT 1""",
+        (course_id, today_iso),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        ex_date = date.fromisoformat(str(row["exam_date"])[:10])
+        days_left = max(0, (ex_date - today).days)
+    except Exception:
+        days_left = 0
+    return {
+        "id": str(row["id"]),
+        "title": str(row["title"] or "Appello"),
+        "exam_date": str(row["exam_date"]),
+        "start_time": str(row["start_time"] or ""),
+        "exam_type": str(row["exam_type"] or ""),
+        "days_left": days_left,
+    }
+
+
+def collect_recent_exam_struggles(
+    conn,
+    course_id: str,
+    allowed_ids: set[str],
+    lesson_map: dict[str, dict[str, Any]],
+    *,
+    max_items: int = 24,
+) -> list[dict[str, str]]:
+    """Collect recent exam grading errors, oral gaps, open lesson doubts, and missed quizzes in scope."""
+    struggles: list[dict[str, str]] = []
+
+    def _lbl(lid: str | None) -> str:
+        if not lid:
+            return ""
+        info = lesson_map.get(str(lid))
+        if not info:
+            return ""
+        pref = info.get("number_prefix") or ""
+        return f"Lez. {pref}".strip() if pref else str(info.get("title") or "")[:28]
+
+    # 1. Recent exam session grading errors & oral gaps
+    sess_rows = conn.execute(
+        """SELECT title, mode, exercises_json, evaluation_json, status
+           FROM exam_sessions
+           WHERE course_id = ? AND status IN ('in_corso', 'completata')
+           ORDER BY updated_at DESC, created_at DESC
+           LIMIT 10""",
+        (course_id,),
+    ).fetchall()
+    for sr in sess_rows:
+        stitle = str(sr["title"] or "Sessione")[:34]
+        try:
+            exs = json.loads(sr["exercises_json"] or "[]")
+        except Exception:
+            exs = []
+        for idx, ex in enumerate(exs, start=1):
+            if not isinstance(ex, dict):
+                continue
+            grading = ex.get("grading")
+            if isinstance(grading, dict):
+                for er in grading.get("errors") or []:
+                    if not isinstance(er, dict):
+                        continue
+                    topic = str(er.get("topic") or "Errore").strip()
+                    detail = str(er.get("detail") or "").strip()
+                    if not topic and not detail:
+                        continue
+                    lid = str(er.get("lesson_id") or "")
+                    if lid and allowed_ids and lid not in allowed_ids:
+                        continue
+                    struggles.append(
+                        {
+                            "source": "error",
+                            "source_label": f"Errore Es. #{idx}",
+                            "topic": topic,
+                            "detail": detail[:260],
+                            "lesson_label": _lbl(lid) or stitle,
+                        }
+                    )
+        try:
+            ev = json.loads(sr["evaluation_json"] or "null")
+        except Exception:
+            ev = None
+        if isinstance(ev, dict):
+            for gap in ev.get("gaps") or []:
+                if not isinstance(gap, dict):
+                    continue
+                lid = str(gap.get("lesson_id") or "")
+                if lid and allowed_ids and lid not in allowed_ids:
+                    continue
+                struggles.append(
+                    {
+                        "source": "error",
+                        "source_label": "Lacuna Orale",
+                        "topic": str(gap.get("topic") or "Lacuna").strip(),
+                        "detail": str(gap.get("detail") or "").strip()[:260],
+                        "lesson_label": _lbl(lid) or stitle,
+                    }
+                )
+
+    # 2. Open lesson doubts in scope
+    if allowed_ids:
+        placeholders = ",".join("?" for _ in allowed_ids)
+        d_rows = conn.execute(
+            f"""SELECT lesson_id, topic, detail
+                FROM lesson_doubts
+                WHERE integrated = 0 AND lesson_id IN ({placeholders})
+                ORDER BY created_at DESC
+                LIMIT 12""",
+            tuple(allowed_ids),
+        ).fetchall()
+        for dr in d_rows:
+            ll = _lbl(dr["lesson_id"])
+            struggles.append(
+                {
+                    "source": "doubt",
+                    "source_label": f"Dubbio {ll}" if ll else "Dubbio",
+                    "topic": str(dr["topic"] or "Dubbio").strip(),
+                    "detail": str(dr["detail"] or "").strip()[:260],
+                    "lesson_label": ll,
+                }
+            )
+
+        # 3. Missed quiz questions in scope
+        q_rows = conn.execute(
+            f"""SELECT qa.lesson_id, qa.answers_json, q.questions_json
+                FROM quiz_attempts qa
+                JOIN quizzes q ON q.id = qa.quiz_id
+                WHERE qa.lesson_id IN ({placeholders}) AND qa.score < qa.total
+                ORDER BY qa.created_at DESC
+                LIMIT 6""",
+            tuple(allowed_ids),
+        ).fetchall()
+        for qr in q_rows:
+            ll = _lbl(qr["lesson_id"])
+            try:
+                answers = json.loads(qr["answers_json"] or "[]")
+                questions = json.loads(qr["questions_json"] or "[]")
+            except Exception:
+                continue
+            for q_idx, ans in enumerate(answers):
+                if q_idx >= len(questions):
+                    break
+                if isinstance(ans, dict) and not ans.get("is_correct", True):
+                    qobj = questions[q_idx]
+                    qtext = str(qobj.get("question") or "").strip()[:180]
+                    if qtext:
+                        struggles.append(
+                            {
+                                "source": "error",
+                                "source_label": f"Quiz {ll}" if ll else "Quiz errato",
+                                "topic": str(qobj.get("topic") or "Domanda errata").strip()[:80],
+                                "detail": qtext,
+                                "lesson_label": ll,
+                            }
+                        )
+
+    return struggles[:max_items]
+
+
+def _format_cheatsheet_markdown(
+    course: dict[str, Any],
+    cs: dict[str, Any],
+    svg_embeds: dict[str, str],
+) -> str:
+    default_title = f"Cheatsheet Operativo — {course['name']}"
+    lines: list[str] = [f"# {cs.get('title') or default_title}", ""]
+    notes = cs.get("margin_notes") or []
+    notes_by_sec: dict[str, list[dict[str, Any]]] = {}
+    orphan_notes: list[dict[str, Any]] = []
+    sec_ids = {str(s.get("id") or "") for s in (cs.get("sections") or [])}
+    for n in notes:
+        sid = str(n.get("section_id") or "")
+        if sid in sec_ids:
+            notes_by_sec.setdefault(sid, []).append(n)
+        else:
+            orphan_notes.append(n)
+
+    for idx, sec in enumerate(cs.get("sections") or [], start=1):
+        sid = str(sec.get("id") or f"sez-{idx}")
+        lines.extend([f"## {idx}. {sec.get('title') or f'Sezione {idx}'}", ""])
+        rows = sec.get("rows") or []
+        if rows:
+            lines.append("| Contributo | Formula | Nota |")
+            lines.append("| :--- | :--- | :--- |")
+            for r in rows:
+                lbl = _md_table_cell(r.get("label", ""))
+                if r.get("warning_highlight"):
+                    lbl = f"⚠ **{lbl}**"
+                form = _md_table_cell(r.get("formula_md", ""))
+                note = _md_table_cell(r.get("note_md", ""))
+                lines.append(f"| {lbl} | {form} | {note} |")
+            lines.append("")
+        if (sec.get("formulas_md") or "").strip():
+            lines.append(sec["formulas_md"].strip())
+            lines.append("")
+        if sid in svg_embeds:
+            lines.append(f"![[{svg_embeds[sid]}]]")
+            if (sec.get("svg_caption") or "").strip():
+                lines.append(f"*{sec['svg_caption'].strip()}*")
+            lines.append("")
+        if (sec.get("rule_md") or "").strip():
+            lines.append(f"**Regola:** {sec['rule_md'].strip()}")
+            lines.append("")
+        for n in notes_by_sec.get(sid, []):
+            kind = n.get("kind") or "note"
+            ckind = "danger" if kind == "warning" else "tip"
+            default_t = "ATTENZIONE!!!" if kind == "warning" else "Nota"
+            ntitle = (n.get("title") or default_t).strip()
+            src_lbl = (n.get("source_label") or "").strip()
+            head = f"{ntitle} ({src_lbl})" if src_lbl else ntitle
+            lines.extend(_callout_block(ckind, head, (n.get("body_md") or "").splitlines()))
+            lines.append("")
+
+    if orphan_notes:
+        lines.extend(["---", "", "## Note generali e avvertenze", ""])
+        for n in orphan_notes:
+            kind = n.get("kind") or "note"
+            ckind = "danger" if kind == "warning" else "tip"
+            ntitle = (n.get("title") or ("ATTENZIONE!!!" if kind == "warning" else "Nota")).strip()
+            src_lbl = (n.get("source_label") or "").strip()
+            head = f"{ntitle} ({src_lbl})" if src_lbl else ntitle
+            lines.extend(_callout_block(ckind, head, (n.get("body_md") or "").splitlines()))
+            lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def export_cheatsheet_to_obsidian(conn, course_id: str) -> dict[str, Any]:
+    """Export the course barebones/progressive Cheatsheet and its SVG figures into Obsidian."""
+    crow = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
+    if not crow:
+        raise LookupError("Corso non trovato.")
+    course = dict(crow)
+    container = _load_playbook_container(conn, course_id)
+    cs = sanitize_cheatsheet_obj(container.get("cheatsheet"))
+    if not cs or (not cs["sections"] and not cs["margin_notes"]):
+        raise ValueError("Genera prima una Cheatsheet o aggiungi almeno una nota da esportare.")
+
+    raw_vault = get_setting(conn, "vault_path", config.DEFAULT_VAULT_PATH)
+    vault_root = Path(raw_vault).expanduser().resolve()
+    if not vault_root.is_dir():
+        raise FileNotFoundError(f"Vault Obsidian non trovato: {vault_root}")
+
+    course_folder = (course.get("obsidian_folder") or "").strip().strip("/")
+    if not course_folder:
+        course_folder = f"Uni/{obsidian.sanitize_filename(course['name'])}"
+
+    safe_course = obsidian.sanitize_filename(course["name"], fallback="Corso")[:60]
+    safe_course_slug = _slugify_id(safe_course, "corso")[:32]
+    rel_path = cs.get("obsidian_rel_path") or f"{course_folder}/Esami/Cheatsheet - {safe_course}.md"
+    target_path = obsidian.safe_vault_path(vault_root, rel_path)
+
+    # Save valid SVG diagrams into <course_folder>/Allegati/
+    svg_embeds: dict[str, str] = {}
+    for idx, sec in enumerate(cs.get("sections") or [], start=1):
+        svg_src = (sec.get("svg_diagram") or "").strip()
+        if not svg_src:
+            continue
+        clean_svg = obsidian.normalize_and_validate_svg(svg_src)
+        if not clean_svg:
+            continue
+        sid = _slugify_id(sec.get("id") or f"sez-{idx}", f"sez-{idx}")
+        svg_name = f"cheatsheet-{safe_course_slug}-{sid}.svg"
+        svg_rel = f"{course_folder}/Allegati/{svg_name}"
+        svg_target = obsidian.safe_vault_path(vault_root, svg_rel)
+        svg_target.parent.mkdir(parents=True, exist_ok=True)
+        obsidian._atomic_write_text(svg_target, clean_svg + "\n")
+        svg_embeds[str(sec.get("id") or "")] = svg_name
+
+    existing_meta: dict[str, Any] = {}
+    if target_path.is_file():
+        obsidian.backup_vault_file(vault_root, target_path)
+        existing_meta, _ = obsidian.parse_frontmatter(
+            target_path.read_text(encoding="utf-8", errors="replace")
+        )
+
+    meta = dict(existing_meta)
+    meta["title"] = cs.get("title") or f"Cheatsheet Operativo - {course['name']}"
+    meta["course"] = course["name"]
+    meta["date"] = now_iso()[:10]
+    meta["source"] = "Teo"
+    meta["tags"] = sorted(set(list(meta.get("tags") or []) + ["esame", "cheatsheet"]))
+
+    body_md = _format_cheatsheet_markdown(course, cs, svg_embeds)
+    obsidian._atomic_write_text(target_path, obsidian.serialize_frontmatter(meta, body_md))
+
+    actual_rel = str(target_path.relative_to(vault_root))
+    cs["obsidian_rel_path"] = actual_rel
+    ep = save_course_cheatsheet(conn, course_id, cs)
+    return {"ok": True, "rel_path": actual_rel, "svg_count": len(svg_embeds), "exam_profile": ep}
+
+
+def maybe_autosave_cheatsheet_to_obsidian(conn, course_id: str) -> str | None:
+    """Best-effort auto-sync of the Cheatsheet to Obsidian when auto_save_obsidian is active."""
+    auto_save = str(get_setting(conn, "auto_save_obsidian", "true")).strip().lower()
+    if auto_save not in ("1", "true", "yes", "si", "sì"):
+        return None
+    try:
+        res = export_cheatsheet_to_obsidian(conn, course_id)
+        return res.get("rel_path")
+    except Exception as exc:
+        logger.info("Auto-save cheatsheet Obsidian saltato per corso %s: %s", course_id, exc)
+        return None

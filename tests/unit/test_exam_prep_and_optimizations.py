@@ -2267,6 +2267,122 @@ class ExamAsyncGenerationAndTimeoutTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_cheatsheet_sanitize_notes_suggestions_and_obsidian_export(self):
+        from datetime import date, timedelta
+        from pathlib import Path
+        from app import db, exam_routes, exam_service
+
+        self._setup_isolated_db()
+        vault_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(vault_tmp.cleanup)
+        vault_path = Path(vault_tmp.name)
+        with db.get_db() as conn:
+            db.set_setting(conn, "vault_path", str(vault_path))
+            db.set_setting(conn, "auto_save_obsidian", "true")
+            conn.execute(
+                "INSERT INTO courses (id, name, obsidian_folder, description, created_at) "
+                "VALUES ('course-1', 'Scienza delle Costruzioni', 'Uni/SdC', '', '2026-01-01T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, position, number_prefix, title, status, content_md, created_at, updated_at) "
+                "VALUES ('lesson-1', 'course-1', 1, '001', 'Torsione', 'completata', 'Testo', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+
+        # 1. SVG sanitization: keep valid schematic SVG, strip dangerous <script> SVG
+        valid_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><line x1="10" y1="20" x2="110" y2="20" stroke="#1e2024"/></svg>'
+        unsafe_svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        cs_clean = exam_service.sanitize_cheatsheet_obj(
+            {
+                "title": "Formulario SdC",
+                "sections": [
+                    {
+                        "id": "Torsione!",
+                        "title": "Torsione",
+                        "rows": [{"label": "Chiusa", "formula_md": "$\\tau_t = M_t/(2A_0 s)$", "note_md": "$(10^3)$", "warning_highlight": True}],
+                        "svg_diagram": valid_svg,
+                        "svg_caption": "Profilo costante",
+                        "lesson_ids": ["lesson-1", "invalid-lesson"],
+                    },
+                    {
+                        "id": "Unsafe",
+                        "title": "Test",
+                        "svg_diagram": unsafe_svg,
+                        "lesson_ids": [],
+                    },
+                ],
+                "margin_notes": [
+                    {"id": "n1", "section_id": "torsione", "kind": "warning", "title": "ATTENZIONE!!!", "body_md": "$A_0$ linea media", "source": "manual", "source_label": "Manuale"}
+                ],
+                "pending_suggestions": [
+                    {"id": "sg1", "section_id": "torsione", "kind": "unit", "title": "Unità MPa", "body_md": "Usa $(10^3)$", "source": "error", "source_label": "Errore Es. #1", "reason": "Errore unità"}
+                ],
+            },
+            valid_lesson_ids={"lesson-1"},
+        )
+        self.assertIsNotNone(cs_clean)
+        self.assertEqual(cs_clean["sections"][0]["id"], "torsione")
+        self.assertEqual(cs_clean["sections"][0]["lesson_ids"], ["lesson-1"])
+        self.assertIn("<svg", cs_clean["sections"][0]["svg_diagram"])
+        self.assertEqual(cs_clean["sections"][1]["svg_diagram"], "")
+
+        # 2. Save cheatsheet + CRUD notes + apply/dismiss suggestion + export to Obsidian with SVG
+        with db.get_db() as conn:
+            exam_service.save_course_cheatsheet(conn, "course-1", cs_clean)
+
+        add_res = exam_routes.api_add_exam_cheatsheet_note(
+            "course-1",
+            exam_routes.ExamCheatsheetNoteCreate(
+                section_id="torsione",
+                kind="sign",
+                title="Segni",
+                body_md="Antiorario $M_t > 0$",
+            ),
+        )
+        self.assertTrue(add_res["ok"])
+        new_nid = add_res["note"]["id"]
+        self.assertEqual(len(add_res["cheatsheet"]["margin_notes"]), 2)
+
+        upd_res = exam_routes.api_update_exam_cheatsheet_note(
+            "course-1",
+            new_nid,
+            exam_routes.ExamCheatsheetNoteUpdate(body_md="Antiorario $M_t > 0$, orario $< 0$"),
+        )
+        self.assertIn("orario", upd_res["note"]["body_md"])
+
+        apply_res = exam_routes.api_apply_exam_cheatsheet_suggestion("course-1", "sg1")
+        self.assertEqual(len(apply_res["cheatsheet"]["pending_suggestions"]), 0)
+        self.assertEqual(len(apply_res["cheatsheet"]["margin_notes"]), 3)
+
+        del_res = exam_routes.api_delete_exam_cheatsheet_note("course-1", new_nid)
+        self.assertEqual(len(del_res["cheatsheet"]["margin_notes"]), 2)
+
+        # 3. Export cheatsheet writes Markdown note + Allegati SVG and overview exposes cheatsheet & next_exam
+        exp_res = exam_routes.api_export_exam_cheatsheet_obsidian("course-1")
+        self.assertTrue(exp_res["ok"])
+        self.assertEqual(exp_res["svg_count"], 1)
+        md_file = vault_path / exp_res["rel_path"]
+        self.assertTrue(md_file.is_file())
+        md_text = md_file.read_text(encoding="utf-8")
+        self.assertIn("ATTENZIONE!!!", md_text)
+        self.assertIn("![[cheatsheet-", md_text)
+        svg_files = list(vault_path.rglob("cheatsheet-*.svg"))
+        self.assertEqual(len(svg_files), 1)
+
+        # Insert an upcoming calendar_exam and confirm api_exam_overview returns next_exam & cheatsheet
+        upcoming = (date.today() + timedelta(days=10)).isoformat()
+        with db.get_db() as conn:
+            conn.execute(
+                """INSERT INTO calendar_exams
+                   (id, course_id, title, exam_date, start_time, exam_type, status, created_at, updated_at)
+                   VALUES ('ex-next', 'course-1', 'Scritto Appello', ?, '09:00', 'scritto', 'programmato', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')""",
+                (upcoming,),
+            )
+        ov = exam_routes.api_exam_overview("course-1", scope_mode="completed", range_end=None, lesson_ids="")
+        self.assertIsNotNone(ov["next_exam"])
+        self.assertEqual(ov["next_exam"]["days_left"], 10)
+        self.assertIsNotNone(ov["exam_profile"]["cheatsheet"])
+        self.assertEqual(ov["exam_profile"]["cheatsheet"]["obsidian_rel_path"], exp_res["rel_path"])
+
 
 if __name__ == "__main__":
     unittest.main()
