@@ -31,8 +31,199 @@ const state = {
   courseViewMode: "modules",
   resolvedVaultName: "",
   wikilinkHistory: [],
+  viewScrollTop: new Map(),
 };
 window.state = state;
+
+// ---------------------------------------------------------------------------
+// Tab & Course Navigation Memory (in-memory + sessionStorage)
+// ---------------------------------------------------------------------------
+
+const TAB_MEMORY_STORAGE_KEY = "teo_tab_memory_v1";
+const VALID_LESSON_TABS = new Set(["theory", "sources", "chat", "quiz", "links", "patch"]);
+const VALID_PLANNER_TABS = new Set(["calendar", "goals", "chat"]);
+const VALID_EXAM_SUBVIEWS = new Set(["generator", "profile", "archive", "sessions"]);
+
+function _defaultTabMemory() {
+  return {
+    courses: {
+      view: "course",
+      courseId: null,
+      courseTab: "lessons",
+      lessonId: null,
+      lessonTab: null,
+    },
+    byCourse: {},
+    planner: {
+      activeTab: "calendar",
+      activeThreadId: null,
+      calMode: "month",
+    },
+  };
+}
+
+function _loadTabMemory() {
+  const base = _defaultTabMemory();
+  try {
+    try { localStorage.removeItem(TAB_MEMORY_STORAGE_KEY); } catch {}
+    const raw = sessionStorage.getItem(TAB_MEMORY_STORAGE_KEY);
+    if (!raw) return base;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return base;
+    if (parsed.courses && typeof parsed.courses === "object") {
+      base.courses = {
+        view: parsed.courses.view === "lesson" ? "lesson" : "course",
+        courseId: typeof parsed.courses.courseId === "string" ? parsed.courses.courseId : null,
+        courseTab: parsed.courses.courseTab === "exam" ? "exam" : "lessons",
+        lessonId: typeof parsed.courses.lessonId === "string" ? parsed.courses.lessonId : null,
+        lessonTab: VALID_LESSON_TABS.has(parsed.courses.lessonTab) ? parsed.courses.lessonTab : null,
+      };
+    }
+    if (parsed.byCourse && typeof parsed.byCourse === "object") {
+      for (const [cid, entry] of Object.entries(parsed.byCourse)) {
+        if (!cid || !entry || typeof entry !== "object") continue;
+        base.byCourse[cid] = {
+          view: entry.view === "lesson" ? "lesson" : "course",
+          courseTab: entry.courseTab === "exam" ? "exam" : "lessons",
+          lessonId: typeof entry.lessonId === "string" ? entry.lessonId : null,
+          lessonTab: VALID_LESSON_TABS.has(entry.lessonTab) ? entry.lessonTab : null,
+          examSubview: VALID_EXAM_SUBVIEWS.has(entry.examSubview) ? entry.examSubview : "generator",
+        };
+      }
+    }
+    if (parsed.planner && typeof parsed.planner === "object") {
+      base.planner = {
+        activeTab: VALID_PLANNER_TABS.has(parsed.planner.activeTab) ? parsed.planner.activeTab : "calendar",
+        activeThreadId: typeof parsed.planner.activeThreadId === "string" ? parsed.planner.activeThreadId : null,
+        calMode: parsed.planner.calMode === "week" ? "week" : "month",
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return base;
+}
+
+const _tabMemory = _loadTabMemory();
+
+function _persistTabMemory() {
+  try {
+    sessionStorage.setItem(TAB_MEMORY_STORAGE_KEY, JSON.stringify(_tabMemory));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const TeoTabMemory = {
+  getCourses() {
+    return { ..._tabMemory.courses };
+  },
+  getCourse(courseId) {
+    if (!courseId || !_tabMemory.byCourse[courseId]) return null;
+    return { ..._tabMemory.byCourse[courseId] };
+  },
+  recordCourseHub(courseId, courseTab = "lessons") {
+    if (!courseId) return;
+    const prev = _tabMemory.byCourse[courseId] || {};
+    const tab = courseTab === "exam" ? "exam" : "lessons";
+    _tabMemory.byCourse[courseId] = {
+      ...prev,
+      view: "course",
+      courseTab: tab,
+      lessonId: null,
+      lessonTab: prev.lessonTab || null,
+      examSubview: VALID_EXAM_SUBVIEWS.has(prev.examSubview) ? prev.examSubview : "generator",
+    };
+    _tabMemory.courses = {
+      view: "course",
+      courseId,
+      courseTab: tab,
+      lessonId: null,
+      lessonTab: null,
+    };
+    _persistTabMemory();
+  },
+  recordLesson(courseId, lessonId, lessonTab = null) {
+    if (!courseId || !lessonId) return;
+    const prev = _tabMemory.byCourse[courseId] || {};
+    const validTab = VALID_LESSON_TABS.has(lessonTab) ? lessonTab : (prev.lessonTab || null);
+    _tabMemory.byCourse[courseId] = {
+      ...prev,
+      view: "lesson",
+      courseTab: prev.courseTab === "exam" ? "exam" : "lessons",
+      lessonId,
+      lessonTab: validTab,
+      examSubview: VALID_EXAM_SUBVIEWS.has(prev.examSubview) ? prev.examSubview : "generator",
+    };
+    _tabMemory.courses = {
+      view: "lesson",
+      courseId,
+      courseTab: "lessons",
+      lessonId,
+      lessonTab: validTab,
+    };
+    _persistTabMemory();
+  },
+  recordLessonTab(courseId, lessonId, lessonTab) {
+    if (!courseId || !lessonId || !VALID_LESSON_TABS.has(lessonTab)) return;
+    this.recordLesson(courseId, lessonId, lessonTab);
+  },
+  saveExamSubview(courseId, subview) {
+    if (!courseId || !VALID_EXAM_SUBVIEWS.has(subview)) return;
+    const prev = _tabMemory.byCourse[courseId] || {
+      view: "course",
+      courseTab: "exam",
+      lessonId: null,
+      lessonTab: null,
+    };
+    if (prev.examSubview === subview) return;
+    _tabMemory.byCourse[courseId] = { ...prev, examSubview: subview };
+    _persistTabMemory();
+  },
+  clearCourse(courseId) {
+    if (!courseId) return;
+    delete _tabMemory.byCourse[courseId];
+    if (_tabMemory.courses.courseId === courseId) {
+      _tabMemory.courses = _defaultTabMemory().courses;
+    }
+    _persistTabMemory();
+  },
+  clearLesson(courseId, lessonId) {
+    if (!lessonId) return;
+    if (courseId && _tabMemory.byCourse[courseId]?.lessonId === lessonId) {
+      _tabMemory.byCourse[courseId].view = "course";
+      _tabMemory.byCourse[courseId].lessonId = null;
+    }
+    if (_tabMemory.courses.lessonId === lessonId) {
+      _tabMemory.courses.view = "course";
+      _tabMemory.courses.lessonId = null;
+      _tabMemory.courses.lessonTab = null;
+    }
+    _persistTabMemory();
+  },
+  getPlanner() {
+    return { ..._tabMemory.planner };
+  },
+  savePlanner({ activeTab, activeThreadId, calMode } = {}) {
+    const nextTab = VALID_PLANNER_TABS.has(activeTab) ? activeTab : _tabMemory.planner.activeTab;
+    const nextThread = activeThreadId === undefined ? _tabMemory.planner.activeThreadId : (activeThreadId || null);
+    const nextCalMode = calMode === "week" ? "week" : (calMode === "month" ? "month" : _tabMemory.planner.calMode);
+    if (
+      _tabMemory.planner.activeTab === nextTab &&
+      _tabMemory.planner.activeThreadId === nextThread &&
+      _tabMemory.planner.calMode === nextCalMode
+    ) {
+      return;
+    }
+    _tabMemory.planner = {
+      activeTab: nextTab,
+      activeThreadId: nextThread,
+      calMode: nextCalMode,
+    };
+    _persistTabMemory();
+  },
+};
+window.TeoTabMemory = TeoTabMemory;
 
 const COURSE_PALETTE_TEO = [
   "#38bdf8",
@@ -831,7 +1022,40 @@ function renderMarkdownWithMath(rawMd, courseFolder = "") {
 // Views & Navigation
 // ---------------------------------------------------------------------------
 
+function _getActiveScrollKey(viewName = null) {
+  const active =
+    viewName ||
+    document.querySelector(".view.active")?.id?.replace(/^view-/, "") ||
+    "";
+  if (!active) return null;
+  if (active === "lesson" && state.currentLessonDetail?.lesson?.id) {
+    return `lesson:${state.currentLessonDetail.lesson.id}:${state.currentTab || "theory"}`;
+  }
+  if (active === "course" && state.currentCourse?.id) {
+    return `course:${state.currentCourse.id}:${state.currentCourseTab || "lessons"}`;
+  }
+  return active;
+}
+
+function _saveCurrentViewScroll() {
+  const mainArea = document.querySelector(".main-area");
+  const key = _getActiveScrollKey();
+  if (mainArea && key) {
+    state.viewScrollTop.set(key, mainArea.scrollTop);
+  }
+}
+
+function _restoreViewScroll(key) {
+  const mainArea = document.querySelector(".main-area");
+  if (!mainArea || !key) return;
+  const saved = state.viewScrollTop.get(key);
+  requestAnimationFrame(() => {
+    mainArea.scrollTop = typeof saved === "number" ? saved : 0;
+  });
+}
+
 function showView(name) {
+  _saveCurrentViewScroll();
   if (name !== "capture" && typeof stopCapturePolling === "function") {
     stopCapturePolling();
   }
@@ -866,6 +1090,8 @@ function showView(name) {
   } else if (name === "lesson") {
     setDrawerCollapsed(true);
   }
+
+  _restoreViewScroll(_getActiveScrollKey(name));
 }
 
 function updateUrlHash(newHash) {
@@ -906,6 +1132,9 @@ function parseUrlHash() {
 }
 
 function showTab(tabName) {
+  if ($("view-lesson")?.classList.contains("active")) {
+    _saveCurrentViewScroll();
+  }
   const validTabs = new Set(["theory", "sources", "chat", "quiz", "links", "patch"]);
   const nextTab = validTabs.has(tabName) ? tabName : "theory";
   state.currentTab = nextTab;
@@ -921,7 +1150,11 @@ function showTab(tabName) {
   }
   $(`tab-${nextTab}`)?.classList.add("active");
   if (state.currentLessonDetail?.lesson?.id && state.currentCourse?.id) {
+    TeoTabMemory.recordLessonTab(state.currentCourse.id, state.currentLessonDetail.lesson.id, nextTab);
     updateUrlHash(`course/${encodeURIComponent(state.currentCourse.id)}/lesson/${encodeURIComponent(state.currentLessonDetail.lesson.id)}/${nextTab}`);
+  }
+  if ($("view-lesson")?.classList.contains("active")) {
+    _restoreViewScroll(_getActiveScrollKey("lesson"));
   }
   if (nextTab === "chat") {
     closeChatQuestionsPopover();
@@ -939,6 +1172,9 @@ function showTab(tabName) {
 }
 
 function showCourseTab(tabName, opts = { updateHash: true }) {
+  if ($("view-course")?.classList.contains("active")) {
+    _saveCurrentViewScroll();
+  }
   const nextTab = tabName === "exam" ? "exam" : "lessons";
   state.currentCourseTab = nextTab;
   const courseView = $("view-course");
@@ -949,9 +1185,15 @@ function showCourseTab(tabName, opts = { updateHash: true }) {
     courseView.querySelectorAll(".course-tab-panel").forEach((p) => p.classList.remove("active"));
   }
   $(`course-tab-${nextTab}`)?.classList.add("active");
+  if (state.currentCourse?.id && opts.recordMemory !== false) {
+    TeoTabMemory.recordCourseHub(state.currentCourse.id, nextTab);
+  }
   if (opts.updateHash !== false && state.currentCourse?.id) {
     const suffix = nextTab === "exam" ? "/exam" : "";
     updateUrlHash(`course/${encodeURIComponent(state.currentCourse.id)}${suffix}`);
+  }
+  if ($("view-course")?.classList.contains("active")) {
+    _restoreViewScroll(_getActiveScrollKey("course"));
   }
   if (nextTab === "exam" && window.TeoExam?.onTabActivated) {
     window.TeoExam.onTabActivated();
@@ -1244,7 +1486,7 @@ function renderCoursesSidebar() {
         </svg>
       </div>
     `;
-    btn.onclick = () => selectCourse(c.id);
+    btn.onclick = () => openCourseWithMemory(c.id);
 
     const delBtn = document.createElement("button");
     delBtn.className = "course-item-del";
@@ -1301,6 +1543,7 @@ function openDeleteCourseModal(course) {
     setButtonLoading(confirmBtn, true, "Rimozione...");
     try {
       await api(`/api/courses/${course.id}`, { method: "DELETE" });
+      TeoTabMemory.clearCourse(course.id);
       if (state.currentCourse?.id === course.id) {
         state.currentCourse = null;
         state.currentLessonDetail = null;
@@ -1329,7 +1572,9 @@ async function selectCourse(courseId, opts = { updateHash: true, courseTab: "les
     state.lessons = data.lessons || [];
     state.courseAlignment = data.alignment || null;
     state.lessonsByCourseCache.set(courseId, state.lessons);
-    state.currentLessonDetail = null;
+    if (!opts.preserveLesson) {
+      state.currentLessonDetail = null;
+    }
     const nextCourseTab = opts.courseTab === "exam" ? "exam" : "lessons";
     const examCountEl = $("course-tab-exam-count");
     const courseSummary = state.courses.find((c) => c.id === courseId);
@@ -1341,10 +1586,131 @@ async function selectCourse(courseId, opts = { updateHash: true, courseTab: "les
     }
     renderCoursesSidebar();
     renderCourseHome();
-    showView("course");
-    showCourseTab(nextCourseTab, { updateHash: opts.updateHash !== false });
+    if (!opts.skipView) {
+      showView("course");
+      showCourseTab(nextCourseTab, {
+        updateHash: opts.updateHash !== false,
+        recordMemory: opts.recordMemory !== false,
+      });
+    }
   } catch (err) {
     if (seq === state.courseLoadSeq) toast(err.message, "err");
+  }
+}
+
+async function openCourseWithMemory(courseId) {
+  if (!courseId) return;
+  const inLesson = $("view-lesson")?.classList.contains("active");
+  const inCourse = $("view-course")?.classList.contains("active");
+
+  // Clicking the already-active course in the sidebar while inside one of its lessons
+  // returns to that course's hub (convenient alongside the ← back button).
+  if (inLesson && state.currentCourse?.id === courseId) {
+    state.wikilinkHistory = [];
+    renderWikilinkBackButton();
+    await selectCourse(courseId, { updateHash: true, courseTab: "lessons" });
+    return;
+  }
+
+  const mem = TeoTabMemory.getCourse(courseId);
+  if (mem?.view === "lesson" && mem.lessonId) {
+    if (
+      state.currentCourse?.id === courseId &&
+      state.currentLessonDetail?.lesson?.id === mem.lessonId
+    ) {
+      showView("lesson");
+      showTab(mem.lessonTab || state.currentTab || "theory");
+      startLessonObsidianWatch(mem.lessonId);
+      return;
+    }
+    await selectCourse(courseId, {
+      updateHash: false,
+      courseTab: "lessons",
+      skipView: true,
+      recordMemory: false,
+    });
+    if (state.currentCourse?.id !== courseId) return;
+    if (state.lessons.some((l) => l.id === mem.lessonId)) {
+      await openLesson(mem.lessonId, mem.lessonTab);
+      return;
+    }
+    TeoTabMemory.clearLesson(courseId, mem.lessonId);
+    showView("course");
+    showCourseTab(mem.courseTab || "lessons", { updateHash: true });
+    return;
+  }
+
+  const targetCourseTab = mem?.courseTab === "exam" ? "exam" : "lessons";
+  if (
+    !inCourse &&
+    state.currentCourse?.id === courseId &&
+    !state.currentLessonDetail
+  ) {
+    showView("course");
+    showCourseTab(targetCourseTab, { updateHash: true });
+    return;
+  }
+  await selectCourse(courseId, { updateHash: true, courseTab: targetCourseTab });
+}
+
+async function restoreCoursesTabMemory() {
+  const mem = TeoTabMemory.getCourses();
+  const hasMemCourse = Boolean(mem.courseId && state.courses.some((c) => c.id === mem.courseId));
+
+  if (mem.view === "lesson" && hasMemCourse && mem.lessonId) {
+    if (
+      state.currentCourse?.id === mem.courseId &&
+      state.currentLessonDetail?.lesson?.id === mem.lessonId
+    ) {
+      showView("lesson");
+      showTab(mem.lessonTab || state.currentTab || "theory");
+      startLessonObsidianWatch(mem.lessonId);
+      return;
+    }
+    await selectCourse(mem.courseId, {
+      updateHash: false,
+      courseTab: "lessons",
+      skipView: true,
+      recordMemory: false,
+    });
+    if (state.currentCourse?.id !== mem.courseId) return;
+    if (state.lessons.some((l) => l.id === mem.lessonId)) {
+      await openLesson(mem.lessonId, mem.lessonTab);
+      return;
+    }
+    TeoTabMemory.clearLesson(mem.courseId, mem.lessonId);
+    showView("course");
+    showCourseTab(mem.courseTab || "lessons", { updateHash: true });
+    return;
+  }
+
+  if (hasMemCourse) {
+    const targetCourseTab = mem.courseTab === "exam" ? "exam" : "lessons";
+    if (state.currentCourse?.id === mem.courseId && !state.currentLessonDetail) {
+      showView("course");
+      showCourseTab(targetCourseTab, { updateHash: true });
+      return;
+    }
+    await selectCourse(mem.courseId, { updateHash: true, courseTab: targetCourseTab });
+    return;
+  }
+
+  if (state.currentCourse && state.courses.some((c) => c.id === state.currentCourse.id)) {
+    if (state.currentLessonDetail?.lesson?.id) {
+      showView("lesson");
+      showTab(state.currentTab || "theory");
+      startLessonObsidianWatch(state.currentLessonDetail.lesson.id);
+      return;
+    }
+    showView("course");
+    showCourseTab(state.currentCourseTab || "lessons", { updateHash: true });
+    return;
+  }
+
+  if (state.courses[0]) {
+    await openCourseWithMemory(state.courses[0].id);
+  } else {
+    setDrawerCollapsed(false);
   }
 }
 
@@ -2490,6 +2856,7 @@ function openDeleteLessonModal(lesson) {
         renumber: renum ? "true" : "false",
       });
       const res = await api(`/api/lessons/${lesson.id}?${qs.toString()}`, { method: "DELETE" });
+      TeoTabMemory.clearLesson(state.currentCourse?.id, lesson.id);
       closeModal();
       await loadCoursesAndSelect(state.currentCourse.id);
       const notes = ["Lezione eliminata"];
@@ -6359,16 +6726,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   if ($("rail-btn-courses")) {
     $("rail-btn-courses").onclick = () => {
-      const inCourse = $("view-course")?.classList.contains("active");
+      const inCoursesTab =
+        $("view-course")?.classList.contains("active") ||
+        $("view-lesson")?.classList.contains("active");
       const shell = $("app-shell");
-      if (inCourse && shell) {
+      if (inCoursesTab && shell) {
         setDrawerCollapsed(!shell.classList.contains("drawer-collapsed"));
-      } else if (state.currentCourse) {
-        selectCourse(state.currentCourse.id);
-      } else if (state.courses[0]) {
-        selectCourse(state.courses[0].id);
       } else {
-        setDrawerCollapsed(false);
+        restoreCoursesTabMemory();
       }
     };
   }
@@ -6797,6 +7162,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener("hashchange", async () => {
     const route = parseUrlHash();
     if (!route) return;
+    if (route.today && window.TeoToday?.open) {
+      await window.TeoToday.open({ updateHash: false });
+      return;
+    }
     if (route.planner && window.TeoPlanner?.open) {
       await window.TeoPlanner.open(route.subTab || "calendar", {
         threadId: route.threadId || null,

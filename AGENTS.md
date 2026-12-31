@@ -40,9 +40,13 @@ Principi architetturali fondamentali:
 - `app/sync_client.py`: client di sincronizzazione bidirezionale (pull/push ogni 5 min + avvio + manuale) verso il server remoto.
 
 ### Frontend (`static/`)
-- `static/index.html`: layout a 3 viste (`view-welcome`, `view-course`, `view-lesson`), 4 tab della lezione (`theory`, `sources`, `chat`, `quiz`), widget quota nella sidebar e container modali/toast.
-- `static/app.js`: stato globale `state`, renderer Markdown+KaTeX+Callout+Wikilink (`renderMarkdownWithMath`), gestione job concorrenti in background (`activeJobs` con `AbortController`), persistenza automatica per-compito dei selettori modello, flussi SSE e modali.
-- `static/styles.css` & `static/teo-icon.svg`: stile tema scuro e icona app.
+- `static/index.html`: layout con icon rail (`Oggi`, `Corsi`, `Calendario & Piano Studio`, `Acquisisci & Coda`, `Strumenti Vault`), cassetto corsi richiudibile, viste (`view-today`, `view-welcome`, `view-course`, `view-lesson`, `view-capture`, `view-vault-tools`, `view-planner`), tab del corso (`lessons`, `exam`) e della lezione (`theory`, `sources`, `chat`, `quiz`, `links`, `patch`), widget quota/sync e container modali/toast.
+- `static/app.js`: stato globale `state`, renderer Markdown+KaTeX+Callout+Wikilink (`renderMarkdownWithMath`), gestione job concorrenti in background (`activeJobs` con `AbortController`), memoria di navigazione per tab/corso (`TeoTabMemory` persistita in `sessionStorage` sotto `teo_tab_memory_v1`, così si azzera alla chiusura dell'app) + ripristino scroll per vista/tab (`state.viewScrollTop`), persistenza automatica per-compito dei selettori modello, flussi SSE e modali.
+- `static/today.js`: dashboard cockpit **Oggi** (`window.TeoToday`).
+- `static/planner.js`: modulo **Calendario, Obiettivi & Chat Strategica** (`window.TeoPlanner`), integrato con `TeoTabMemory` per ricordare sub-tab (`calendar`/`goals`/`chat`), thread attivo e vista calendario (`month`/`week`).
+- `static/exam.js`: modulo **Preparazione Esame** (`window.TeoExam`), integrato con `TeoTabMemory` per ricordare per singolo corso l'ultimo sub-tab (`generator`/`profile`/`archive`/`sessions`).
+- `static/companion.js`: modalità layout lezione (`companion`, `reader`, `sidekick`), pannello wikilink/backlink e patch chirurgiche in-place su Obsidian (`window.TeoCompanion`).
+- `static/styles.css`, `static/theme-carta.css` & `static/teo-icon.svg`: stile tema scuro/Carta Accademica e icona app.
 
 ### Sync Server & Script di lancio
 - `sync_server/main.py`: server FastAPI autonomo autenticato con header `X-Teo-Token` (`/sync/health`, `/sync/dump`, `/sync/push`, `/sync/courses`).

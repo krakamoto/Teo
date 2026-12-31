@@ -4678,6 +4678,9 @@
     `;
 
     _populateExamModelSelect();
+    if (examState.courseId) {
+      window.TeoTabMemory?.saveExamSubview?.(examState.courseId, examState.subview);
+    }
 
     root.querySelectorAll("[data-subview]").forEach((btn) => {
       btn.onclick = () => {
@@ -4729,6 +4732,8 @@
         const hasCompleted = (lessons || []).some((l) => l.status === "completata");
         examState.scopeMode = hasCompleted ? "completed" : "completed_and_in_progress";
         examState.rangeEndPos = null;
+        const savedCourseMem = window.TeoTabMemory?.getCourse?.(course?.id);
+        examState.subview = savedCourseMem?.examSubview || "generator";
       }
       if (document.getElementById("course-tab-exam")?.classList.contains("active")) {
         refreshOverview();

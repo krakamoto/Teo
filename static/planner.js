@@ -354,14 +354,30 @@
   // -------------------------------------------------------------------------
 
   async function open(subTab = null, opts = {}) {
+    if (!plannerState.memoryHydrated) {
+      plannerState.memoryHydrated = true;
+      const mem = window.TeoTabMemory?.getPlanner?.();
+      if (mem) {
+        if (!subTab && ["calendar", "goals", "chat"].includes(mem.activeTab)) {
+          plannerState.activeTab = mem.activeTab;
+        }
+        if (!opts.threadId && !plannerState.activeThreadId && mem.activeThreadId) {
+          plannerState.activeThreadId = mem.activeThreadId;
+        }
+        if (mem.calMode === "week" || mem.calMode === "month") {
+          plannerState.calMode = mem.calMode;
+        }
+      }
+    }
     if (subTab && ["calendar", "goals", "chat"].includes(subTab)) {
       plannerState.activeTab = subTab;
     }
     showView("planner");
+    const effectiveThreadId = opts.threadId || plannerState.activeThreadId;
     if (opts.updateHash !== false) {
       const suffix =
-        plannerState.activeTab === "chat" && opts.threadId
-          ? `planner/chat/${encodeURIComponent(opts.threadId)}`
+        plannerState.activeTab === "chat" && effectiveThreadId
+          ? `planner/chat/${encodeURIComponent(effectiveThreadId)}`
           : `planner/${plannerState.activeTab}`;
       updateUrlHash(suffix);
     }
@@ -372,7 +388,7 @@
       } else if (plannerState.activeTab === "goals") {
         await loadGoalsData();
       } else if (plannerState.activeTab === "chat") {
-        await loadThreadsData(opts.threadId || plannerState.activeThreadId);
+        await loadThreadsData(effectiveThreadId);
       }
       renderPlannerShell();
       refreshSidebarWidget();
@@ -401,6 +417,11 @@
   function renderPlannerShell() {
     const root = rootEl();
     if (!root) return;
+    window.TeoTabMemory?.savePlanner?.({
+      activeTab: plannerState.activeTab,
+      activeThreadId: plannerState.activeThreadId,
+      calMode: plannerState.calMode,
+    });
     const activeSem = plannerState.summary?.active_semester;
     const semBadge = activeSem
       ? `<span class="badge badge-accent">${escapeHtml(activeSem.name)} · ${escapeHtml(formatDateShort(activeSem.start_date))} – ${escapeHtml(formatDateShort(activeSem.end_date))}</span>`
