@@ -220,6 +220,7 @@ class SettingsUpdate(BaseModel):
     fast_model: str | None = None
     vision_model: str | None = None
     theory_expansion: str | None = None
+    theory_mode: str | None = None
     auto_save_obsidian: str | None = None
     auto_save_capture: str | None = None
     # Sync settings
@@ -902,6 +903,14 @@ async def api_update_settings(payload: SettingsUpdate):
                     detail="Livello di espansione non valido (usa: fedele, bilanciato, esteso)",
                 )
             updates.append(("theory_expansion", exp_val))
+        if payload.theory_mode is not None:
+            mode_val = payload.theory_mode.strip().lower()
+            if mode_val not in ("generate", "improve"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Modalità teoria non valida (usa: generate, improve)",
+                )
+            updates.append(("theory_mode", mode_val))
         if payload.auto_save_obsidian is not None:
             updates.append(("auto_save_obsidian", payload.auto_save_obsidian.strip().lower()))
         if payload.auto_save_capture is not None:

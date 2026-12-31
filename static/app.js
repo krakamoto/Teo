@@ -1203,6 +1203,7 @@ function showCourseTab(tabName, opts = { updateHash: true }) {
 function openModal(title, htmlOrElement, opts = {}) {
   $("modal-title").textContent = title;
   $("modal-box").classList.toggle("modal-wide", Boolean(opts.wide));
+  $("modal-box").classList.toggle("modal-settings-v2", Boolean(opts.settingsV2));
   const body = $("modal-body");
   body.innerHTML = "";
   if (typeof htmlOrElement === "string") {
@@ -1216,6 +1217,7 @@ function openModal(title, htmlOrElement, opts = {}) {
 function closeModal() {
   $("modal-backdrop").classList.add("hidden");
   $("modal-box").classList.remove("modal-wide");
+  $("modal-box").classList.remove("modal-settings-v2");
   const body = $("modal-body");
   if (body) body.innerHTML = "";
 }
@@ -1404,6 +1406,11 @@ function populateModelSelects() {
     expEl.value = getSavedExpansion();
     expEl.onchange = () => saveExpansionPreference(expEl.value);
   }
+  const modeEl = $("theory-mode-select");
+  if (modeEl) {
+    modeEl.value = getSavedTheoryMode(state.currentLessonDetail?.lesson);
+    modeEl.onchange = () => saveTheoryModePreference(modeEl.value);
+  }
 }
 
 const SYNCED_UI_SETTING_KEYS = [
@@ -1414,6 +1421,7 @@ const SYNCED_UI_SETTING_KEYS = [
   "exam_model",
   "fast_model",
   "theory_expansion",
+  "theory_mode",
   "auto_save_obsidian",
 ];
 
@@ -1435,10 +1443,17 @@ async function syncSettingsFromBackend() {
 }
 
 const VALID_EXPANSIONS = new Set(["fedele", "bilanciato", "esteso"]);
+const VALID_THEORY_MODES = new Set(["generate", "improve"]);
 
 function getSavedExpansion() {
   const val = (state.settings?.theory_expansion || "bilanciato").toLowerCase();
   return VALID_EXPANSIONS.has(val) ? val : "bilanciato";
+}
+
+function getSavedTheoryMode(lesson = null) {
+  const saved = (state.settings?.theory_mode || "").toLowerCase();
+  if (VALID_THEORY_MODES.has(saved)) return saved;
+  return (lesson?.content_md || "").trim() ? "improve" : "generate";
 }
 
 async function saveExpansionPreference(level) {
@@ -1449,6 +1464,21 @@ async function saveExpansionPreference(level) {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ theory_expansion: val }),
+    });
+    if (res?.settings) state.settings = res.settings;
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+async function saveTheoryModePreference(mode) {
+  const val = VALID_THEORY_MODES.has(mode) ? mode : "generate";
+  state.settings.theory_mode = val;
+  try {
+    const res = await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ theory_mode: val }),
     });
     if (res?.settings) state.settings = res.settings;
   } catch (err) {
@@ -3137,7 +3167,7 @@ function renderLessonWorkspace() {
 
   const modeSel = $("theory-mode-select");
   if (modeSel) {
-    modeSel.value = (l.content_md || "").trim() ? "improve" : "generate";
+    modeSel.value = getSavedTheoryMode(l);
   }
 
   const obsBadge = $("lesson-obsidian-badge");
@@ -3180,31 +3210,43 @@ function renderLessonWorkspace() {
           .map((p) => `${escapeHtml(p.number_prefix || "")} ${escapeHtml(p.title)}`.trim())
           .join(" → ")}`;
 
+  if ($("sources-v2-count")) $("sources-v2-count").textContent = String(d.sources.length);
+
   const sl = $("sources-list");
   sl.innerHTML = "";
   if (d.sources.length === 0) {
-    sl.innerHTML = '<div class="muted small">Nessuna fonte collegata. Aggiungi un PDF, una foto o una nota Obsidian.</div>';
+    sl.innerHTML = '<div class="sources-v2-empty muted small">Nessuna fonte collegata. Aggiungi un PDF locale, carica un file o sfoglia una nota dal vault Obsidian.</div>';
   } else {
     for (const src of d.sources) {
       const pageTxt =
         src.page_start || src.page_end
-          ? ` · pag. ${src.page_start || 1}-${src.page_end || "fine"}`
+          ? `pag. ${src.page_start || 1}–${src.page_end || "fine"}`
           : "";
       const hasExtracted = Boolean((src.extracted_md || "").trim());
       const canExtract = ["image_upload", "pdf_upload", "pdf_local"].includes(src.source_type);
-      const badgeHtml = hasExtracted
-        ? '<span class="badge badge-accent" style="margin-left:.4rem">✓ Vision estratta</span>'
-        : "";
+      const typeMeta =
+        src.source_type === "obsidian_note"
+          ? { label: "Obsidian", cls: "badge-obsidian" }
+          : src.source_type === "pdf_local"
+          ? { label: "PDF locale", cls: "badge-accent" }
+          : src.source_type === "pdf_upload"
+          ? { label: "PDF caricato", cls: "badge-muted" }
+          : { label: "Immagine", cls: "badge-muted" };
       const item = document.createElement("div");
-      item.className = "source-item";
+      item.className = `source-item source-v2-item${src.source_type === "obsidian_note" ? " is-obsidian" : ""}`;
       item.innerHTML = `
-        <div>
-          <div class="source-item-title">${escapeHtml(src.label)}${badgeHtml}</div>
-          <div class="source-item-meta">${escapeHtml(src.source_type)}${pageTxt} · ${escapeHtml(src.path)}</div>
+        <div class="source-v2-item-main">
+          <div class="source-v2-item-top">
+            <span class="badge ${typeMeta.cls}">${escapeHtml(typeMeta.label)}</span>
+            ${pageTxt ? `<span class="badge badge-muted mono">${escapeHtml(pageTxt)}</span>` : ""}
+            ${hasExtracted ? '<span class="badge badge-success">✓ Vision estratta</span>' : ""}
+          </div>
+          <div class="source-item-title">${escapeHtml(src.label)}</div>
+          <div class="source-item-meta">${escapeHtml(src.path)}</div>
         </div>
-        <div class="row-gap">
-          ${canExtract ? '<button class="btn btn-secondary btn-sm btn-extract-src">Estrai con Vision</button>' : ""}
-          <button class="btn btn-danger-ghost btn-sm btn-del-src">Rimuovi</button>
+        <div class="source-v2-item-actions">
+          ${canExtract ? '<button type="button" class="btn btn-secondary btn-sm btn-extract-src">Estrai con Vision</button>' : ""}
+          <button type="button" class="btn btn-danger-ghost btn-sm btn-del-src">Rimuovi</button>
         </div>
       `;
       const extractBtn = item.querySelector(".btn-extract-src");
@@ -3245,7 +3287,7 @@ function renderLessonWorkspace() {
 // Theory Generation & Obsidian Actions
 // ---------------------------------------------------------------------------
 
-async function generateTheory() {
+async function generateTheory(opts = {}) {
   if (!state.currentLessonDetail) return;
   const l = state.currentLessonDetail.lesson;
   const c = state.currentLessonDetail.course;
@@ -3256,7 +3298,9 @@ async function generateTheory() {
     return;
   }
   const model = $("theory-model-select").value;
-  const mode = $("theory-mode-select").value;
+  const mode = VALID_THEORY_MODES.has(opts?.modeOverride)
+    ? opts.modeOverride
+    : $("theory-mode-select").value;
   const expansion_level = $("theory-expansion-select")?.value || getSavedExpansion();
   const instructions = $("theory-instructions-input").value;
 
@@ -3374,11 +3418,6 @@ async function generateTheory() {
   setButtonLoading(genBtn, true, "Generazione...");
   const banner = $("theory-status-banner");
   renderTheoryProgress();
-  toast(
-    hasSameCourseJob
-      ? `In coda nel corso: "${l.title}" partirà in ordine cronologico al termine delle lezioni precedenti`
-      : "Generazione teoria avviata — puoi continuare a usare l'app"
-  );
 
   const renderer = createThrottledRenderer(() => {
     if (!isCurrentLesson(lid)) return;
@@ -4864,7 +4903,6 @@ async function integrateDoubtsIntoNote() {
   });
   setButtonLoading(btn, true, "Integrazione in corso...");
   updateDoubtsProgress();
-  toast("Integrazione dei punti critici nella nota avviata...");
 
   try {
     await streamSSE(
@@ -4927,19 +4965,51 @@ async function integrateDoubtsIntoNote() {
 
 function renderQuizzes() {
   const listWrap = $("quiz-list");
+  const bestBadge = $("quiz-best-badge");
   listWrap.innerHTML = "";
   if (state.quizzes.length === 0) {
+    if (bestBadge) bestBadge.classList.add("hidden");
     listWrap.innerHTML = '<div class="muted small">Nessun quiz ancora generato.</div>';
-    $("quiz-runner").innerHTML = '<div class="muted">Premi "Genera Nuovo Quiz" per metterti alla prova.</div>';
+    $("quiz-runner").innerHTML = '<div class="quiz-v2-empty muted">Premi <strong>Genera Nuovo Quiz</strong> nella colonna a sinistra per metterti alla prova su questa lezione.</div>';
     return;
   }
+
+  let bestPct = -1;
+  for (const q of state.quizzes) {
+    for (const att of q.attempts || []) {
+      if (att.total > 0) {
+        const pct = Math.round((att.score / att.total) * 100);
+        if (pct > bestPct) bestPct = pct;
+      }
+    }
+  }
+  if (bestBadge) {
+    if (bestPct >= 0) {
+      bestBadge.textContent = `Migliore: ${bestPct}%`;
+      bestBadge.className = bestPct >= 75 ? "badge badge-success" : "badge badge-accent";
+    } else {
+      bestBadge.classList.add("hidden");
+    }
+  }
+
   for (const q of state.quizzes) {
     const last = q.attempts?.[0];
+    const lastPct = last && last.total > 0 ? Math.round((last.score / last.total) * 100) : null;
+    const scoreBadge = last
+      ? `<span class="badge ${lastPct >= 75 ? "badge-success" : lastPct >= 50 ? "badge-warning" : "badge-danger"}">${last.score}/${last.total} · ${lastPct}%</span>`
+      : `<span class="badge badge-accent">Da completare</span>`;
     const btn = document.createElement("button");
-    btn.className = "quiz-list-item" + (q.id === state.activeQuizId ? " active" : "");
+    btn.type = "button";
+    btn.className = "quiz-list-item quiz-v2-hist-item" + (q.id === state.activeQuizId ? " active" : "");
     btn.innerHTML = `
-      <div style="font-weight:600; font-size:13px;">${escapeHtml(q.title)}</div>
-      <div class="muted small">${q.questions.length} domande${last ? ` · Ultimo: ${last.score}/${last.total}` : ""}</div>
+      <div class="quiz-v2-hist-top">
+        <span class="quiz-v2-hist-title">${escapeHtml(q.title)}</span>
+        ${scoreBadge}
+      </div>
+      <div class="quiz-v2-hist-meta">
+        <span>${q.questions.length} dom.</span>
+        ${q.model ? `<span>· ${escapeHtml(q.model)}</span>` : ""}
+      </div>
     `;
     btn.onclick = () => {
       state.activeQuizId = q.id;
@@ -5217,9 +5287,13 @@ function renderQuizRunner(quiz) {
   const res = state.activeQuizResult;
   const lastAttempt = quiz.attempts?.[0];
 
-  let html = `<div class="row-gap" style="justify-content:space-between; margin-bottom:10px;">
-    <h3 style="margin:0;">${escapeHtml(quiz.title)}</h3>
-    ${!res && lastAttempt && Array.isArray(lastAttempt.answers) ? `<button id="btn-review-last-attempt" class="btn btn-secondary btn-sm">Rivedi ultimo tentativo (${lastAttempt.score}/${lastAttempt.total})</button>` : ""}
+  let html = `<div class="quiz-v2-head">
+    <div>
+      <div class="quiz-v2-kicker">QUIZ INTERATTIVO · ${quiz.questions.length} DOMANDE</div>
+      <h3 style="margin:0;">${escapeHtml(quiz.title)}</h3>
+    </div>
+    ${!res && lastAttempt && Array.isArray(lastAttempt.answers) ? `<button id="btn-review-last-attempt" type="button" class="btn btn-secondary btn-sm">Rivedi ultimo (${lastAttempt.score}/${lastAttempt.total})</button>` : ""}
+    ${res ? `<span class="badge ${Math.round((res.score / res.total) * 100) >= 75 ? "badge-success" : "badge-warning"}">${res.score}/${res.total} · ${Math.round((res.score / res.total) * 100)}%</span>` : ""}
   </div>`;
   if (res) {
     const pct = Math.round((res.score / res.total) * 100);
@@ -5302,7 +5376,7 @@ function renderQuizRunner(quiz) {
       })
       .join("");
     html += `
-      <div class="quiz-followup-box">
+      <div class="quiz-followup-box quiz-v2-followup">
         <div class="row-gap" style="justify-content:space-between; flex-wrap:wrap;">
           <h4 style="margin:0;">Chiedi informazioni sul quiz</h4>
           <select id="quiz-ask-model" class="input input-sm">${modelOpts}</select>
@@ -5495,7 +5569,6 @@ async function generateQuiz() {
 
   const controller = startJob(jobKey, `Quiz: ${lesson.title.slice(0, 28)}`);
   setButtonLoading(btn, true, "Generazione quiz...");
-  toast("Generazione quiz avviata — puoi continuare a navigare");
   $("quiz-runner").innerHTML = `
     <div class="quiz-pending">
       <span class="spinner"></span>
@@ -6147,86 +6220,224 @@ async function openSettingsModal(modalOpts = {}) {
     getModelsWithFallback(sel)
       .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === sel ? "selected" : ""}>${escapeHtml(m.label)}</option>`)
       .join("");
+  const currentTheoryMode = (s.theory_mode || "generate").toLowerCase() === "improve" ? "improve" : "generate";
+  const initialTab = modalOpts?.focusSync ? "sync" : "general";
+  const syncEnabled = s.sync_enabled === "true";
+
   openModal(
-    "Impostazioni",
+    "Impostazioni & Modelli",
     `
-    <label class="small">Percorso Vault Obsidian</label>
-    <input id="set-vault" type="text" class="input input-full" value="${escapeHtml(s.vault_path || "")}" />
-    <label class="small">Nome vault Obsidian (opzionale, per link obsidian://)</label>
-    <input id="set-obsidian-vault-name" type="text" class="input input-full" value="${escapeHtml(s.obsidian_vault_name || "")}" placeholder="${escapeHtml(state.resolvedVaultName ? `Auto: ${state.resolvedVaultName}` : "Auto dal nome cartella")}" />
-    <label class="small">Tema interfaccia</label>
-    <select id="set-ui-theme" class="input input-full">
-      <option value="dark" ${document.documentElement.dataset.theme === "carta" ? "" : "selected"}>Notte Deep-Space</option>
-      <option value="carta" ${document.documentElement.dataset.theme === "carta" ? "selected" : ""}>Carta Accademica (chiaro editoriale)</option>
-    </select>
-    <label class="small">Percorso cartella Materiali/PDF (opzionale, locale a questo PC)</label>
-    <input id="set-materials-path" type="text" class="input input-full" value="${escapeHtml(s.materials_path || "")}" placeholder="/home/giacomo/MaterialiUni" />
-    <label class="small">Modello per Teoria &amp; Nota</label>
-    <select id="set-theory-model" class="input input-full">${opts(getSavedModel("theory_model"))}</select>
-    <label class="small">Modello per Chat &amp; Dubbi</label>
-    <select id="set-chat-model" class="input input-full">${opts(getSavedModel("chat_model"))}</select>
-    <label class="small">Modello per Generazione Quiz</label>
-    <select id="set-quiz-model" class="input input-full">${opts(getSavedModel("quiz_model"))}</select>
-    <label class="small">Modello per Spiegazioni Post-Quiz</label>
-    <select id="set-quiz-ask-model" class="input input-full">${opts(getSavedModel("quiz_ask_model"))}</select>
-    <label class="small">Modello per Preparazione Esami (Scritto &amp; Orale)</label>
-    <select id="set-exam-model" class="input input-full">${opts(getSavedModel("exam_model"))}</select>
-    <label class="small">Modello per Chat Strategica &amp; Piano Studio</label>
-    <select id="set-planner-model" class="input input-full">${opts(getSavedModel("planner_model"))}</select>
-    <label class="small">Modello per Vision &amp; Acquisizione Foto/PDF</label>
-    <select id="set-vision-model" class="input input-full">${opts(getSavedModel("vision_model"))}</select>
-    <label class="small">Livello di espansione predefinito (Teoria)</label>
-    <select id="set-theory-expansion" class="input input-full">
-      <option value="fedele" ${getSavedExpansion() === "fedele" ? "selected" : ""}>Fedele alla nota / fonti (solo chiarimenti essenziali)</option>
-      <option value="bilanciato" ${getSavedExpansion() === "bilanciato" ? "selected" : ""}>Bilanciato (spiegazioni ed esempi, senza nuove dimostrazioni)</option>
-      <option value="esteso" ${getSavedExpansion() === "esteso" ? "selected" : ""}>Esteso (trattazione completa e dimostrazioni rigorose)</option>
-    </select>
-    <label class="checkbox-label">
-      <input id="set-autosave" type="checkbox" ${s.auto_save_obsidian === "true" ? "checked" : ""} />
-      Salva/aggiorna automaticamente su Obsidian al termine della generazione
-    </label>
-    <label class="checkbox-label">
-      <input id="set-autosave-capture" type="checkbox" ${s.auto_save_capture === "true" ? "checked" : ""} />
-      Salva automaticamente nel vault al termine dell'acquisizione foto/PDF
-    </label>
+    <div class="settings-v2-shell">
+      <nav class="settings-v2-nav" aria-label="Categorie impostazioni">
+        <button type="button" class="settings-v2-nav-btn${initialTab === "general" ? " active" : ""}" data-settings-tab="general">
+          <span class="settings-v2-nav-title">Generale &amp; Obsidian</span>
+          <span class="settings-v2-nav-sub">Vault, tema e salvataggi</span>
+        </button>
+        <button type="button" class="settings-v2-nav-btn${initialTab === "models" ? " active" : ""}" data-settings-tab="models">
+          <span class="settings-v2-nav-title">Modelli AI &amp; Teoria</span>
+          <span class="settings-v2-nav-sub">7 compiti + default teoria</span>
+        </button>
+        <button type="button" class="settings-v2-nav-btn${initialTab === "sync" ? " active" : ""}" data-settings-tab="sync">
+          <span class="settings-v2-nav-title">Sincronizzazione &amp; Google</span>
+          <span class="settings-v2-nav-sub">Multi-PC, rclone, Calendar</span>
+        </button>
+        <div class="settings-v2-nav-spacer"></div>
+        <div class="settings-v2-nav-chip">
+          <span class="settings-v2-dot ${state.resolvedVaultName ? "is-ok" : "is-warn"}"></span>
+          <span>${state.resolvedVaultName ? `Vault: ${escapeHtml(state.resolvedVaultName)}` : "Verifica percorso vault"}</span>
+        </div>
+      </nav>
 
-    <hr style="margin:1rem 0;opacity:.2" />
-    <div id="settings-sync-section">
-      <div class="small" style="font-weight:600;margin-bottom:.5rem">🔄 Sincronizzazione multi-PC</div>
-      <label class="checkbox-label" style="margin-bottom:.5rem">
-        <input id="set-sync-enabled" type="checkbox" ${s.sync_enabled === "true" ? "checked" : ""} />
-        Abilita sincronizzazione multi-PC
-      </label>
-      <label class="small">URL server (es. https://teo-srv.tailXXXX.ts.net o IP LAN)</label>
-      <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="https://teo-srv.tailXXXX.ts.net" />
-      <label class="small">Token segreto</label>
-      <input id="set-sync-token" type="password" class="input input-full" value="" placeholder="${s.sync_token_set ? escapeHtml(`Token configurato (${s.sync_token_hint || "***"}) — lascia vuoto per mantenerlo`) : "Inserisci token di sync..."}" />
-      <label class="small">Fallback rclone Google Drive (opzionale, es. gdrive:TeoSync)</label>
-      <input id="set-sync-fallback" type="text" class="input input-full" value="${escapeHtml(s.sync_fallback_rclone || "")}" placeholder="gdrive:TeoSync" />
-      <div style="display:flex;gap:.5rem;margin-top:.4rem">
-        <button id="set-sync-test" class="btn btn-secondary btn-sm">Testa connessione</button>
-        <button id="set-sync-now" class="btn btn-secondary btn-sm">Sincronizza ora</button>
-        <span id="set-sync-status" class="small muted" style="align-self:center"></span>
+      <div class="settings-v2-main">
+        <div class="settings-v2-scroll">
+          <!-- TAB 1: GENERALE & OBSIDIAN -->
+          <section class="settings-v2-section${initialTab === "general" ? " active" : ""}" data-settings-pane="general">
+            <div class="settings-v2-sec-head">
+              <h4>Generale &amp; Obsidian</h4>
+              <p class="muted small">Percorsi locali, tema visivo e comportamento di salvataggio automatico nel vault.</p>
+            </div>
+
+            <div class="settings-v2-card">
+              <div class="settings-v2-field-grid">
+                <div>
+                  <label class="small settings-v2-label" for="set-vault">Percorso Vault Obsidian</label>
+                  <input id="set-vault" type="text" class="input input-full" value="${escapeHtml(s.vault_path || "")}" />
+                </div>
+                <div>
+                  <label class="small settings-v2-label" for="set-obsidian-vault-name">Nome vault Obsidian (opzionale, per link obsidian://)</label>
+                  <input id="set-obsidian-vault-name" type="text" class="input input-full" value="${escapeHtml(s.obsidian_vault_name || "")}" placeholder="${escapeHtml(state.resolvedVaultName ? `Auto: ${state.resolvedVaultName}` : "Auto dal nome cartella")}" />
+                </div>
+                <div>
+                  <label class="small settings-v2-label" for="set-ui-theme">Tema interfaccia</label>
+                  <select id="set-ui-theme" class="input input-full">
+                    <option value="dark" ${document.documentElement.dataset.theme === "carta" ? "" : "selected"}>Notte Deep-Space</option>
+                    <option value="carta" ${document.documentElement.dataset.theme === "carta" ? "selected" : ""}>Carta Accademica (chiaro editoriale)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="small settings-v2-label" for="set-materials-path">Percorso cartella Materiali/PDF (locale)</label>
+                  <input id="set-materials-path" type="text" class="input input-full" value="${escapeHtml(s.materials_path || "")}" placeholder="/home/giacomo/MaterialiUni" />
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-v2-card">
+              <div class="settings-v2-card-title">Automazioni di salvataggio</div>
+              <label class="settings-v2-toggle">
+                <input id="set-autosave" type="checkbox" ${s.auto_save_obsidian === "true" ? "checked" : ""} />
+                <div>
+                  <strong>Salvataggio automatico su Obsidian</strong>
+                  <div class="muted small">Salva o aggiorna in-place la nota nel vault al termine di ogni generazione di teoria (con backup).</div>
+                </div>
+              </label>
+              <label class="settings-v2-toggle">
+                <input id="set-autosave-capture" type="checkbox" ${s.auto_save_capture === "true" ? "checked" : ""} />
+                <div>
+                  <strong>Salvataggio automatico acquisizioni foto/PDF</strong>
+                  <div class="muted small">Scrive automaticamente nel vault le note estratte al termine dell'analisi Vision.</div>
+                </div>
+              </label>
+            </div>
+          </section>
+
+          <!-- TAB 2: MODELLI AI & TEORIA -->
+          <section class="settings-v2-section${initialTab === "models" ? " active" : ""}" data-settings-pane="models">
+            <div class="settings-v2-sec-head">
+              <h4>Modelli AI &amp; Default Teoria</h4>
+              <p class="muted small">Ogni compito usa il proprio modello salvato. Le modifiche dai selettori rapidi restano sincronizzate qui.</p>
+            </div>
+
+            <div class="settings-v2-models-grid">
+              <div class="settings-v2-model-card">
+                <label class="small settings-v2-label" for="set-theory-model">Teoria &amp; Nota</label>
+                <select id="set-theory-model" class="input input-full">${opts(getSavedModel("theory_model"))}</select>
+              </div>
+              <div class="settings-v2-model-card">
+                <label class="small settings-v2-label" for="set-chat-model">Chat &amp; Dubbi</label>
+                <select id="set-chat-model" class="input input-full">${opts(getSavedModel("chat_model"))}</select>
+              </div>
+              <div class="settings-v2-model-card">
+                <label class="small settings-v2-label" for="set-quiz-model">Generazione Quiz</label>
+                <select id="set-quiz-model" class="input input-full">${opts(getSavedModel("quiz_model"))}</select>
+              </div>
+              <div class="settings-v2-model-card">
+                <label class="small settings-v2-label" for="set-quiz-ask-model">Spiegazioni Post-Quiz</label>
+                <select id="set-quiz-ask-model" class="input input-full">${opts(getSavedModel("quiz_ask_model"))}</select>
+              </div>
+              <div class="settings-v2-model-card">
+                <label class="small settings-v2-label" for="set-exam-model">Preparazione Esami (Scritto &amp; Orale)</label>
+                <select id="set-exam-model" class="input input-full">${opts(getSavedModel("exam_model"))}</select>
+              </div>
+              <div class="settings-v2-model-card">
+                <label class="small settings-v2-label" for="set-planner-model">Chat Strategica &amp; Piano Studio</label>
+                <select id="set-planner-model" class="input input-full">${opts(getSavedModel("planner_model"))}</select>
+              </div>
+              <div class="settings-v2-model-card is-span-2">
+                <label class="small settings-v2-label" for="set-vision-model">Vision &amp; Acquisizione Foto/PDF</label>
+                <select id="set-vision-model" class="input input-full">${opts(getSavedModel("vision_model"))}</select>
+              </div>
+            </div>
+
+            <div class="settings-v2-card">
+              <div class="settings-v2-card-title">Preferenze generazione teoria</div>
+              <div class="settings-v2-field-grid">
+                <div>
+                  <label class="small settings-v2-label" for="set-theory-expansion">Livello di espansione predefinito</label>
+                  <select id="set-theory-expansion" class="input input-full">
+                    <option value="fedele" ${getSavedExpansion() === "fedele" ? "selected" : ""}>Fedele (solo chiarimenti essenziali)</option>
+                    <option value="bilanciato" ${getSavedExpansion() === "bilanciato" ? "selected" : ""}>Bilanciato (spiegazioni ed esempi)</option>
+                    <option value="esteso" ${getSavedExpansion() === "esteso" ? "selected" : ""}>Esteso (dimostrazioni rigorose complete)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="small settings-v2-label" for="set-theory-mode">Modalità teoria predefinita</label>
+                  <select id="set-theory-mode" class="input input-full">
+                    <option value="generate" ${currentTheoryMode === "generate" ? "selected" : ""}>Genera / Rigenera completa</option>
+                    <option value="improve" ${currentTheoryMode === "improve" ? "selected" : ""}>Migliora nota esistente</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 3: SINCRONIZZAZIONE & GOOGLE -->
+          <section class="settings-v2-section${initialTab === "sync" ? " active" : ""}" data-settings-pane="sync">
+            <div class="settings-v2-sec-head">
+              <h4>Sincronizzazione &amp; Google</h4>
+              <p class="muted small">Sincronizza il database tra più PC e collega Google Calendar &amp; Tasks.</p>
+            </div>
+
+            <div id="settings-sync-section" class="settings-v2-card">
+              <div class="row-between" style="margin-bottom:8px;">
+                <div class="settings-v2-card-title" style="margin:0;">Sincronizzazione multi-PC</div>
+                <span class="badge ${syncEnabled ? "badge-success" : "badge-muted"}">${syncEnabled ? "Abilitata" : "Disattivata"}</span>
+              </div>
+              <label class="settings-v2-toggle" style="margin-bottom:10px;">
+                <input id="set-sync-enabled" type="checkbox" ${syncEnabled ? "checked" : ""} />
+                <div><strong>Abilita sincronizzazione multi-PC</strong></div>
+              </label>
+              <div class="settings-v2-field-grid">
+                <div>
+                  <label class="small settings-v2-label" for="set-sync-url">URL server</label>
+                  <input id="set-sync-url" type="text" class="input input-full" value="${escapeHtml(s.sync_server_url || "")}" placeholder="https://teo-srv.tailXXXX.ts.net" />
+                </div>
+                <div>
+                  <label class="small settings-v2-label" for="set-sync-token">Token segreto</label>
+                  <input id="set-sync-token" type="password" class="input input-full" value="" placeholder="${s.sync_token_set ? escapeHtml(`Configurato (${s.sync_token_hint || "***"}) — lascia vuoto`) : "Inserisci token di sync..."}" />
+                </div>
+              </div>
+              <div style="margin-top:10px;">
+                <label class="small settings-v2-label" for="set-sync-fallback">Fallback rclone Google Drive (opzionale)</label>
+                <input id="set-sync-fallback" type="text" class="input input-full" value="${escapeHtml(s.sync_fallback_rclone || "")}" placeholder="gdrive:TeoSync" />
+              </div>
+              <div class="row-gap wrap" style="margin-top:12px;">
+                <button id="set-sync-test" type="button" class="btn btn-secondary btn-sm">Testa connessione</button>
+                <button id="set-sync-now" type="button" class="btn btn-secondary btn-sm">Sincronizza ora</button>
+                <span id="set-sync-status" class="small muted"></span>
+              </div>
+              ${s.sync_last_at && s.sync_last_at > "2001" ? `<div class="small muted" style="margin-top:8px;">Ultima sync: ${escapeHtml(s.sync_last_at.replace("T"," ").slice(0,16))} UTC</div>` : ""}
+            </div>
+
+            <div class="settings-v2-card">
+              <div class="settings-v2-card-title">Google Calendar &amp; Tasks</div>
+              <p class="muted small" style="margin:0 0 10px;">Sincronizza lezioni del semestre, esami e obiettivi giornalieri (bidirezionali su Google Tasks).</p>
+              <button id="set-open-google" type="button" class="btn btn-secondary btn-sm">Configura Google Calendar &amp; Tasks</button>
+            </div>
+          </section>
+        </div>
+
+        <footer class="settings-v2-footer">
+          <span class="small muted">Modelli e preferenze si sincronizzano automaticamente tra i dispositivi abilitati.</span>
+          <div class="row-gap">
+            <button id="set-cancel" type="button" class="btn btn-ghost btn-sm">Chiudi</button>
+            <button id="set-save" type="button" class="btn btn-primary btn-sm">Salva impostazioni</button>
+          </div>
+        </footer>
       </div>
-      ${s.sync_last_at && s.sync_last_at > "2001" ? `<div class="small muted" style="margin-top:.3rem">Ultima sync: ${escapeHtml(s.sync_last_at.replace("T"," ").slice(0,16))} UTC</div>` : ""}
     </div>
-
-    <hr style="margin:1rem 0;opacity:.2" />
-    <div>
-      <div class="small" style="font-weight:600;margin-bottom:.35rem">📅 Google Calendar &amp; Tasks</div>
-      <div class="small muted" style="margin-bottom:.5rem">Sincronizza lezioni del semestre, esami e obiettivi di studio (bidirezionali su Google Tasks).</div>
-      <button id="set-open-google" type="button" class="btn btn-secondary btn-sm">Configura Google Calendar &amp; Tasks</button>
-    </div>
-
-    <button id="set-save" class="btn btn-primary" style="margin-top:1rem">Salva impostazioni</button>
-  `
+  `,
+    { settingsV2: true }
   );
+
+  const modalBody = $("modal-body");
+  modalBody?.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      const target = btn.dataset.settingsTab;
+      modalBody.querySelectorAll("[data-settings-tab]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.settingsTab === target);
+      });
+      modalBody.querySelectorAll("[data-settings-pane]").forEach((p) => {
+        p.classList.toggle("active", p.dataset.settingsPane === target);
+      });
+    };
+  });
+
+  if ($("set-cancel")) $("set-cancel").onclick = closeModal;
 
   if (modalOpts && modalOpts.focusSync) {
     const syncSection = $("settings-sync-section");
     if (syncSection) {
       requestAnimationFrame(() => {
-        syncSection.scrollIntoView({ behavior: "smooth", block: "start" });
         syncSection.classList.add("settings-section-highlight");
         setTimeout(() => syncSection.classList.remove("settings-section-highlight"), 1500);
       });
@@ -6306,6 +6517,7 @@ async function openSettingsModal(modalOpts = {}) {
       planner_model: $("set-planner-model").value,
       vision_model: $("set-vision-model").value,
       theory_expansion: $("set-theory-expansion").value,
+      theory_mode: $("set-theory-mode")?.value === "improve" ? "improve" : "generate",
       auto_save_obsidian: $("set-autosave").checked ? "true" : "false",
       auto_save_capture: $("set-autosave-capture").checked ? "true" : "false",
       sync_enabled: $("set-sync-enabled").checked ? "true" : "false",
@@ -7104,11 +7316,69 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Quiz
   $("btn-generate-quiz").onclick = generateQuiz;
 
+  // Fonti v2 quick-add segmented tabs
+  document.querySelectorAll(".sources-v2-tabs [data-src-tab]").forEach((tabBtn) => {
+    tabBtn.onclick = () => {
+      const target = tabBtn.dataset.srcTab;
+      document.querySelectorAll(".sources-v2-tabs [data-src-tab]").forEach((b) => {
+        const isAct = b.dataset.srcTab === target;
+        b.classList.toggle("active", isAct);
+        b.setAttribute("aria-selected", isAct ? "true" : "false");
+      });
+      document.querySelectorAll(".sources-v2-pane[data-src-pane]").forEach((p) => {
+        p.classList.toggle("active", p.dataset.srcPane === target);
+      });
+    };
+  });
+
   // Capture & Queue + Vault Tools
   if ($("btn-open-capture")) $("btn-open-capture").onclick = openCaptureView;
   if ($("btn-refresh-jobs")) $("btn-refresh-jobs").onclick = loadCaptureJobs;
   if ($("capture-course-select")) {
     $("capture-course-select").onchange = () => loadCaptureLessonsForCourse($("capture-course-select").value);
+  }
+  if ($("btn-capture-more-opts")) {
+    $("btn-capture-more-opts").onclick = () => {
+      const dr = $("capture-advanced-drawer");
+      if (!dr) return;
+      const isHidden = dr.classList.toggle("hidden");
+      $("btn-capture-more-opts").textContent = isHidden ? "Opzioni ▾" : "Opzioni ▴";
+      $("btn-capture-more-opts").setAttribute("aria-expanded", isHidden ? "false" : "true");
+    };
+  }
+  const updateCaptureFilesLabel = () => {
+    const inp = $("capture-files");
+    const lbl = $("capture-files-summary");
+    if (!lbl) return;
+    const files = inp?.files;
+    if (!files || files.length === 0) lbl.textContent = "Trascina o scegli foto/PDF";
+    else if (files.length === 1) lbl.textContent = files[0].name;
+    else lbl.textContent = `${files.length} file selezionati`;
+  };
+  if ($("capture-files")) {
+    $("capture-files").addEventListener("change", updateCaptureFilesLabel);
+  }
+  const capDrop = document.querySelector(".capture-v2-drop");
+  if (capDrop) {
+    capDrop.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      capDrop.classList.add("is-dragover");
+    });
+    capDrop.addEventListener("dragleave", () => capDrop.classList.remove("is-dragover"));
+    capDrop.addEventListener("drop", (e) => {
+      e.preventDefault();
+      capDrop.classList.remove("is-dragover");
+      const dt = e.dataTransfer;
+      const inp = $("capture-files");
+      if (dt?.files?.length && inp) {
+        try {
+          inp.files = dt.files;
+          updateCaptureFilesLabel();
+        } catch {
+          // ignore browsers blocking programmatic FileList assignment
+        }
+      }
+    });
   }
   if ($("btn-capture-upload")) $("btn-capture-upload").onclick = submitCaptureUpload;
 
@@ -7294,6 +7564,7 @@ async function loadCaptureJobs(silent = false) {
   try {
     const data = await api("/api/jobs?limit=30");
     const jobs = data.jobs || [];
+    if ($("capture-queue-count")) $("capture-queue-count").textContent = String(jobs.length);
     const hasActive = jobs.some((j) => j.status === "uploaded" || j.status === "processing");
     if (hasActive) startCapturePolling();
     else stopCapturePolling();
@@ -7305,14 +7576,19 @@ async function loadCaptureJobs(silent = false) {
     }
     for (const j of jobs) {
       const el = document.createElement("div");
-      el.className = `capture-job-item${j.id === _selectedCaptureJobId ? " active" : ""}`;
+      el.className = `capture-job-item capture-v2-job-row${j.id === _selectedCaptureJobId ? " active" : ""}`;
+      const ts = j.created_at ? formatRelativeTimeIt(j.created_at) : "";
       el.innerHTML = `
         <div class="row-between">
-          <strong>${escapeHtml(j.title || "Senza titolo")}</strong>
+          <strong class="capture-v2-job-title">${escapeHtml(j.title || "Senza titolo")}</strong>
           ${_jobStatusBadge(j.status)}
         </div>
-        <div class="muted small">${escapeHtml(j.course_name || "Corso non specificato")} · ${j.note_count || 0} note</div>
-        ${j.error ? `<div class="small" style="color:var(--danger)">${escapeHtml(j.error)}</div>` : ""}
+        <div class="capture-v2-job-meta">
+          <span>${escapeHtml(j.course_name || "Corso non specificato")}</span>
+          <span>· ${j.note_count || 0} note</span>
+          ${ts ? `<span>· ${escapeHtml(ts)}</span>` : ""}
+        </div>
+        ${j.error ? `<div class="small" style="color:var(--danger);margin-top:4px">${escapeHtml(j.error)}</div>` : ""}
       `;
       el.onclick = () => openCaptureJobDetail(j.id);
       listEl.appendChild(el);
@@ -7332,6 +7608,9 @@ async function loadCaptureJobs(silent = false) {
 
 async function openCaptureJobDetail(jobId) {
   _selectedCaptureJobId = jobId;
+  document.querySelectorAll("#capture-jobs-list .capture-job-item").forEach((el) => {
+    el.classList.remove("active");
+  });
   const wrap = $("capture-job-detail");
   if (!wrap) return;
   try {
@@ -7342,40 +7621,98 @@ async function openCaptureJobDetail(jobId) {
       ? `<div class="info-callout" style="margin:.5rem 0"><strong>Avvisi:</strong><ul>${j.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div>`
       : "";
     const linksHtml = (j.links || []).length
-      ? `<div class="small muted" style="margin:.4rem 0">Wikilink: ${j.links.map((lk) => `<span class="badge ${lk.exists ? "badge-accent" : "badge-muted"}" style="margin-right:.25rem">${escapeHtml(lk.target)}</span>`).join("")}</div>`
+      ? `<div class="small muted" style="margin:.4rem 0">Wikilink: ${j.links.map((lk) => `<span class="badge ${lk.exists ? "badge-obsidian" : "badge-muted"}" style="margin-right:.25rem">${escapeHtml(lk.target)}</span>`).join("")}</div>`
       : "";
     const vaultHtml = (j.vault_paths || []).length
-      ? `<div class="small" style="margin:.4rem 0;color:var(--accent)">Salvate: ${j.vault_paths.map((p) => `<code>${escapeHtml(p)}</code>`).join(", ")}</div>`
+      ? `<div class="small" style="margin:.4rem 0;color:var(--success)">Salvate: ${j.vault_paths.map((p) => `<code>${escapeHtml(p)}</code>`).join(", ")}</div>`
+      : "";
+
+    const canEdit = j.status === "completed" || j.status === "saved";
+    const viewSwitchHtml = canEdit
+      ? `<div class="capture-v2-view-switch" role="group" aria-label="Vista editor">
+           <button type="button" class="active" data-cap-mode="split">Split</button>
+           <button type="button" data-cap-mode="edit">Editor</button>
+           <button type="button" data-cap-mode="preview">Anteprima</button>
+         </div>`
       : "";
 
     const editorsHtml = notes
       .map(
         (n, idx) => `
-        <div class="capture-note-editor">
-          <label class="small">Titolo nota ${notes.length > 1 ? idx + 1 : ""}</label>
-          <input type="text" class="input input-full cap-note-title" data-idx="${idx}" value="${escapeHtml(n.title || "")}" />
-          <label class="small">Markdown</label>
-          <textarea class="raw-editor cap-note-md" data-idx="${idx}" rows="8">${escapeHtml(n.markdown || "")}</textarea>
+        <div class="capture-note-editor capture-v2-note-card">
+          <div class="capture-v2-note-head">
+            <label class="small muted">Titolo nota ${notes.length > 1 ? idx + 1 : ""}</label>
+            <input type="text" class="input input-sm input-full cap-note-title" data-idx="${idx}" value="${escapeHtml(n.title || "")}" />
+          </div>
+          <div class="capture-v2-editor-split" data-cap-split>
+            <div class="capture-v2-pane-edit">
+              <div class="capture-v2-pane-lbl">MARKDOWN</div>
+              <textarea class="raw-editor cap-note-md" data-idx="${idx}" rows="12">${escapeHtml(n.markdown || "")}</textarea>
+            </div>
+            <div class="capture-v2-pane-preview">
+              <div class="capture-v2-pane-lbl">ANTEPRIMA CON FORMULE</div>
+              <div class="cap-note-preview markdown-body" data-idx="${idx}"></div>
+            </div>
+          </div>
         </div>`
       )
       .join("");
 
     wrap.innerHTML = `
-      <div class="row-between">
-        <h4>${escapeHtml(j.title || "Dettaglio job")}</h4>
-        ${_jobStatusBadge(j.status)}
+      <div class="capture-v2-detail-head">
+        <div>
+          <div class="row-gap" style="align-items:center;">
+            <h3 style="margin:0;">${escapeHtml(j.title || "Dettaglio job")}</h3>
+            ${_jobStatusBadge(j.status)}
+          </div>
+          ${j.course_name ? `<div class="muted small">${escapeHtml(j.course_name)} · ${notes.length} ${notes.length === 1 ? "nota" : "note"}</div>` : ""}
+        </div>
+        ${viewSwitchHtml}
       </div>
       ${warningsHtml}
       ${linksHtml}
       ${vaultHtml}
-      ${j.status === "completed" || j.status === "saved" ? editorsHtml : `<div class="muted small" style="margin:.6rem 0">Stato attuale: ${escapeHtml(j.status)}</div>`}
-      <div class="row-gap wrap" style="margin-top:.8rem">
-        ${j.status === "completed" ? '<button id="btn-cap-save-md" class="btn btn-secondary btn-sm">Salva modifiche</button>' : ""}
-        ${j.status === "completed" ? '<button id="btn-cap-save-vault" class="btn btn-primary btn-sm">Salva nel vault e in Teo</button>' : ""}
-        ${j.status === "failed" || j.status === "completed" ? '<button id="btn-cap-retry" class="btn btn-secondary btn-sm">Riprova</button>' : ""}
-        <button id="btn-cap-delete" class="btn btn-danger-ghost btn-sm">Elimina</button>
+      ${canEdit ? editorsHtml : `<div class="capture-v2-empty muted small">Stato attuale: <strong>${escapeHtml(j.status)}</strong>${j.error ? ` — ${escapeHtml(j.error)}` : ""}</div>`}
+      <div class="capture-v2-detail-footer">
+        <div class="row-gap wrap">
+          ${j.status === "completed" ? '<button id="btn-cap-save-md" type="button" class="btn btn-secondary btn-sm">Salva modifiche</button>' : ""}
+          ${j.status === "completed" ? '<button id="btn-cap-save-vault" type="button" class="btn btn-primary btn-sm">Salva nel vault e in Teo</button>' : ""}
+        </div>
+        <div class="row-gap">
+          ${j.status === "failed" || j.status === "completed" ? '<button id="btn-cap-retry" type="button" class="btn btn-secondary btn-sm">Riprova</button>' : ""}
+          <button id="btn-cap-delete" type="button" class="btn btn-danger-ghost btn-sm">Elimina</button>
+        </div>
       </div>
     `;
+
+    if (canEdit) {
+      const renderCapPreview = (idx) => {
+        const mdEl = wrap.querySelector(`.cap-note-md[data-idx="${idx}"]`);
+        const pvEl = wrap.querySelector(`.cap-note-preview[data-idx="${idx}"]`);
+        if (mdEl && pvEl) {
+          pvEl.innerHTML = renderMarkdownWithMath(mdEl.value || "", "");
+        }
+      };
+      wrap.querySelectorAll(".cap-note-md").forEach((ta) => {
+        const idx = ta.dataset.idx;
+        renderCapPreview(idx);
+        let timer = null;
+        ta.addEventListener("input", () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => renderCapPreview(idx), 160);
+        });
+      });
+      wrap.querySelectorAll("[data-cap-mode]").forEach((btn) => {
+        btn.onclick = () => {
+          const mode = btn.dataset.capMode;
+          wrap.querySelectorAll("[data-cap-mode]").forEach((b) => b.classList.toggle("active", b.dataset.capMode === mode));
+          wrap.querySelectorAll("[data-cap-split]").forEach((sp) => {
+            sp.classList.toggle("is-edit-only", mode === "edit");
+            sp.classList.toggle("is-preview-only", mode === "preview");
+          });
+        };
+      });
+    }
 
     const collectNotes = () => {
       const titles = [...wrap.querySelectorAll(".cap-note-title")];
@@ -7488,6 +7825,7 @@ async function submitCaptureUpload() {
   try {
     const res = await api("/api/uploads", { method: "POST", body: fd });
     input.value = "";
+    if ($("capture-files-summary")) $("capture-files-summary").textContent = "Trascina o scegli foto/PDF";
     _selectedCaptureJobId = res.job?.id || null;
     toast("File caricati: analisi Vision avviata");
     await loadCaptureJobs();
@@ -7527,10 +7865,22 @@ async function loadVaultToolsData() {
     }
     if (davEl) {
       davEl.innerHTML = `
-        <div><strong>Stato:</strong> ${wData.enabled ? '<span class="badge badge-accent">Attivo</span>' : '<span class="badge badge-muted">Disabilitato</span>'}</div>
-        <div style="margin-top:.4rem"><strong>Percorso HTTP:</strong> <code>${escapeHtml(wData.path || "/webdav")}</code></div>
-        <div><strong>Utente:</strong> <code>${escapeHtml(wData.username || "teo")}</code> · <strong>Password:</strong> ${wData.password_configured ? "configurata" : "non configurata (.env)"}</div>
-        <div><strong>Pulizia automatica wikilink orfani:</strong> ${wData.auto_clean_links ? "attiva" : "disattivata"}</div>
+        <div class="vault-v2-stat">
+          <span class="vault-v2-stat-lbl">Stato Server</span>
+          <div class="vault-v2-stat-val">${wData.enabled ? '<span class="badge badge-success">Attivo</span>' : '<span class="badge badge-muted">Disabilitato</span>'}</div>
+        </div>
+        <div class="vault-v2-stat">
+          <span class="vault-v2-stat-lbl">Percorso HTTP</span>
+          <div class="vault-v2-stat-val mono">${escapeHtml(wData.path || "/webdav")}</div>
+        </div>
+        <div class="vault-v2-stat">
+          <span class="vault-v2-stat-lbl">Utente &amp; Password</span>
+          <div class="vault-v2-stat-val"><code class="mono">${escapeHtml(wData.username || "teo")}</code> · ${wData.password_configured ? "configurata" : "mancante (.env)"}</div>
+        </div>
+        <div class="vault-v2-stat">
+          <span class="vault-v2-stat-lbl">Pulizia link orfani</span>
+          <div class="vault-v2-stat-val">${wData.auto_clean_links ? '<span class="badge badge-accent">Attiva</span>' : '<span class="badge badge-muted">Disattivata</span>'}</div>
+        </div>
       `;
     }
   } catch (err) {
@@ -7540,19 +7890,43 @@ async function loadVaultToolsData() {
 
 async function runVaultTool(endpoint, payload, label) {
   const out = $("vault-tools-output");
-  if (out) out.textContent = "Esecuzione in corso...";
+  const badge = $("vault-tools-op-badge");
+  if (badge) {
+    badge.textContent = "In corso…";
+    badge.className = "badge badge-accent";
+  }
+  if (out) out.innerHTML = '<div class="muted small">Esecuzione in corso...</div>';
   try {
     const res = await api(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload || {}),
     });
+    if (badge) {
+      badge.textContent = "Completato";
+      badge.className = "badge badge-success";
+    }
     if (out) {
-      out.innerHTML = `<strong>${escapeHtml(label)}</strong><pre style="white-space:pre-wrap;margin-top:.4rem">${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
+      const summaryEntries = Object.entries(res || {})
+        .filter(([, v]) => typeof v === "number" || typeof v === "boolean")
+        .slice(0, 6)
+        .map(([k, v]) => `<span class="badge badge-muted mono">${escapeHtml(k)}: ${escapeHtml(String(v))}</span>`)
+        .join("");
+      out.innerHTML = `
+        <div class="vault-v2-out-head">
+          <strong>${escapeHtml(label)}</strong>
+          <div class="row-gap wrap">${summaryEntries}</div>
+        </div>
+        <pre class="vault-v2-pre">${escapeHtml(JSON.stringify(res, null, 2))}</pre>
+      `;
     }
     toast(label);
   } catch (err) {
-    if (out) out.textContent = `Errore: ${err.message}`;
+    if (badge) {
+      badge.textContent = "Errore";
+      badge.className = "badge badge-danger";
+    }
+    if (out) out.innerHTML = `<div style="color:var(--danger)">Errore: ${escapeHtml(err.message)}</div>`;
     toast(err.message, "err");
   }
 }

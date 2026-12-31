@@ -676,8 +676,7 @@
       el.querySelector("#comp-btn-improve")?.addEventListener("click", () => {
         showTab("theory");
         if ($("theory-ai-drawer")) $("theory-ai-drawer").open = true;
-        if ($("theory-mode-select")) $("theory-mode-select").value = "improve";
-        generateTheory();
+        generateTheory({ modeOverride: "improve" });
       });
       el.querySelector("#comp-btn-notation")?.addEventListener("click", () => extractCurrentLessonNotation());
     };
@@ -893,8 +892,7 @@
     $("sk-q-improve")?.addEventListener("click", () => {
       showTab("theory");
       if ($("theory-ai-drawer")) $("theory-ai-drawer").open = true;
-      if ($("theory-mode-select")) $("theory-mode-select").value = "improve";
-      generateTheory();
+      generateTheory({ modeOverride: "improve" });
     });
     $("sk-q-notation")?.addEventListener("click", () => extractCurrentLessonNotation());
 

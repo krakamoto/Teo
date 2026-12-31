@@ -88,6 +88,7 @@
     messages: [],
     requestStructuredPlan: false,
     threadsSidebarOpen: true,
+    contextPaneOpen: true,
     railLockUntil: 0,
     scrollRaf: null,
   };
@@ -1354,26 +1355,27 @@
             })
             .join("");
 
-    // Group daily goals by target_date
+    // Separate today's goals (Hero Focus Oggi) from upcoming days
+    const todayGoalsList = dailyGoals.filter((g) => g.target_date === today);
+    const otherDailyGoals = dailyGoals.filter((g) => g.target_date !== today);
     const byDay = new Map();
-    for (const g of dailyGoals) {
+    for (const g of otherDailyGoals) {
       const k = g.target_date || "Senza data";
       if (!byDay.has(k)) byDay.set(k, []);
       byDay.get(k).push(g);
     }
-    const dailyHtml =
+    const nextDaysHtml =
       byDay.size === 0
-        ? '<div class="muted small">Nessun obiettivo giornaliero in questo filtro.</div>'
+        ? `<div class="muted small">${plannerState.goalHorizon === "today" ? "Seleziona <strong>Questa settimana</strong> o <strong>2 settimane</strong> per vedere i giorni successivi." : "Nessun altro obiettivo giornaliero nel filtro corrente."}</div>`
         : Array.from(byDay.entries())
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([dayIso, list]) => {
               const doneN = list.filter((x) => x.status === "done").length;
               const mins = list.reduce((acc, x) => acc + (Number(x.estimated_minutes) || 0), 0);
-              const isToday = dayIso === today;
               return `
-                <div class="planner-goal-group ${isToday ? "is-today" : ""}">
+                <div class="planner-goal-group">
                   <div class="planner-goal-group-head">
-                    <h4>${isToday ? "Oggi · " : ""}${escapeHtml(formatDateHuman(dayIso))}</h4>
+                    <h4>${escapeHtml(formatDateHuman(dayIso))}</h4>
                     <div class="row-gap">
                       ${mins ? `<span class="badge badge-muted">⏱ ${escapeHtml(formatDurationMinutes(mins))}</span>` : ""}
                       <span class="badge ${doneN === list.length && list.length > 0 ? "badge-success" : "badge-muted"}">${doneN}/${list.length}</span>
@@ -1384,26 +1386,55 @@
             })
             .join("");
 
-    container.innerHTML = `
-      <div class="planner-kpi-row">
-        <div class="planner-kpi card">
-          <div class="planner-kpi-label">OBIETTIVI OGGI</div>
-          <div class="planner-kpi-val">${todayDone} / ${todayAll.length}</div>
-          <div class="muted small">${todayMins ? formatDurationMinutes(todayMins) + " stimati" : "Nessun blocco oggi"}</div>
-        </div>
-        <div class="planner-kpi card">
-          <div class="planner-kpi-label">PREPARAZIONE SCRITTO</div>
-          <div class="planner-kpi-val" style="color:#93c5fd">${scrittoTodo}</div>
-          <div class="muted small">obiettivi aperti nel filtro</div>
-        </div>
-        <div class="planner-kpi card">
-          <div class="planner-kpi-label">PREPARAZIONE ORALE</div>
-          <div class="planner-kpi-val" style="color:#6ee7b7">${oraleTodo}</div>
-          <div class="muted small">obiettivi aperti nel filtro</div>
-        </div>
-      </div>
+    const todayPct = todayAll.length > 0 ? Math.round((todayDone / todayAll.length) * 100) : 0;
+    const ringCirc = 2 * Math.PI * 34;
+    const ringDash = Math.round((ringCirc * todayPct) / 100);
+    const prof = plannerState.profile || {};
+    const profLine = `${prof.lecture_day_hours ?? 2.5}h / ${prof.free_day_hours ?? 6}h`;
+    const todayListHtml =
+      todayGoalsList.length === 0
+        ? '<div class="goals-v2-empty muted small">Nessun obiettivo pianificato per oggi. Aggiungine uno oppure chiedi un piano al <strong>Coach Strategico</strong>.</div>'
+        : `<div class="planner-goal-list">${todayGoalsList.map(renderGoalCard).join("")}</div>`;
 
-      <div class="planner-goals-toolbar card">
+    container.innerHTML = `
+      <section class="goals-v2-hero card" aria-label="Focus Oggi">
+        <div class="goals-v2-focus-summary">
+          <div class="goals-v2-ring-wrap">
+            <svg class="goals-v2-ring" viewBox="0 0 84 84" aria-hidden="true">
+              <circle class="goals-v2-ring-track" cx="42" cy="42" r="34" fill="none" stroke-width="7"/>
+              <circle class="goals-v2-ring-fill" cx="42" cy="42" r="34" fill="none" stroke-width="7" stroke-dasharray="${ringDash} ${Math.round(ringCirc)}" stroke-linecap="round" transform="rotate(-90 42 42)"/>
+            </svg>
+            <div class="goals-v2-ring-label">
+              <strong>${todayPct}%</strong>
+              <span>${todayDone}/${todayAll.length}</span>
+            </div>
+          </div>
+          <div class="goals-v2-focus-meta">
+            <div class="goals-v2-kicker">FOCUS OGGI</div>
+            <h2 class="goals-v2-today-date">${escapeHtml(formatDateHuman(today))}</h2>
+            <div class="goals-v2-load muted small">
+              ${todayMins ? `<strong>${escapeHtml(formatDurationMinutes(todayMins))}</strong> stimati` : "Nessun blocco stimato"} · profilo ${escapeHtml(profLine)}
+            </div>
+            <div class="goals-v2-focus-pills">
+              <span class="goals-v2-pill is-scritto">Scritto: <strong>${scrittoTodo}</strong></span>
+              <span class="goals-v2-pill is-orale">Orale: <strong>${oraleTodo}</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="goals-v2-focus-list">
+          <div class="row-between" style="margin-bottom:10px;">
+            <h3 style="margin:0;font-size:14.5px;">Checklist di oggi</h3>
+            <div class="row-gap">
+              <button type="button" id="btn-goals-open-chat" class="btn btn-secondary btn-xs">Chiedi al Coach</button>
+              <button type="button" id="btn-new-daily-goal" class="btn btn-primary btn-xs">+ Per oggi</button>
+            </div>
+          </div>
+          ${todayListHtml}
+        </div>
+      </section>
+
+      <div class="planner-goals-toolbar goals-v2-toolbar card">
         <div class="row-gap wrap">
           <div class="status-pills" role="group" aria-label="Orizzonte temporale">
             <button type="button" class="status-pill ${plannerState.goalHorizon === "today" ? "active" : ""}" data-horizon="today">Oggi</button>
@@ -1431,24 +1462,26 @@
         <button type="button" id="btn-new-goal" class="btn btn-primary btn-sm">+ Nuovo obiettivo</button>
       </div>
 
-      <div class="planner-goals-grid">
+      <div class="goals-v2-bottom">
         <section class="card">
           <div class="row-between" style="margin-bottom:12px;">
-            <h3 style="margin:0;">Obiettivi Settimanali</h3>
-            <button type="button" id="btn-new-weekly-goal" class="btn btn-secondary btn-xs">+ Settimanale</button>
+            <h3 style="margin:0;">Prossimi Giorni</h3>
+            <span class="badge badge-muted">${otherDailyGoals.length}</span>
           </div>
-          ${weeklyHtml}
+          ${nextDaysHtml}
         </section>
 
         <section class="card">
           <div class="row-between" style="margin-bottom:12px;">
-            <h3 style="margin:0;">Obiettivi Giornalieri</h3>
-            <button type="button" id="btn-new-daily-goal" class="btn btn-secondary btn-xs">+ Giornaliero</button>
+            <h3 style="margin:0;">Roadmap Settimanale</h3>
+            <button type="button" id="btn-new-weekly-goal" class="btn btn-secondary btn-xs">+ Settimanale</button>
           </div>
-          ${dailyHtml}
+          ${weeklyHtml}
         </section>
       </div>
     `;
+
+    $("btn-goals-open-chat")?.addEventListener("click", () => switchSubTab("chat"));
 
     container.querySelectorAll("[data-horizon]").forEach((b) => {
       b.onclick = async () => {
@@ -1599,7 +1632,7 @@
             .join("");
 
     container.innerHTML = `
-      <div id="planner-chat-workspace" class="chat-workspace planner-chat-workspace ${plannerState.threadsSidebarOpen ? "threads-open" : ""}">
+      <div id="planner-chat-workspace" class="chat-workspace planner-chat-workspace planner-chat-v2 ${plannerState.threadsSidebarOpen ? "threads-open" : ""} ${plannerState.contextPaneOpen ? "context-open" : ""}">
         <aside class="planner-threads-col" aria-label="Conversazioni Piano Studio">
           <div class="planner-threads-head">
             <button type="button" id="btn-planner-new-thread" class="btn btn-primary btn-sm btn-full">
@@ -1643,6 +1676,9 @@
                   <div id="planner-questions-list" class="chat-questions-list"></div>
                 </div>
               </div>
+              <button type="button" id="btn-toggle-planner-context" class="chat-pill-btn ${plannerState.contextPaneOpen ? "active" : ""}" title="Mostra/nascondi pannello Contesto e Piano">
+                <span>Contesto &amp; Piano</span>
+              </button>
             </div>
           </div>
 
@@ -1696,6 +1732,8 @@
             </form>
           </div>
         </div>
+
+        <aside id="planner-context-pane" class="planner-v2-context-pane" aria-label="Contesto e Piano proposto"></aside>
       </div>
     `;
 
@@ -1707,6 +1745,11 @@
       plannerState.threadsSidebarOpen = !plannerState.threadsSidebarOpen;
       $("planner-chat-workspace")?.classList.toggle("threads-open", plannerState.threadsSidebarOpen);
     };
+    $("btn-toggle-planner-context")?.addEventListener("click", () => {
+      plannerState.contextPaneOpen = !plannerState.contextPaneOpen;
+      $("planner-chat-workspace")?.classList.toggle("context-open", plannerState.contextPaneOpen);
+      $("btn-toggle-planner-context")?.classList.toggle("active", plannerState.contextPaneOpen);
+    });
     $("btn-planner-new-thread").onclick = async () => {
       try {
         const res = await api("/api/planner/threads", {
@@ -1799,7 +1842,142 @@
     };
 
     renderPlannerMessages({ scrollToBottom: true });
+    renderPlannerContextPane();
     syncPlannerComposerState();
+  }
+
+  function renderPlannerContextPane() {
+    const pane = $("planner-context-pane");
+    if (!pane) return;
+    const active = plannerState.activeThread;
+    const prof = plannerState.profile || {};
+    const restDays = Array.isArray(prof.rest_days) ? prof.rest_days : [];
+    const restLabels = restDays
+      .map((d) => WEEKDAYS_SHORT[Number(d)] || "")
+      .filter(Boolean)
+      .join(", ");
+
+    let focusLabel = "Tutti i corsi";
+    if (active) {
+      const ex = active.focus_exam_id
+        ? (plannerState.allExams || []).find((e) => e.id === active.focus_exam_id)
+        : null;
+      if (ex) {
+        focusLabel = `${ex.course_name} · ${ex.exam_type_label || ex.exam_type}`;
+      } else if ((active.focus_course_ids || []).length > 0) {
+        const names = (active.focus_course_ids || [])
+          .map((id) => (state.courses || []).find((c) => c.id === id)?.name)
+          .filter(Boolean);
+        if (names.length) focusLabel = names.join(", ");
+      }
+    }
+
+    // Find latest proposed plan in current thread messages
+    const msgs = plannerState.messages || [];
+    let latestPlanMsg = null;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      const p = m?.proposed_plan;
+      if (p && ((p.weekly_goals || []).length > 0 || (p.daily_goals || []).length > 0)) {
+        latestPlanMsg = m;
+        break;
+      }
+    }
+
+    let planCardHtml = "";
+    if (latestPlanMsg) {
+      const p = latestPlanMsg.proposed_plan;
+      const weekly = p.weekly_goals || [];
+      const daily = p.daily_goals || [];
+      const totalMins = [...weekly, ...daily].reduce(
+        (acc, g) => acc + (Number(g.estimated_minutes) || 0),
+        0
+      );
+      const previewItems = [...weekly.slice(0, 3), ...daily.slice(0, 3)].slice(0, 6);
+      planCardHtml = `
+        <div class="planner-v2-ctx-card">
+          <div class="row-between" style="margin-bottom:6px;">
+            <span class="planner-v2-ctx-kicker">PIANO PROPOSTO</span>
+            <span class="badge ${latestPlanMsg.applied_at ? "badge-success" : "badge-accent"}">${latestPlanMsg.applied_at ? "Applicato" : "Da applicare"}</span>
+          </div>
+          <div class="planner-v2-plan-summary">${escapeHtml(p.summary || "Piano strutturato")}</div>
+          <div class="planner-v2-plan-stats">
+            <span class="badge badge-muted">${weekly.length} sett.</span>
+            <span class="badge badge-muted">${daily.length} giorn.</span>
+            ${totalMins ? `<span class="badge badge-muted">⏱ ${escapeHtml(formatDurationMinutes(totalMins))}</span>` : ""}
+          </div>
+          <div class="planner-v2-plan-list">
+            ${previewItems
+              .map(
+                (g) => `
+              <div class="planner-v2-plan-item">
+                <span class="prep-badge prep-${escapeHtml(g.prep_focus || "generale")}">${escapeHtml(PREP_FOCUS_LABELS[g.prep_focus] || g.prep_focus || "Studio")}</span>
+                <span class="planner-v2-plan-item-title">${escapeHtml(g.title || "")}</span>
+              </div>`
+              )
+              .join("")}
+          </div>
+          <button type="button" id="btn-ctx-jump-plan" class="btn btn-primary btn-sm btn-full">Vai al piano in chat</button>
+        </div>
+      `;
+    } else {
+      planCardHtml = `
+        <div class="planner-v2-ctx-card">
+          <div class="planner-v2-ctx-kicker">PIANO STRUTTURATO</div>
+          <p class="muted small" style="margin:6px 0 10px;">
+            Attiva <strong>Proponi piano strutturato</strong> nel composer per ricevere obiettivi settimanali e giornalieri applicabili in un click.
+          </p>
+          <button type="button" id="btn-ctx-enable-plan" class="btn btn-secondary btn-sm btn-full">
+            ${plannerState.requestStructuredPlan ? "✓ Modalità piano attiva" : "Attiva modalità piano"}
+          </button>
+        </div>
+      `;
+    }
+
+    pane.innerHTML = `
+      <div class="planner-v2-ctx-card">
+        <div class="planner-v2-ctx-kicker">CONTESTO &amp; BUDGET STUDIO</div>
+        <div class="planner-v2-ctx-row">
+          <span class="muted small">Focus attivo</span>
+          <strong class="planner-v2-ctx-val">${escapeHtml(focusLabel)}</strong>
+        </div>
+        <div class="planner-v2-ctx-row">
+          <span class="muted small">Ore / giorno (lez. / lib.)</span>
+          <strong class="planner-v2-ctx-val mono">${escapeHtml(`${prof.lecture_day_hours ?? 2.5}h / ${prof.free_day_hours ?? 6}h`)}</strong>
+        </div>
+        <div class="planner-v2-ctx-row">
+          <span class="muted small">Giorni di riposo</span>
+          <span class="planner-v2-ctx-val small">${escapeHtml(restLabels || "Nessuno")}</span>
+        </div>
+        <div class="planner-v2-ctx-actions">
+          <button type="button" id="btn-ctx-focus" class="btn btn-secondary btn-xs">Cambia focus</button>
+          <button type="button" id="btn-ctx-profile" class="btn btn-secondary btn-xs">Modifica profilo</button>
+        </div>
+      </div>
+      ${planCardHtml}
+    `;
+
+    $("btn-ctx-focus")?.addEventListener("click", () => openThreadFocusModal());
+    $("btn-ctx-profile")?.addEventListener("click", () => openStudyProfileModal());
+    $("btn-ctx-enable-plan")?.addEventListener("click", () => {
+      plannerState.requestStructuredPlan = true;
+      $("btn-planner-plan-mode")?.classList.add("active");
+      $("planner-chat-input")?.focus();
+      renderPlannerContextPane();
+    });
+    $("btn-ctx-jump-plan")?.addEventListener("click", () => {
+      if (!latestPlanMsg?.id) return;
+      const target = $("planner-chat-messages")?.querySelector(
+        `.chat-msg[data-msg-id="${CSS.escape(latestPlanMsg.id)}"] .planner-plan-card`
+      );
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.remove("chat-msg-pulse");
+        void target.offsetWidth;
+        target.classList.add("chat-msg-pulse");
+        setTimeout(() => target.classList.remove("chat-msg-pulse"), 1400);
+      }
+    });
   }
 
   function autoResizePlannerInput() {
@@ -2231,6 +2409,7 @@
     }
 
     renderPlannerQuestionsRail();
+    renderPlannerContextPane();
     if (opts.scrollToBottom !== false) {
       wrap.scrollTop = wrap.scrollHeight;
     }

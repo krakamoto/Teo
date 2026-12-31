@@ -485,53 +485,92 @@
               </div>
             </div>
 
-            <!-- TAB 2: SOURCES -->
+            <!-- TAB 2: SOURCES (v2 B — Workspace Fonti + Aggiunta Rapida a Tab) -->
             <div id="tab-sources" class="tab-panel">
-              <div class="info-callout">
-                <strong>Isolamento cronologico attivo:</strong> quando generi teoria, chat, patch o quiz per questa lezione,
-                Teo riceve <strong>solo</strong> le fonti elencate qui sotto e le
-                <span id="prior-lessons-count">0</span> lezioni precedenti. Le lezioni successive restano invisibili.
+              <div class="sources-v2-strip">
+                <div class="sources-v2-strip-head">
+                  <span class="sources-v2-shield">
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                    <span>Isolamento cronologico attivo</span>
+                  </span>
+                  <span class="sources-v2-strip-text">
+                    Teo legge <strong>solo</strong> le fonti elencate e le <strong id="prior-lessons-count">0</strong> lezioni precedenti (1…N-1). Le lezioni successive restano invisibili.
+                  </span>
+                </div>
+                <details class="sources-v2-prior-details">
+                  <summary class="sources-v2-prior-summary">Mostra lezioni precedenti incluse nel contesto</summary>
+                  <div id="prior-lessons-box" class="prior-box sources-v2-prior-box"></div>
+                </details>
               </div>
 
-              <div id="prior-lessons-box" class="prior-box"></div>
-
-              <div class="sources-grid">
-                <div class="card">
-                  <h3>Fonti collegate a questa lezione</h3>
-                  <div id="sources-list" class="sources-list"></div>
+              <div class="sources-v2-grid">
+                <div class="card sources-v2-list-card">
+                  <div class="sources-v2-card-head">
+                    <h3>Fonti della Lezione</h3>
+                    <span id="sources-v2-count" class="badge badge-accent">0</span>
+                  </div>
+                  <div id="sources-list" class="sources-list sources-v2-list"></div>
                 </div>
 
-                <div class="card">
-                  <h3>Aggiungi fonte PDF o Obsidian</h3>
-                  <div class="subform">
-                    <div class="subform-title">1. PDF locale su disco (consigliato con intervallo pagine)</div>
+                <div class="card sources-v2-add-card">
+                  <div class="sources-v2-card-head">
+                    <h3>Aggiungi Fonte</h3>
+                  </div>
+                  <div class="sources-v2-tabs" role="tablist" aria-label="Tipo di fonte da aggiungere">
+                    <button type="button" class="sources-v2-tab active" data-src-tab="pdf_local" role="tab" aria-selected="true">PDF locale</button>
+                    <button type="button" class="sources-v2-tab" data-src-tab="upload" role="tab" aria-selected="false">Carica file</button>
+                    <button type="button" class="sources-v2-tab" data-src-tab="obsidian" role="tab" aria-selected="false">Nota Obsidian</button>
+                  </div>
+
+                  <div class="sources-v2-pane active" data-src-pane="pdf_local">
+                    <p class="muted small sources-v2-hint">Collega un PDF già presente sul disco specificando l'intervallo di pagine esatto della lezione.</p>
+                    <label class="small sources-v2-label" for="local-pdf-path">Percorso file PDF locale</label>
                     <div class="row-gap">
                       <input id="local-pdf-path" type="text" class="input input-full" placeholder="~/Documents/corso/dispensa.pdf" />
-                      <button id="btn-check-pdf" class="btn btn-secondary btn-sm">Verifica</button>
+                      <button id="btn-check-pdf" type="button" class="btn btn-secondary btn-sm">Verifica</button>
                     </div>
-                    <div id="local-pdf-info" class="muted small"></div>
-                    <div class="row-gap">
-                      <input id="local-pdf-start" type="number" min="1" class="input input-sm" placeholder="Da pag." />
-                      <input id="local-pdf-end" type="number" min="1" class="input input-sm" placeholder="A pag." />
-                      <button id="btn-add-local-pdf" class="btn btn-primary btn-sm">Collega PDF</button>
+                    <div id="local-pdf-info" class="sources-v2-pdf-info muted small"></div>
+                    <div class="sources-v2-pages-row">
+                      <div>
+                        <label class="small sources-v2-label" for="local-pdf-start">Da pagina</label>
+                        <input id="local-pdf-start" type="number" min="1" class="input input-sm input-full" placeholder="Es. 112" />
+                      </div>
+                      <div>
+                        <label class="small sources-v2-label" for="local-pdf-end">A pagina</label>
+                        <input id="local-pdf-end" type="number" min="1" class="input input-sm input-full" placeholder="Es. 128" />
+                      </div>
                     </div>
+                    <button id="btn-add-local-pdf" type="button" class="btn btn-primary btn-sm btn-full">Collega PDF</button>
                   </div>
-                  <div class="subform">
-                    <div class="subform-title">2. Carica un PDF o una foto di appunti</div>
-                    <div class="row-gap">
+
+                  <div class="sources-v2-pane" data-src-pane="upload">
+                    <p class="muted small sources-v2-hint">Carica una dispensa PDF o una foto di appunti per estrarre testo e formule con Vision AI.</p>
+                    <div class="sources-v2-dropzone">
+                      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                      <span class="sources-v2-drop-title">Seleziona un PDF o un'immagine</span>
                       <input id="upload-pdf-file" type="file" accept=".pdf,image/*" class="input input-full" />
                     </div>
-                    <div class="row-gap">
-                      <input id="upload-pdf-start" type="number" min="1" class="input input-sm" placeholder="Da pag." />
-                      <input id="upload-pdf-end" type="number" min="1" class="input input-sm" placeholder="A pag." />
-                      <button id="btn-upload-pdf" class="btn btn-primary btn-sm">Carica file</button>
+                    <div class="sources-v2-pages-row">
+                      <div>
+                        <label class="small sources-v2-label" for="upload-pdf-start">Da pagina (opz.)</label>
+                        <input id="upload-pdf-start" type="number" min="1" class="input input-sm input-full" placeholder="1" />
+                      </div>
+                      <div>
+                        <label class="small sources-v2-label" for="upload-pdf-end">A pagina (opz.)</label>
+                        <input id="upload-pdf-end" type="number" min="1" class="input input-sm input-full" placeholder="fine" />
+                      </div>
                     </div>
+                    <button id="btn-upload-pdf" type="button" class="btn btn-primary btn-sm btn-full">Carica file</button>
                   </div>
-                  <div class="subform">
-                    <div class="subform-title">3. Nota dal vault Obsidian</div>
-                    <button id="btn-pick-vault-source" class="btn btn-secondary btn-sm">
-                      <span>Sfoglia note Obsidian...</span>
-                    </button>
+
+                  <div class="sources-v2-pane" data-src-pane="obsidian">
+                    <div class="sources-v2-obsidian-box">
+                      <div class="sources-v2-obsidian-title">Collega una nota del tuo vault Obsidian</div>
+                      <p class="muted small">Scegli una nota di riferimento, formulario o appunti integrativi già presenti nel vault per includerla nel contesto AI di questa lezione.</p>
+                      <button id="btn-pick-vault-source" type="button" class="btn btn-obsidian btn-sm btn-full">
+                        <span>Sfoglia note Obsidian…</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -662,36 +701,48 @@
               </div>
             </div>
 
-            <!-- TAB 4: INTERACTIVE QUIZ -->
+            <!-- TAB 4: INTERACTIVE QUIZ (v2 B — Split Studio) -->
             <div id="tab-quiz" class="tab-panel">
-              <div class="quiz-toolbar card">
-                <div class="row-gap wrap">
-                  <label class="inline-label">
-                    Domande
-                    <select id="quiz-count-select" class="input input-sm">
-                      <option value="3">3</option>
-                      <option value="5" selected>5</option>
-                      <option value="8">8</option>
-                      <option value="10">10</option>
-                    </select>
-                  </label>
-                  <select id="quiz-model-select" class="input input-sm"></select>
-                  <label class="checkbox-label">
-                    <input id="quiz-include-prior" type="checkbox" />
-                    Includi richiami alle lezioni precedenti
-                  </label>
-                  <button id="btn-generate-quiz" class="btn btn-primary btn-sm">
-                    <span>Genera Nuovo Quiz</span>
-                  </button>
-                </div>
-              </div>
+              <div class="quiz-v2-layout">
+                <aside class="quiz-v2-sidebar">
+                  <section class="card quiz-v2-gen-card">
+                    <div class="quiz-v2-card-head">
+                      <h3>Nuovo Quiz</h3>
+                    </div>
+                    <div class="quiz-v2-gen-grid">
+                      <div>
+                        <label class="small muted" for="quiz-count-select">Domande</label>
+                        <select id="quiz-count-select" class="input input-sm input-full">
+                          <option value="3">3 domande</option>
+                          <option value="5" selected>5 domande</option>
+                          <option value="8">8 domande</option>
+                          <option value="10">10 domande</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label class="small muted" for="quiz-model-select">Modello AI</label>
+                        <select id="quiz-model-select" class="input input-sm input-full"></select>
+                      </div>
+                    </div>
+                    <label class="checkbox-label quiz-v2-prior-chk">
+                      <input id="quiz-include-prior" type="checkbox" />
+                      <span>Richiami alle lezioni precedenti</span>
+                    </label>
+                    <button id="btn-generate-quiz" type="button" class="btn btn-primary btn-sm btn-full">
+                      <span>✦ Genera Nuovo Quiz</span>
+                    </button>
+                  </section>
 
-              <div class="quiz-layout">
-                <div class="card">
-                  <h3>Quiz salvati</h3>
-                  <div id="quiz-list" class="quiz-list"></div>
-                </div>
-                <div id="quiz-runner" class="card quiz-runner">
+                  <section class="card quiz-v2-history-card">
+                    <div class="quiz-v2-card-head">
+                      <h3>Storico Quiz</h3>
+                      <span id="quiz-best-badge" class="badge badge-muted hidden"></span>
+                    </div>
+                    <div id="quiz-list" class="quiz-list quiz-v2-list"></div>
+                  </section>
+                </aside>
+
+                <div id="quiz-runner" class="card quiz-runner quiz-v2-runner">
                   <div class="muted">Seleziona un quiz o generane uno nuovo per iniziare.</div>
                 </div>
               </div>
@@ -713,110 +764,165 @@
         </div>
       </section>
 
-      <!-- Capture & Queue View -->
+      <!-- Capture & Queue View (v2 B — Master-Detail + Barra Rapida) -->
       <section id="view-capture" class="view">
-        <header class="course-header">
+        <header class="v2-view-head">
           <div>
             <h1>Acquisisci &amp; Coda</h1>
-            <p class="muted">Carica foto di appunti o PDF scansionati/ibridi, rivedi le note generate e salvale nel vault Obsidian e in Teo.</p>
+            <p class="muted">Foto di appunti o PDF scansionati/ibridi → estrazione Vision AI → revisione Markdown con formule e salvataggio in Obsidian e Teo.</p>
           </div>
           <div class="course-header-actions">
-            <button id="btn-refresh-jobs" class="btn btn-secondary btn-sm">Aggiorna coda</button>
+            <button id="btn-refresh-jobs" type="button" class="btn btn-secondary btn-sm">Aggiorna coda</button>
           </div>
         </header>
 
-        <div class="capture-layout">
-          <div class="card">
-            <h3>Carica foto o PDF</h3>
-            <div class="subform">
-              <label class="small">File (foto JPG/PNG/WebP/HEIC o PDF)</label>
-              <input id="capture-files" type="file" multiple accept=".pdf,image/*" class="input input-full" />
-            </div>
-            <div class="subform">
-              <label class="small">Corso di destinazione</label>
-              <select id="capture-course-select" class="input input-full"></select>
-              <input id="capture-course-name" type="text" class="input input-full" placeholder="Oppure nome nuovo corso (opzionale)" />
-            </div>
-            <div class="subform">
-              <label class="small">Lezione di destinazione</label>
-              <select id="capture-lesson-select" class="input input-full">
-                <option value="">Crea nuove lezioni automaticamente</option>
-              </select>
-            </div>
-            <div class="subform">
-              <label class="small">Modello Vision AI</label>
-              <select id="capture-model-select" class="input input-full">
-                <option value="">Predefinito del server</option>
-              </select>
-            </div>
-            <div class="row-gap">
-              <div style="flex:1">
-                <label class="small">Data lezione</label>
-                <input id="capture-date" type="date" class="input input-full" />
-              </div>
-              <div style="flex:2">
-                <label class="small">Titolo richiesto (opzionale)</label>
-                <input id="capture-title" type="text" class="input input-full" placeholder="Es. Dinamica del volo" />
-              </div>
-            </div>
-            <div class="subform">
-              <label class="small">Tag (separati da virgola)</label>
-              <input id="capture-tags" type="text" class="input input-full" placeholder="es. controlli, lezione" />
-            </div>
-            <div class="subform">
-              <label class="small">Istruzioni / note per l'AI (opzionale)</label>
-              <textarea id="capture-notes" class="input input-full" rows="2" placeholder="Es. Evidenzia le ipotesi dei teoremi..."></textarea>
-            </div>
-            <button id="btn-capture-upload" class="btn btn-primary" style="margin-top:.8rem">Carica e analizza</button>
+        <section class="card capture-v2-bar" aria-label="Nuova acquisizione rapida">
+          <div class="capture-v2-bar-row">
+            <label class="capture-v2-drop" for="capture-files" title="Trascina o seleziona foto JPG/PNG/WebP/HEIC o PDF">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span id="capture-files-summary" class="capture-v2-files-summary">Trascina o scegli foto/PDF</span>
+              <input id="capture-files" type="file" multiple accept=".pdf,image/*" class="capture-v2-file-input" />
+            </label>
+
+            <select id="capture-course-select" class="input input-sm capture-v2-sel" aria-label="Corso di destinazione"></select>
+            <select id="capture-lesson-select" class="input input-sm capture-v2-sel" aria-label="Lezione di destinazione">
+              <option value="">Crea nuove lezioni automaticamente</option>
+            </select>
+            <select id="capture-model-select" class="input input-sm capture-v2-sel" aria-label="Modello Vision AI">
+              <option value="">Vision predefinito</option>
+            </select>
+
+            <button id="btn-capture-more-opts" type="button" class="btn btn-secondary btn-sm" aria-expanded="false">Opzioni ▾</button>
+            <button id="btn-capture-upload" type="button" class="btn btn-primary btn-sm">Carica e analizza</button>
           </div>
 
-          <div class="card">
-            <h3>Coda elaborazioni</h3>
-            <div id="capture-jobs-list" class="capture-jobs-list"></div>
-            <hr style="margin:1rem 0;opacity:.2" />
-            <div id="capture-job-detail" class="capture-job-detail">
-              <div class="muted small">Seleziona un job dalla coda per visualizzare e modificare l'anteprima Markdown.</div>
+          <div id="capture-advanced-drawer" class="capture-v2-advanced hidden">
+            <div class="capture-v2-adv-grid">
+              <div>
+                <label class="small muted" for="capture-course-name">Nuovo corso (opzionale)</label>
+                <input id="capture-course-name" type="text" class="input input-sm input-full" placeholder="Es. Meccanica Razionale" />
+              </div>
+              <div>
+                <label class="small muted" for="capture-date">Data lezione</label>
+                <input id="capture-date" type="date" class="input input-sm input-full" />
+              </div>
+              <div>
+                <label class="small muted" for="capture-title">Titolo richiesto (opz.)</label>
+                <input id="capture-title" type="text" class="input input-sm input-full" placeholder="Es. Dinamica del volo" />
+              </div>
+              <div>
+                <label class="small muted" for="capture-tags">Tag (separati da virgola)</label>
+                <input id="capture-tags" type="text" class="input input-sm input-full" placeholder="es. controlli, lezione" />
+              </div>
+            </div>
+            <div class="capture-v2-adv-notes">
+              <label class="small muted" for="capture-notes">Istruzioni / note per l'AI (opzionale)</label>
+              <textarea id="capture-notes" class="input input-sm input-full" rows="2" placeholder="Es. Evidenzia le ipotesi dei teoremi e trascrivi tutti i passaggi..."></textarea>
             </div>
           </div>
+        </section>
+
+        <div class="capture-v2-master-detail">
+          <aside class="card capture-v2-queue-card">
+            <div class="capture-v2-card-head">
+              <h3>Coda elaborazioni</h3>
+              <span id="capture-queue-count" class="badge badge-muted">0</span>
+            </div>
+            <div id="capture-jobs-list" class="capture-jobs-list capture-v2-jobs"></div>
+          </aside>
+
+          <section class="card capture-v2-detail-card">
+            <div id="capture-job-detail" class="capture-job-detail">
+              <div class="muted small capture-v2-empty">Seleziona un job dalla coda per visualizzare e modificare l'anteprima Markdown con formule LaTeX.</div>
+            </div>
+          </section>
         </div>
       </section>
 
-      <!-- Vault Tools & WebDAV View -->
+      <!-- Vault Tools & WebDAV View (v2 B — Split Operazioni + Ispettore & WebDAV) -->
       <section id="view-vault-tools" class="view">
-        <header class="course-header">
+        <header class="v2-view-head">
           <div>
             <h1>Strumenti Vault &amp; WebDAV</h1>
             <p class="muted">Manutenzione indici, wikilink, rinumerazione note e stato server WebDAV per Obsidian Mobile.</p>
           </div>
           <div class="course-header-actions">
-            <button id="btn-refresh-vault-tools" class="btn btn-secondary btn-sm">Aggiorna</button>
+            <button id="btn-refresh-vault-tools" type="button" class="btn btn-secondary btn-sm">Aggiorna</button>
           </div>
         </header>
 
-        <div class="vault-tools-grid">
-          <div class="card">
-            <h3>Manutenzione Vault</h3>
-            <div class="subform">
-              <label class="small">Ambito (cartella materia o intero vault)</label>
+        <div class="vault-v2-split">
+          <div class="vault-v2-ops-col">
+            <div class="card vault-v2-scope-card">
+              <label class="small muted vault-v2-scope-label" for="vault-tools-folder">Ambito operazione</label>
               <select id="vault-tools-folder" class="input input-full">
                 <option value="">Tutto il vault</option>
               </select>
             </div>
-            <div class="vault-tools-actions">
-              <button id="btn-vt-rebuild" class="btn btn-primary btn-sm">Rigenera _Indice.md</button>
-              <button id="btn-vt-norm-dry" class="btn btn-secondary btn-sm">Normalizza wikilink (Anteprima)</button>
-              <button id="btn-vt-norm-apply" class="btn btn-secondary btn-sm">Applica normalizzazione</button>
-              <button id="btn-vt-clean-dry" class="btn btn-secondary btn-sm">Pulisci link orfani (Anteprima)</button>
-              <button id="btn-vt-clean-apply" class="btn btn-secondary btn-sm">Applica pulizia link</button>
-              <button id="btn-vt-renum-dry" class="btn btn-secondary btn-sm">Rinumera note (Anteprima)</button>
-              <button id="btn-vt-renum-apply" class="btn btn-danger-ghost btn-sm">Applica rinumerazione</button>
+
+            <div class="vault-v2-op-card">
+              <div class="vault-v2-op-head">
+                <div class="vault-v2-op-title">1. Rigenera _Indice.md</div>
+                <span class="badge badge-accent">Diretta</span>
+              </div>
+              <p class="muted small">Ricostruisce gli indici cronologici delle materie selezionate sincronizzando titoli e wikilink.</p>
+              <div class="vault-v2-op-actions">
+                <button id="btn-vt-rebuild" type="button" class="btn btn-primary btn-sm">Rigenera _Indice.md</button>
+              </div>
             </div>
-            <div id="vault-tools-output" class="vault-preview-box muted small">Seleziona un'operazione o esegui un'anteprima dry-run.</div>
+
+            <div class="vault-v2-op-card">
+              <div class="vault-v2-op-head">
+                <div class="vault-v2-op-title">2. Normalizza wikilink</div>
+                <span class="badge badge-muted">Dry-run</span>
+              </div>
+              <p class="muted small">Allinea i riferimenti <code>[[...]]</code> ai nomi canonici dei file nel vault e aggiorna gli indici.</p>
+              <div class="vault-v2-op-actions">
+                <button id="btn-vt-norm-dry" type="button" class="btn btn-secondary btn-sm">Anteprima</button>
+                <button id="btn-vt-norm-apply" type="button" class="btn btn-primary btn-sm">Applica</button>
+              </div>
+            </div>
+
+            <div class="vault-v2-op-card">
+              <div class="vault-v2-op-head">
+                <div class="vault-v2-op-title">3. Pulisci link orfani</div>
+                <span class="badge badge-muted">Dry-run</span>
+              </div>
+              <p class="muted small">Rimuove o segnala wikilink che puntano a note eliminate o rinominate fuori da Teo.</p>
+              <div class="vault-v2-op-actions">
+                <button id="btn-vt-clean-dry" type="button" class="btn btn-secondary btn-sm">Anteprima</button>
+                <button id="btn-vt-clean-apply" type="button" class="btn btn-primary btn-sm">Applica</button>
+              </div>
+            </div>
+
+            <div class="vault-v2-op-card is-danger">
+              <div class="vault-v2-op-head">
+                <div class="vault-v2-op-title">4. Rinumera note</div>
+                <span class="badge badge-danger">Delicata</span>
+              </div>
+              <p class="muted small">Riallinea i prefissi <code>001, 002…</code> e aggiorna tutti i collegamenti interni. Richiede una cartella materia specifica.</p>
+              <div class="vault-v2-op-actions">
+                <button id="btn-vt-renum-dry" type="button" class="btn btn-secondary btn-sm">Anteprima</button>
+                <button id="btn-vt-renum-apply" type="button" class="btn btn-danger-ghost btn-sm">Applica rinumerazione</button>
+              </div>
+            </div>
           </div>
 
-          <div class="card">
-            <h3>Server WebDAV (Remotely Save)</h3>
-            <div id="vault-webdav-status" class="small muted">Caricamento stato WebDAV...</div>
+          <div class="vault-v2-right-col">
+            <section class="card vault-v2-webdav-card">
+              <div class="vault-v2-card-head">
+                <h3>Server WebDAV (Remotely Save)</h3>
+              </div>
+              <div id="vault-webdav-status" class="vault-v2-webdav-grid small muted">Caricamento stato WebDAV...</div>
+            </section>
+
+            <section class="card vault-v2-inspector-card">
+              <div class="vault-v2-card-head">
+                <h3>Ispettore Output &amp; Dry-Run</h3>
+                <span id="vault-tools-op-badge" class="badge badge-muted">In attesa</span>
+              </div>
+              <div id="vault-tools-output" class="vault-preview-box vault-v2-output muted small">Seleziona un'operazione o esegui un'anteprima dry-run per verificare file e modifiche proposte.</div>
+            </section>
           </div>
         </div>
       </section>

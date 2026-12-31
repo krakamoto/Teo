@@ -576,3 +576,71 @@ html[data-theme="carta"] .exam-s-rtab.active {
   background: var(--surface);
   color: var(--text);
 }
+
+/* ---------------------------------------------------------------------------
+   Carta Accademica — Overrides for Stitch v2 (Settings, Fonti, Quiz, Capture, Vault, Planner)
+   --------------------------------------------------------------------------- */
+html[data-theme="carta"] .settings-v2-nav,
+html[data-theme="carta"] .settings-v2-card,
+html[data-theme="carta"] .settings-v2-model-card,
+html[data-theme="carta"] .settings-v2-footer {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .settings-v2-nav-btn.active {
+  background: var(--accent-soft);
+  border-color: rgba(29, 78, 216, 0.28);
+  color: #1e3a8a;
+}
+html[data-theme="carta"] .sources-v2-strip,
+html[data-theme="carta"] .vault-v2-op-card,
+html[data-theme="carta"] .planner-v2-ctx-card {
+  background: var(--surface);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .sources-v2-shield {
+  background: var(--accent-soft);
+  border-color: rgba(29, 78, 216, 0.26);
+  color: var(--accent);
+}
+html[data-theme="carta"] .sources-v2-tabs,
+html[data-theme="carta"] .sources-v2-dropzone,
+html[data-theme="carta"] .sources-v2-empty,
+html[data-theme="carta"] .capture-v2-drop,
+html[data-theme="carta"] .capture-v2-pane-preview .cap-note-preview,
+html[data-theme="carta"] .capture-v2-view-switch,
+html[data-theme="carta"] .vault-v2-stat,
+html[data-theme="carta"] .vault-v2-output,
+html[data-theme="carta"] .goals-v2-empty,
+html[data-theme="carta"] .planner-v2-plan-item {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+}
+html[data-theme="carta"] .source-v2-item.is-obsidian,
+html[data-theme="carta"] .sources-v2-obsidian-box {
+  background: rgba(109, 40, 217, 0.06);
+  border-color: rgba(109, 40, 217, 0.26);
+}
+html[data-theme="carta"] .vault-v2-op-card.is-danger {
+  background: rgba(185, 28, 28, 0.05);
+  border-color: rgba(185, 28, 28, 0.28);
+}
+html[data-theme="carta"] .vault-v2-pre {
+  color: var(--text);
+}
+html[data-theme="carta"] .goals-v2-pill.is-scritto {
+  background: rgba(29, 78, 216, 0.1);
+  border-color: rgba(29, 78, 216, 0.25);
+  color: #1e40af;
+}
+html[data-theme="carta"] .goals-v2-pill.is-orale {
+  background: rgba(4, 120, 87, 0.1);
+  border-color: rgba(4, 120, 87, 0.25);
+  color: #065f46;
+}
+html[data-theme="carta"] .goals-v2-ring-track {
+  stroke: #dfd7c6;
+}
+html[data-theme="carta"] .planner-v2-context-pane {
+  background: var(--bg-elevated);
+}
